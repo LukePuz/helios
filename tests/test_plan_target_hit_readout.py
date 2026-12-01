@@ -132,7 +132,7 @@ def test_build_held_filter_and_counts():
     out = src.build(plans, verdicts, bars, all_plans=False)
     assert [r["plan_id"] for r in out["records"]] == [10, 12]
     assert out["counts"] == {"plans": 3, "held": 2, "read": 2, "with_target": 2,
-                             "with_session": 2, "hit": 1}
+                             "with_session": 2, "hit": 1, "nonfinite": 0, "nonfinite_after": 0}
     pp = out["per_period"]
     assert pp[(10, "before hit", "FOLLOW", "within plan", "HOLD")] == 1
     assert pp[(10, "hit session", "DIVERGE", "target reached", "HOLD")] == 2
@@ -161,6 +161,54 @@ def test_render_percent_only():
     assert empty.count("None.") == 3
 
 
+# ── non-finite values (eng-candidates 2026-11-26 #2) ───────────────────────
+
+NAN, INF = float("nan"), float("inf")
+
+
+def test_a_nan_close_before_the_hit_stops_the_search_and_is_named():
+    r = src.analyse(_plan(), _bars([100, 105, NAN, 111, 115]))
+    assert r["nonfinite"] == _days(3)[2].isoformat() and r["hit_date"] is None
+    assert r["target_vs_entry_pct"] == 10.0
+
+
+def test_a_nan_close_after_the_hit_keeps_the_hit_and_blanks_the_rest():
+    r = src.analyse(_plan(), _bars([100, 111, 115, INF, 112]))
+    assert r["hit_date"] == _days(2)[1].isoformat() and r["nonfinite"] is None
+    assert r["nonfinite_after"] == [_days(4)[3].isoformat()]
+    for k in ("fwd5_vs_target_pct", "peak_vs_entry_pct", "latest_vs_entry_pct",
+              "giveback_from_peak_pct", "max_drawdown_from_peak_pct", "peak_date"):
+        assert r[k] is None
+
+
+def test_a_nan_entry_or_target_is_non_finite():
+    p = _plan(target=NAN)
+    assert src.analyse(p, _bars([100, 111]))["nonfinite"] == "level"
+    p = _plan()
+    p["entry_price"] = INF
+    r = src.analyse(p, _bars([100, 111]))
+    assert r["nonfinite"] == "level" and r["target_vs_entry_pct"] is None
+
+
+def test_the_creation_session_is_not_read():
+    r = src.analyse(_plan(), _bars([NAN, 105, 111]))
+    assert r["nonfinite"] is None and r["sessions_to_hit"] == 2
+
+
+def test_build_and_render_count_name_and_split_non_finite():
+    plans, verdicts, bars = _fixture()
+    bars["CCC"] = _bars([100, NAN, 102, 103, 104, 105])
+    bars["AAA"] = _bars([100, 105, 111, 115, NAN, 108])
+    out = src.build(plans, verdicts, bars, all_plans=False)
+    assert out["counts"]["nonfinite"] == 1 and out["counts"]["nonfinite_after"] == 1
+    assert out["reached"][("non-finite", "HOLD")] == 1 and ("no close hit", "HOLD") not in out["reached"]
+    text = src.render(out, "live", D0, False, "abc1234", "2026-11-09")
+    assert (f"Non-finite (a NaN or infinite entry, target or close; no bar dropped): 1 plans with "
+            f"no hit searched past one: CCC plan 12 ({_days(2)[1]}); 1 hits with one after the "
+            f'hit (after-hit figures "-"): AAA plan 10 ({_days(5)[4]}).') in text
+    assert "| non-finite | 0 | 1 | 1 |" in text
+    assert "nan" not in text and "inf |" not in text
+    json.dumps(out["records"], allow_nan=False)                 # the export holds no NaN
 # ── main ────────────────────────────────────────────────────────────────────
 
 def test_db_root(tmp_path):

@@ -11,7 +11,11 @@ a split factor (within 3% of 2, 3, 4, 5, 8, 10, 3/2 or their inverses) or at
 or beyond 1/3 or 3, with the step date (first day on the new basis), the
 ratio, the 20-bar median volume after over before (from the step day), the
 largest of the first 3 volumes over the after-median, and the stored rows
-dated before the step (the rows a rescale would change).
+dated before the step (the rows a rescale would change). A one-day step
+whose close or previous close is NaN or infinite can't be compared (a NaN
+fails every test, so it would be skipped silently, and an infinite close
+reads as a break): it is not a candidate, and the dry run counts and names
+it. No row is dropped or changed by the dry run (whether to is Luke's).
 
     env -C ~/Desktop/trading_bot SUPABASE_PORT=6543 venv/bin/python scripts/rescale_stale_head.py [--ticker SNDK ...]
 
@@ -23,7 +27,9 @@ multiplies open/high/low/close of the ticker's rows dated before the step by
 the factor and divides their volume by it. --before defaults to the ticker's
 only candidate step; with several it is required. Refused when the stored
 step is no longer within 10% of the factor (already applied, or the wrong
-factor). Prints ratios and counts only.
+factor), and refused without --before when the ticker has a step that
+can't be compared (a non-finite close could hide the real step). Prints
+ratios and counts only.
 """
 from __future__ import annotations
 
@@ -55,10 +61,26 @@ def _median_pos(xs):
     return statistics.median(xs) if len(xs) >= 5 else None
 
 
+def _finite(v) -> bool:
+    """False only for a NaN or infinite number; None counts as finite
+    (scripts/_bar_qa.py's is_finite)."""
+    return _bar_qa().is_finite(v)
+
+
+def nonfinite_steps(rows: list[dict]) -> list[str]:
+    """Dates (the later day) of the one-day steps candidates() can't compare:
+    the close or the previous close is NaN or infinite. Pure."""
+    return [str(rows[i]["date"])[:10] for i in range(1, len(rows))
+            if not (_finite(rows[i - 1]["close"]) and _finite(rows[i]["close"]))]
+
+
 def candidates(rows: list[dict]) -> list[dict]:
-    """Candidate steps in one ticker's stored rows (oldest first)."""
+    """Candidate steps in one ticker's stored rows (oldest first). A step with
+    a non-finite close is not one (nonfinite_steps names it)."""
     out = []
     for i in range(1, len(rows)):
+        if not (_finite(rows[i - 1]["close"]) and _finite(rows[i]["close"])):
+            continue
         a, b = float(rows[i - 1]["close"]), float(rows[i]["close"])
         if a <= 0 or b <= 0:
             continue
@@ -110,6 +132,11 @@ def apply(conn, ticker: str, factor: float, before: str | None) -> dict:
         rows = _rows(cur, ticker)
         cands = candidates(rows)
         if before is None:
+            bad = nonfinite_steps(rows)
+            if bad:
+                conn.rollback()
+                raise ValueError(f"{ticker}: {len(bad)} one-day step(s) with a non-finite close "
+                                 f"(first {bad[0]}) can't be compared; pass --before")
             if len(cands) != 1:
                 conn.rollback()
                 raise ValueError(f"{ticker}: {len(cands)} candidate steps; pass --before")
@@ -128,13 +155,19 @@ def apply(conn, ticker: str, factor: float, before: str | None) -> dict:
             "step_ratio_was": step["ratio"]}
 
 
+_BAR_QA = None
+
+
 def _bar_qa():
-    """scripts/_bar_qa.py (the non-finite bar flag) as a module."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_bar_qa.py")
-    spec = importlib.util.spec_from_file_location("_bar_qa", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    """scripts/_bar_qa.py (the non-finite bar flag) as a module, loaded once."""
+    global _BAR_QA
+    if _BAR_QA is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_bar_qa.py")
+        spec = importlib.util.spec_from_file_location("_bar_qa", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _BAR_QA = mod
+    return _BAR_QA
 
 
 def main(argv=None) -> int:
@@ -167,6 +200,9 @@ def main(argv=None) -> int:
             print(f"{t} | {c['step_date']} | x{c['ratio']} | {c['nearest']} | {c['volume_ratio']} | "
                   f"{c['spike_ratio']} | {c['rows_before']}")
         print(f"{len(found)} candidate step(s).")
+        skipped = [(t, d) for t in sorted(seen) for d in nonfinite_steps(seen[t])]
+        print(f"one-day steps not compared (a NaN or infinite close): {len(skipped)}"
+              + (f" ({', '.join(f'{t} {d}' for t, d in skipped)})" if skipped else ""))
         print(_bar_qa().flag_line(seen))   # flag only (scripts/_bar_qa.py)
         return 0
     finally:

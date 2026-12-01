@@ -57,3 +57,13 @@ def test_own_provenance_of_non_verdict_rows_is_still_counted():
     assert "| provenance.would_pass_held_negative | 1 | 1 |" in text
     assert "| provenance.plan_id | 1 |  |" in text and "| provenance.code_sha | 1 |  |" in text
     assert "| decision.route_exit | 1 |  |" in text and "| ROUTE_NO_PRICE | 1 |" in text
+
+
+def test_main_refuses_without_the_pooler_port(monkeypatch, capsys):
+    """No db import and exit code 2 unless SUPABASE_PORT is 6543."""
+    import sys
+    monkeypatch.setenv("SUPABASE_PORT", "5432")
+    monkeypatch.setattr(sys, "argv", ["shadow_readout.py"])
+    monkeypatch.setitem(sys.modules, "db", None)   # any import of db would raise
+    assert shadow_readout.main() == 2
+    assert "6543" in capsys.readouterr().err

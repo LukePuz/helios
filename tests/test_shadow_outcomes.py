@@ -197,3 +197,20 @@ def test_fetch_only_reads():
 def test_activity_rows_of_another_env_are_dropped():
     assert so._row_env_ok({"env": "live"}, "live") and so._row_env_ok({}, "live")
     assert not so._row_env_ok({"env": "paper"}, "live")
+
+
+# ---------------------------------------------------------------- non-finite closes
+
+def test_a_decimal_nan_close_is_named_in_the_forward_table_not_counted_pending():
+    """eng-candidates 2026-11-26 #2: the fetch keeps price_history's Decimals;
+    a NaN close reaches forward_readout's guard and is named, not averaged."""
+    from decimal import Decimal
+    bars = {t: [(d, Decimal(str(round(c, 6)))) for d, c in s] for t, s in _bars().items()}
+    i = DATES.index(DATES[3]) + 5
+    bars["NVDA"][i] = (bars["NVDA"][i][0], Decimal("NaN"))
+    trim = [("AMD", _ts(DATES[2]), _cand(below_both_sma=False, time_stop=True)),
+            ("NVDA", _ts(DATES[3]), _cand(below_both_sma=True, time_stop=False))]
+    text = so.section_held_exit(trim, bars, SINCE, "live", "x")
+    assert "| below_both_sma: fire | 5 | 1 | 0 | 1 (NVDA) | 1 |" in text
+    assert "| time_stop: fire | 5 | 1 | 0 | 0 | 1 |" in text
+    assert "nan" not in text.lower().replace("non-finite", "")

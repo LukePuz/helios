@@ -36,6 +36,13 @@ plan_why and final_action. A separate table counts every verdict on the
 plans read whose plan_why is "target reached" (the live price at the
 verdict, not a close) by whether the plan has a close hit.
 
+Non-finite values (NaN or infinite, which fail every comparison): a plan
+whose entry or target is one, or whose life has one as a close at or before
+the hit (any session when none), has no hit searched past it and is counted
+and named as non-finite (not as "no close hit"); a hit whose later closes
+hold one keeps the hit and leaves the after-hit figures "-", named. No bar
+is dropped or changed (whether to is Luke's).
+
 Percent only: no price, level or account figure is printed or exported.
 No rule, threshold or rate is chosen; the export (--export, JSON, the same
 percentages) lets another be applied.
@@ -130,6 +137,12 @@ def _et_day(t) -> date | None:
     return t.astimezone(NY).date() if t else None
 
 
+def _finite(v) -> bool:
+    """False only for a NaN or infinite number; None counts as finite
+    (scripts/_bar_qa.py's is_finite)."""
+    return _bar_qa().is_finite(v)
+
+
 def life_sessions(bars: list[dict], created_at, closed_at) -> list[dict]:
     """The plan's full sessions: 09:30 ET open at or after created_at and, when
     closed, 16:00 ET close at or before closed_at. bars sorted by date."""
@@ -153,7 +166,8 @@ def analyse(plan: dict, bars: list[dict]) -> dict:
            "source": plan.get("source"), "revision": plan.get("revision"),
            "status": plan.get("status"), "close_reason": plan.get("close_reason"),
            "created_et": _fmt(plan.get("created_at")), "closed_et": _fmt(plan.get("closed_at")),
-           "target_vs_entry_pct": _pct(target, entry), "life_sessions": len(life),
+           "target_vs_entry_pct": None, "life_sessions": len(life),
+           "nonfinite": None, "nonfinite_after": None,
            "hit_date": None, "sessions_to_hit": None, "hit_close_vs_target_pct": None,
            "hit_close_vs_entry_pct": None, "sessions_since_hit": None,
            **{f"fwd{n}_vs_target_pct": None for n in HORIZONS},
@@ -161,9 +175,20 @@ def analyse(plan: dict, bars: list[dict]) -> dict:
            "peak_date": None, "peak_vs_entry_pct": None, "latest_date": None,
            "latest_vs_entry_pct": None, "latest_vs_target_pct": None,
            "giveback_from_peak_pct": None, "max_drawdown_from_peak_pct": None}
+    if not (_finite(entry) and _finite(target)):
+        rec["nonfinite"] = "level"
+        return rec
+    rec["target_vs_entry_pct"] = _pct(target, entry)
     if target is None:
         return rec
-    hit_i = next((i for i, b in enumerate(life) if b["close"] >= target), None)
+    hit_i = None
+    for i, b in enumerate(life):
+        if not _finite(b["close"]):
+            rec["nonfinite"] = b["date"].isoformat()   # no hit is searched past it
+            return rec
+        if b["close"] >= target:
+            hit_i = i
+            break
     if hit_i is None:
         return rec
     hit = life[hit_i]
@@ -172,6 +197,10 @@ def analyse(plan: dict, bars: list[dict]) -> dict:
                hit_close_vs_target_pct=_pct(hit["close"], target),
                hit_close_vs_entry_pct=_pct(hit["close"], entry),
                sessions_since_hit=len(after))
+    bad = [b["date"].isoformat() for b in after if not _finite(b["close"])]
+    if bad:
+        rec["nonfinite_after"] = bad   # the after-hit figures stay None
+        return rec
     for n in HORIZONS:
         if len(after) >= n:
             rec[f"fwd{n}_vs_target_pct"] = _pct(after[n - 1]["close"], target)
@@ -221,6 +250,7 @@ def build(plans: list[dict], verdicts: list[tuple], bars: dict, all_plans: bool)
     chosen = [p for p in plans if all_plans or str(p["id"]) in held]
     recs = [analyse(p, bars.get(p["ticker"], [])) for p in chosen]
     hits = {str(r["plan_id"]): r for r in recs if r["hit_date"]}
+    nonfinite = {str(r["plan_id"]) for r in recs if r["nonfinite"]}
     per_period = Counter()
     reached = Counter()
     for r in recs:
@@ -230,13 +260,15 @@ def build(plans: list[dict], verdicts: list[tuple], bars: dict, all_plans: bool)
                 per_period[(r["plan_id"], period(ts, hits[pid]["hit_date"]),
                             rel or "none", why or "none", final or "none")] += 1
             if why == TARGET_REACHED:
-                reached[("close hit" if pid in hits else "no close hit", final or "none")] += 1
+                reached[("close hit" if pid in hits else "non-finite" if pid in nonfinite
+                         else "no close hit", final or "none")] += 1
     return {"records": recs, "per_period": per_period, "reached": reached,
             "counts": {"plans": len(plans), "held": sum(str(p["id"]) in held for p in plans),
                        "read": len(chosen),
                        "with_target": sum(_num(p.get("target_price")) is not None for p in chosen),
                        "with_session": sum(r["life_sessions"] > 0 for r in recs),
-                       "hit": len(hits)}}
+                       "hit": len(hits), "nonfinite": len(nonfinite),
+                       "nonfinite_after": sum(bool(r["nonfinite_after"]) for r in recs)}}
 
 
 def _c(v) -> str:
@@ -255,6 +287,15 @@ def render(out: dict, env: str, since: date, all_plans: bool, head: str,
              f"Plans: {k['plans']} (held {k['held']}); read {k['read']}; with a target "
              f"{k['with_target']}; with a full session in their life {k['with_session']}; "
              f"with a close hit {k['hit']}.", "",
+             f"Non-finite (a NaN or infinite entry, target or close; no bar dropped): "
+             f"{k['nonfinite']} plans with no hit searched past one"
+             + (": " + ", ".join(f"{r['ticker']} plan {r['plan_id']} ({r['nonfinite']})"
+                                 for r in out["records"] if r["nonfinite"]) if k["nonfinite"] else "")
+             + f"; {k['nonfinite_after']} hits with one after the hit (after-hit figures \"-\")"
+             + (": " + ", ".join(f"{r['ticker']} plan {r['plan_id']} "
+                                 f"({', '.join(r['nonfinite_after'])})"
+                                 for r in out["records"] if r["nonfinite_after"])
+                if k["nonfinite_after"] else "") + ".", "",
              "## Plans whose close reached the target", ""]
     hits = [r for r in out["records"] if r["hit_date"]]
     if hits:
@@ -274,8 +315,8 @@ def render(out: dict, env: str, since: date, all_plans: bool, head: str,
                 f"| {_c(r['hit_close_vs_target_pct'])} | "
                 + " | ".join(_c(r[f"fwd{n}_vs_target_pct"]) for n in HORIZONS)
                 + f" | {_c(r[lo])} | {r['sessions_since_hit']} "
-                f"| {_c(r['peak_vs_entry_pct'])} ({r['peak_date']}) "
-                f"| {_c(r['latest_vs_entry_pct'])} ({r['latest_date']}) "
+                f"| {_c(r['peak_vs_entry_pct'])} ({r['peak_date'] or '-'}) "
+                f"| {_c(r['latest_vs_entry_pct'])} ({r['latest_date'] or '-'}) "
                 f"| {_c(r['latest_vs_target_pct'])} | {_c(r['giveback_from_peak_pct'])} "
                 f"| {_c(r['max_drawdown_from_peak_pct'])} |")
     else:
@@ -297,7 +338,7 @@ def render(out: dict, env: str, since: date, all_plans: bool, head: str,
     if rc:
         cols = sorted({c for _, c in rc})
         lines += ["| | " + " | ".join(cols) + " | all |", "|---|" + "---:|" * (len(cols) + 1)]
-        for row in ("close hit", "no close hit"):
+        for row in ("close hit", "no close hit", "non-finite"):
             cells = [rc.get((row, c), 0) for c in cols]
             lines.append(f"| {row} | " + " | ".join(map(str, cells)) + f" | {sum(cells)} |")
     else:
@@ -305,13 +346,19 @@ def render(out: dict, env: str, since: date, all_plans: bool, head: str,
     return "\n".join(lines).rstrip() + "\n"
 
 
+_BAR_QA = None
+
+
 def _bar_qa():
-    """scripts/_bar_qa.py (the non-finite bar flag) as a module."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_bar_qa.py")
-    spec = importlib.util.spec_from_file_location("_bar_qa", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    """scripts/_bar_qa.py (the non-finite bar flag) as a module, loaded once."""
+    global _BAR_QA
+    if _BAR_QA is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_bar_qa.py")
+        spec = importlib.util.spec_from_file_location("_bar_qa", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _BAR_QA = mod
+    return _BAR_QA
 
 
 def main(argv=None) -> int:

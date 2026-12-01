@@ -155,3 +155,56 @@ def test_the_constants_match_the_writer_when_it_is_there():
 def test_weekly_readouts_does_not_load_it():
     with open(os.path.join(_ROOT, "weekly_readouts.py")) as f:
         assert "unrouted_verdict_forward_readout" not in f.read()
+
+
+# --- non-finite rows (batch 1136 row 6; eng-candidates 2026-11-27 #1) ---
+
+def _nf_row(t, et, event, action="HOLD", **kw):
+    """A row-6 non-finite row: its own ':nonfinite' key, nonfinite true, no move."""
+    return _row(t, et, event, action=action, nonfinite=True, move_pct=None,
+                nonfinite_side="forward", shadow_key=f"live:{t}:{et}:{event}:nonfinite", **kw)
+
+
+def _nf_rows():
+    return [_row("NVDA", "2026-11-20", "forward_5"),
+            _row("SNDK", "2026-11-20", "forward_5"),
+            _nf_row("SNDK", "2026-11-20", "forward_10"),
+            _nf_row("MU", "2026-11-21", "forward_5", action="WATCH"),
+            _row("SNDK", "2026-11-20", "expired", sessions=20, window_complete=True,
+                 forward_logged=["forward_5"], nonfinite_events=["forward_10"])]
+
+
+def test_nonfinite_rows_are_counted_apart_by_event_with_their_tickers():
+    res = uvf.build(_nf_rows(), None, rows_ever=5, today=TODAY)
+    r = res["rows"]
+    assert r["rows"] == 5 and r["records_seen"] == 3
+    assert r["by_event"] == {"expired": 1, "forward_5": 2}               # finite rows only
+    assert "HOLD forward_10" not in r["by_action_event"] and "WATCH forward_5" not in r["by_action_event"]
+    assert r["nonfinite_by_event"] == {"forward_10": 1, "forward_5": 1}
+    assert r["nonfinite_tickers"] == "MU, SNDK"
+    assert r["expired_missing_forward"] == {"forward_5": 0, "forward_10": 1, "forward_20": 1}
+    assert r["expired_missing_nonfinite"] == {"forward_5": 0, "forward_10": 1, "forward_20": 0}
+    m, = res["missing"]
+    assert (m["ticker"], m["missing"], m["nonfinite"]) == ("SNDK", ["forward_10", "forward_20"],
+                                                           ["forward_10"])
+
+
+def test_nonfinite_counts_render_without_a_move_or_nan():
+    book = json.dumps({"a": {**_rec("SNDK", "2026-12-20"), "nonfinite_seen": {"forward_5": "2026-12-29"}},
+                       "b": _rec("NVDA", "2026-12-20")})
+    res = uvf.build(_nf_rows(), book, rows_ever=5, today=TODAY)
+    assert res["book"]["nonfinite_seen_events"] == {"forward_5": 1}
+    md = uvf.render(res, "live", "2026-11-26", "2026-12-30")
+    js = json.dumps(res, default=str)
+    assert "| nonfinite_by_event | forward_10 1, forward_5 1 |" in md
+    assert "| nonfinite_tickers | MU, SNDK |" in md
+    assert "| missing | of these, non-finite close |" in md
+    assert "| forward_10, forward_20 | forward_10 |" in md
+    assert "3.21" not in md and "move" not in js and "nan" not in md.lower()
+
+
+def test_no_nonfinite_rows_reads_none_and_zero():
+    res = uvf.build([_row("NVDA", "2026-11-20", "forward_5")], None, rows_ever=1, today=TODAY)
+    r = res["rows"]
+    assert r["nonfinite_by_event"] == {} and r["nonfinite_tickers"] == "none"
+    assert r["expired_missing_nonfinite"] == {"forward_5": 0, "forward_10": 0, "forward_20": 0}

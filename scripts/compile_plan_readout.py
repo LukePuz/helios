@@ -37,6 +37,10 @@ Sections, all counts and percentages, levels as % from the record's price:
   - time_stop: whether the date passed before the exit day.
 No thresholds are chosen here: distributions are described and any count
 with n < 5 is marked insufficient.
+A lot whose bars after the entry day, record values or exit price hold a
+NaN or infinite number is counted and named and kept out of sections 2-4
+(a NaN fails every comparison); no bar is dropped or changed (whether to
+is Luke's). The last line is scripts/_bar_qa.py's flag of all loaded bars.
 
     env -C ~/Desktop/trading_bot SUPABASE_PORT=6543 venv/bin/python \
         scripts/compile_plan_readout.py [--since 2026-08-17] [--out FILE]
@@ -135,6 +139,12 @@ def pick_record(lot: dict, approval: dict | None, plans: list[dict]) -> dict | N
             "actual_stop": actual, "stop_gap_pct": gap}
 
 
+def _finite(v) -> bool:
+    """False only for a NaN or infinite number; None counts as finite
+    (scripts/_bar_qa.py's is_finite)."""
+    return _bar_qa().is_finite(v)
+
+
 def _first(sessions: list[dict], hit) -> int | None:
     return next((i for i, b in enumerate(sessions) if hit(b)), None)
 
@@ -153,9 +163,27 @@ def analyse_lot(lot: dict, rec: dict | None, bars: list[dict]) -> dict:
     if not rec:
         return out
     price = rec.get("price")
-    out["pct"] = {k: (round((rec[k] / price - 1) * 100, 2) if rec.get(k) and price else None)
+    out["pct"] = {k: (round((rec[k] / price - 1) * 100, 2)
+                      if rec.get(k) and price and _finite(rec[k]) and _finite(price) else None)
                   for k in LEVELS + ("actual_stop",)}
     stop, t1, add = rec.get("structural_stop"), rec.get("t1"), rec.get("add_trigger")
+    ts = rec.get("time_stop")
+    if ts and exit_d:
+        out["time_stop_passed"] = ts < exit_d
+
+    # A NaN makes every comparison below False and every return NaN, so a lot
+    # whose bars after the entry day, record values or exit price hold a NaN
+    # or infinite number is named and kept out of the bar sections
+    # (eng-candidates 2026-11-26 #2). No bar is dropped or changed.
+    nf_bars = [b["date"] for b in after_entry
+               if not all(_finite(b.get(k)) for k in ("high", "low", "close"))]
+    nf_levels = [k for k in ("price",) + LEVELS + ("actual_stop", "stop_gap_pct")
+                 if not _finite(rec.get(k))]
+    if not _finite(lot.get("exit_price")):
+        nf_levels.append("exit_price")
+    if nf_bars or nf_levels:
+        out["nonfinite"] = {"bars": [str(d) for d in nf_bars], "levels": nf_levels}
+        return out
 
     # t1 against the stop-out session (lot life) and the structural stop.
     if t1:
@@ -210,10 +238,6 @@ def analyse_lot(lot: dict, rec: dict | None, bars: list[dict]) -> dict:
                 "max_high_pct": round((max(b["high"] for b in rest) / c - 1) * 100, 2) if rest else None,
                 "min_low_pct": round((min(b["low"] for b in rest) / c - 1) * 100, 2) if rest else None,
                 "structural_after": bool(stop and any(b["low"] <= stop for b in rest))}
-
-    ts = rec.get("time_stop")
-    if ts and exit_d:
-        out["time_stop_passed"] = ts < exit_d
     return out
 
 
@@ -237,9 +261,23 @@ def _tally(labels: list[str], order: tuple) -> list[str]:
     return [f"| {lab} | {count(labels.count(lab), n)} |" for lab in order]
 
 
+def _nonfinite_names(rows: list[dict]) -> str:
+    """'NVDA lot 3 (bars 2026-11-04; levels t1), ...' for the rows flagged
+    non-finite."""
+    out = []
+    for r in rows:
+        nf = r["nonfinite"]
+        parts = ([f"bars {', '.join(nf['bars'])}"] if nf["bars"] else []) + \
+                ([f"levels {', '.join(nf['levels'])}"] if nf["levels"] else [])
+        out.append(f"{r['lot']['ticker']} lot {r['lot']['id']} ({'; '.join(parts)})")
+    return ", ".join(out)
+
+
 def readout(recs: list[dict], open_recs: list[dict], since: date, env: str, head: str,
             now: datetime) -> str:
     have = [r for r in recs if r["rec"]]
+    nfl = [r for r in have if r.get("nonfinite")]
+    ok = [r for r in have if not r.get("nonfinite")]
     names = sorted({r["lot"]["ticker"] for r in have})
     src = [r["rec"]["source"] for r in have]
     last_bar = max((r.get("last_bar") for r in recs if r.get("last_bar")), default=None)
@@ -253,19 +291,24 @@ def readout(recs: list[dict], open_recs: list[dict], since: date, env: str, head
              f"{src.count('trade_plans')} from trade_plans). Without one: {len(recs) - len(have)} "
              "(entered before the records existed). Lots of one name that exit together share "
              "the same bars, so they aren't independent.", "",
+             f"Non-finite: {len(nfl)} lots with a NaN or infinite bar after the entry day, record "
+             "value or exit price" + (f": {_nonfinite_names(nfl)}" if nfl else "") + ". They are "
+             "out of sections 2-4 (a NaN fails every comparison); no bar is dropped or changed.", "",
              "## 1. Structural stop vs placed stop at entry", "",
              "stop_gap_pct = (placed - structural) / price * 100; + = placed tighter "
              "(structural below it), - = structural above it.", ""]
     for label, rows in (("closed lots", have), ("open lots (not in the sections below)",
                                                  [r for r in open_recs if r["rec"]])):
-        gaps = [r["rec"]["stop_gap_pct"] for r in rows if r["rec"].get("stop_gap_pct") is not None]
+        vals = [r["rec"]["stop_gap_pct"] for r in rows if r["rec"].get("stop_gap_pct") is not None]
+        gaps = [g for g in vals if _finite(g)]
         n = len(gaps)
         lines += [f"- {label}: structural below placed {count(sum(g > 0 for g in gaps), n)}, "
                   f"above {count(sum(g < 0 for g in gaps), n)}, equal "
                   f"{count(sum(g == 0 for g in gaps), n)}; no comparison "
-                  f"{len(rows) - n}. Distribution: {describe(gaps)}."]
+                  f"{len(rows) - len(vals)}; non-finite {len(vals) - n}. "
+                  f"Distribution: {describe(gaps)}."]
 
-    stopped = [r for r in have if r["stopped"]]
+    stopped = [r for r in ok if r["stopped"]]
     lh = [r for r in stopped if r.get("later_high")]
     lines += ["", "## 2. Stopped-out lots: structural stop before the later high", "",
               f"Stopped-out (broker_exit) lots with a record: {len(stopped)}; with bars after the "
@@ -285,8 +328,8 @@ def readout(recs: list[dict], open_recs: list[dict], since: date, env: str, head
               f"Sessions from exit to the later high: "
               f"{describe([float(r['later_high']['sessions_after_exit']) for r in lh])}."]
 
-    t1s = [r["t1_vs_stopout"] for r in have if "t1_vs_stopout" in r]
-    t1x = [r["t1_vs_structural"] for r in have if "t1_vs_structural" in r]
+    t1s = [r["t1_vs_stopout"] for r in ok if "t1_vs_stopout" in r]
+    t1x = [r["t1_vs_structural"] for r in ok if "t1_vs_structural" in r]
     lines += ["", "## 3. t1 touched before the stop", "",
               f"Against the placed stop (lot life, entry day excluded; {len(t1s)} lots with t1):", "",
               "| | lots |", "|---|---|"]
@@ -296,7 +339,7 @@ def readout(recs: list[dict], open_recs: list[dict], since: date, env: str, head
               f"{len(t1x)} lots with both):", "", "| | lots |", "|---|---|"]
     lines += _tally(t1x, ("t1 first", "same session", "structural first", "neither"))
 
-    adds = [r["add"] for r in have if "add" in r]
+    adds = [r["add"] for r in ok if "add" in r]
     fired = [a for a in adds if a["fired"]]
     lines += ["", "## 4. add_trigger (first close at or over it during the lot)", "",
               f"Lots with an add_trigger: {len(adds)}; fired: {count(len(fired), len(adds))}.", ""]
@@ -320,7 +363,7 @@ def readout(recs: list[dict], open_recs: list[dict], since: date, env: str, head
               "| lot | name | record | stop % | placed % | gap | t1 % | add % | sessions | exit | "
               "t1 vs stop-out | t1 vs structural | later high: structural through before | add fired |",
               "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
-    f = lambda v: "-" if v is None else f"{v:+.1f}"
+    f = lambda v: "-" if v is None else "non-finite" if not _finite(v) else f"{v:+.1f}"
     for r in sorted(recs, key=lambda r: (_aware(r["lot"]["entry_date"]), r["lot"]["id"])):
         lot, rec = r["lot"], r["rec"]
         ex = lot.get("exit_source") or "unrecorded"
@@ -329,6 +372,13 @@ def readout(recs: list[dict], open_recs: list[dict], since: date, env: str, head
                          f"{r['life_sessions']} | {ex} | - | - | - | - |")
             continue
         pc, lhr, a = r["pct"], r.get("later_high"), r.get("add")
+        if r.get("nonfinite"):
+            lines.append(
+                f"| {lot['id']} | {lot['ticker']} | {rec['source']} | {f(pc['structural_stop'])} | "
+                f"{f(pc['actual_stop'])} | {f(rec.get('stop_gap_pct'))} | {f(pc['t1'])} | "
+                f"{f(pc['add_trigger'])} | {r['life_sessions']} | {ex} | non-finite | non-finite | "
+                f"non-finite | non-finite |")
+            continue
         lines.append(
             f"| {lot['id']} | {lot['ticker']} | {rec['source']} | {f(pc['structural_stop'])} | "
             f"{f(pc['actual_stop'])} | {f(rec.get('stop_gap_pct'))} | {f(pc['t1'])} | "
@@ -401,13 +451,19 @@ def _fetch(since: date, env: str):
     return lots, open_lots, approvals, plans, bars
 
 
+_BAR_QA = None
+
+
 def _bar_qa():
-    """scripts/_bar_qa.py (the non-finite bar flag) as a module."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_bar_qa.py")
-    spec = importlib.util.spec_from_file_location("_bar_qa", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    """scripts/_bar_qa.py (the non-finite bar flag) as a module, loaded once."""
+    global _BAR_QA
+    if _BAR_QA is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_bar_qa.py")
+        spec = importlib.util.spec_from_file_location("_bar_qa", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _BAR_QA = mod
+    return _BAR_QA
 
 
 def main() -> None:

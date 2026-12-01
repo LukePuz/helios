@@ -6,6 +6,8 @@ import importlib.util
 import inspect
 import os
 import re
+
+import pytest
 from datetime import date, datetime, timedelta, timezone
 
 _PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -291,3 +293,49 @@ def test_readout_has_distance_section_for_both_pairs_and_rules():
     assert "| 2-3 | 6 | 6 of 6 (100%) | 0 of 6 (0%) | 0 of 6 (0%) | 0 of 6 (0%) |" in text
     # compiled: stop -12%, t1 +10% -> ratio 0.83, all 6 up first
     assert "| <1 | 6 | 0 of 6 (0%) | 6 of 6 (100%) | 0 of 6 (0%) | 0 of 6 (0%) |" in text
+
+
+# --- non-finite values (eng-candidates 2026-11-26 #2) ------------------------
+
+NAN, INF = float("nan"), float("inf")
+
+
+def test_a_nan_low_before_the_first_hit_is_non_finite_not_no_hit():
+    s = [_bar(DAYS[1], 100.0), _bar(DAYS[2], 100.0, lo=NAN), _bar(DAYS[3], 85.0)]
+    r = _score(s)
+    assert r == {"outcome": "non-finite", "index": None, "date": None,
+                 "nonfinite": str(DAYS[2])}
+    # The close rule doesn't read the low: it still scores.
+    assert _score(s, rule="close")["outcome"] == "down first"
+
+
+def test_a_nan_bar_after_the_first_hit_does_not_matter():
+    s = [_bar(DAYS[1], 85.0), _bar(DAYS[2], NAN)]
+    assert _score(s)["outcome"] == "down first" and _score(s, rule="close")["outcome"] == "down first"
+
+
+def test_a_nan_close_with_nothing_hit_is_non_finite():
+    s = [_bar(DAYS[1], 100.0), _bar(DAYS[2], NAN, hi=101.0, lo=99.0)]
+    assert _score(s, rule="close")["outcome"] == "non-finite"
+    assert _score(s)["outcome"] == "neither, horizon over"     # intraday reads finite low/high
+
+
+@pytest.mark.parametrize("kw", [{"down": NAN}, {"up": INF}, {"entry": NAN}])
+def test_a_non_finite_level_or_entry_is_non_finite(kw):
+    assert _score([_bar(DAYS[1], 100.0)], **kw)["nonfinite"] == "level"
+
+
+def test_readout_names_non_finite_pairs_and_keeps_them_unscored():
+    plans, bars = _fixture(3)
+    bars["NVDA"][0] = _bar(DAYS[1], NAN)
+    plans[1]["t1"] = NAN
+    text = pfr.build(plans, bars, date(2026, 11, 1), "live", "abc1234", NOW)
+    assert "| outcome | plans (of 0 scored) |" in text
+    assert ("Non-finite (NaN or infinite level, or bar value at or before the first hit; not "
+            f"scored, no bar dropped): 3: NVDA plan 1 ({DAYS[1]}), NVDA plan 2 ({DAYS[1]}), "
+            f"NVDA plan 3 ({DAYS[1]}).") in text
+    assert "level missing 0, non-finite 3." in text
+    assert f"NVDA plan 2 (level)" in text                       # the compiled pair's NaN t1
+    assert not re.search(r"\b(nan|inf)\b", text)
+    clean = pfr.build(*_fixture(3), date(2026, 11, 1), "live", "abc1234", NOW)
+    assert "not scored, no bar dropped): 0." in clean

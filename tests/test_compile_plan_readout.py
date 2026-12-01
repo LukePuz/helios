@@ -346,3 +346,74 @@ def test_fetch_is_read_only():
     assert "rollback()" in src
     for word in ("INSERT", "UPDATE", "DELETE", "commit("):
         assert word not in src
+
+
+# --- non-finite values (eng-candidates 2026-11-26 #2) ------------------------
+
+NAN, INF = float("nan"), float("inf")
+NOW = datetime(2026, 11, 25, 12, tzinfo=timezone.utc)
+
+
+def test_a_nan_close_in_the_lot_life_flags_the_lot_and_drops_nothing():
+    bars = [_bar(DAYS[1], 105.0, hi=110.5), _bar(DAYS[2], NAN), _bar(DAYS[3], 95.0, lo=93.0)]
+    before = [dict(b) for b in bars]
+    r = cpr.analyse_lot(_lot(exit_=DAYS[3]), _rec(), bars)
+    assert r["nonfinite"] == {"bars": [str(DAYS[2])], "levels": []}
+    for k in ("t1_vs_stopout", "t1_vs_structural", "later_high", "add"):
+        assert k not in r
+    assert r["life_sessions"] == 3 and r["pct"]["t1"] == 10.0
+    assert len(bars) == 3 and all(a == b or (a["close"] != a["close"]) for a, b in zip(bars, before))
+
+
+def test_an_infinite_high_after_the_exit_flags_the_lot():
+    bars = [_bar(DAYS[1], 100.0), _bar(DAYS[2], 95.0, lo=93.0), _bar(DAYS[4], 100.0, hi=INF)]
+    r = cpr.analyse_lot(_lot(exit_=DAYS[2]), _rec(), bars)
+    assert r["nonfinite"]["bars"] == [str(DAYS[4])]
+    assert "later_high" not in r
+
+
+def test_the_entry_day_bar_is_not_read_so_it_does_not_flag():
+    bars = [_bar(DAYS[0], NAN), _bar(DAYS[1], 105.0, hi=110.5), _bar(DAYS[2], 95.0, lo=93.0)]
+    r = cpr.analyse_lot(_lot(exit_=DAYS[2]), _rec(), bars)
+    assert "nonfinite" not in r and r["t1_vs_stopout"] == "t1 first"
+
+
+def test_a_nan_record_level_or_exit_price_flags_the_lot():
+    bars = [_bar(DAYS[1], 105.0, hi=110.5), _bar(DAYS[2], 95.0, lo=93.0)]
+    r = cpr.analyse_lot(_lot(exit_=DAYS[2]), _rec(t1=NAN), bars)
+    assert r["nonfinite"] == {"bars": [], "levels": ["t1"]}
+    assert r["pct"]["t1"] is None and r["pct"]["structural_stop"] == -10.0
+    r = cpr.analyse_lot(_lot(exit_=DAYS[2], exit_price=INF), _rec(), bars)
+    assert r["nonfinite"]["levels"] == ["exit_price"]
+
+
+def test_time_stop_is_still_judged_on_a_flagged_lot():
+    bars = [_bar(DAYS[1], NAN)]
+    r = cpr.analyse_lot(_lot(exit_=DAYS[22]), _rec(), bars)
+    assert r["nonfinite"]["bars"] == [str(DAYS[1])] and r["time_stop_passed"] is True
+
+
+def test_readout_counts_and_names_flagged_lots_and_keeps_them_out():
+    lots, approvals, bars = _fixture(3)
+    clean = cpr.build(lots, [], approvals, [], bars, date(2026, 11, 1), "live", "abc1234", NOW)
+    assert "Non-finite: 0 lots with a NaN or infinite bar after the entry day" in clean
+    bars["T1"][1] = _bar(DAYS[2], NAN)
+    text = cpr.build(lots, [], approvals, [], bars, date(2026, 11, 1), "live", "abc1234", NOW)
+    assert f"Non-finite: 1 lots with a NaN or infinite bar after the entry day, record value or " \
+           f"exit price: T1 lot 2 (bars {DAYS[2]})." in text
+    assert "| t1 first | 2 of 2 (insufficient) |" in text
+    assert "with bars after the exit: 2." in text
+    assert "| 2 | T1 | sizing | -10.0 | -6.0 | +0.0 | +10.0 | +11.0 | 3 | broker_exit | non-finite | " \
+           "non-finite | non-finite | non-finite |" in text
+    assert not re.search(r"\b(nan|inf)\b", text)      # Python's own spelling: no NaN printed
+    # Section 1 reads no bar, so the flagged lot's stop gap is still in it.
+    assert "equal 1 of 3 (insufficient); no comparison 0; non-finite 0." in text
+
+
+def test_a_nan_stop_gap_is_counted_not_described():
+    lots, approvals, bars = _fixture(3)
+    approvals[lots[0]["approval_id"]]["risk_json"]["plan_compiled"]["stop_gap_pct"] = NAN
+    text = cpr.build(lots, [], approvals, [], bars, date(2026, 11, 1), "live", "abc1234", NOW)
+    assert "no comparison 0; non-finite 1. Distribution: insufficient (n=2)." in text
+    assert "T0 lot 1 (levels stop_gap_pct)" in text
+    assert "| 1 | T0 | sizing | -10.0 | -6.0 | non-finite |" in text

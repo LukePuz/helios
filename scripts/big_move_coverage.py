@@ -34,6 +34,11 @@ Definitions (also in the output's "definitions"):
               provenance.own_ticker_rejected true (agents/own_ticker.py);
               rows before that record shipped carry no key (n_own_ticker_recorded).
   ordinary    the sessions under k ATR, and how many had a verdict.
+  nonfinite   ticker-days not measured: the day's or the previous close, or
+              a high, low or close of the 15 sessions the ATR reads, is NaN
+              or infinite (a NaN move would fail |atr_mult| < k and read as
+              big). Counted and named, out of every other count; no bar is
+              dropped or changed (whether to is Luke's).
 
 Read-only: one transaction opened READ ONLY with a statement timeout, then
 rolled back. Refuses to run unless SUPABASE_PORT is 6543 (the transaction
@@ -72,7 +77,16 @@ DEFINITIONS = {
     "all_screened_out": "items > 0 and n_screened_in == 0 (a verdict from another path, such "
                         "as the daily scan, can still exist)",
     "own_ticker_rejected": "SCREENED_OUT rows with provenance.own_ticker_rejected true",
+    "nonfinite": "ticker-days whose close, previous close or ATR-window high/low/close is NaN or "
+                 "infinite: not measured, counted and named, out of every other count; no bar "
+                 "dropped",
 }
+
+
+def _finite(v) -> bool:
+    """False only for a NaN or infinite number; None counts as finite
+    (scripts/_bar_qa.py's is_finite)."""
+    return _bar_qa().is_finite(v)
 
 
 def _atr14(bars: list[dict]) -> float | None:
@@ -89,7 +103,10 @@ def day_moves(bars_by_ticker: dict, start: date, end: date) -> list[dict]:
     """One row per ticker and session in [start, end] that has a previous
     close: {ticker, date, prev_date, move_pct, atr_pct, atr_mult,
     atr_mult_raw}; atr_mult None
-    without 15 earlier sessions. Bars: {ticker: [{date, high, low, close}]}."""
+    without 15 earlier sessions. Bars: {ticker: [{date, high, low, close}]}.
+    A row whose day or previous close, or a high / low / close of the
+    sessions its ATR reads, is NaN or infinite has nonfinite True and every
+    measure None."""
     out = []
     for t, bars in sorted(bars_by_ticker.items()):
         bars = sorted((b for b in bars if None not in (b.get("high"), b.get("low"), b.get("close"))),
@@ -98,6 +115,14 @@ def day_moves(bars_by_ticker: dict, start: date, end: date) -> list[dict]:
             if not (start <= b["date"] <= end) or i == 0:
                 continue
             prev = bars[i - 1]["close"]
+            read = [b["close"], prev] + ([x[k] for x in bars[i - ATR_SESSIONS - 1:i]
+                                         for k in ("high", "low", "close")]
+                                        if i >= ATR_SESSIONS + 1 else [])
+            if not all(_finite(v) for v in read):
+                out.append({"ticker": t, "date": b["date"], "prev_date": bars[i - 1]["date"],
+                            "move_pct": None, "atr_pct": None, "atr_mult": None,
+                            "atr_mult_raw": None, "nonfinite": True})
+                continue
             if not prev:
                 continue
             move = (b["close"] / prev - 1) * 100
@@ -140,7 +165,10 @@ def coverage(moves: list[dict], signals: list[dict], k: float = DEFAULT_K) -> di
             d["otr_recorded"] += 1
             d["otr"] += s.get("own_ticker_rejected") is True
     rows, ordinary, ordinary_v, no_atr = [], 0, 0, 0
+    nonfinite = sorted(f"{m['ticker']} {m['date']}" for m in moves if m.get("nonfinite"))
     for m in moves:
+        if m.get("nonfinite"):
+            continue
         if m["atr_mult"] is None:
             no_atr += 1
             continue
@@ -162,6 +190,7 @@ def coverage(moves: list[dict], signals: list[dict], k: float = DEFAULT_K) -> di
     pct = lambda a, b: round(a / b * 100, 1) if b else None
     n_v = sum(r["verdict"] for r in rows)
     return {"k": k, "n_ticker_days": len(moves), "n_ticker_days_no_atr": no_atr,
+            "n_ticker_days_nonfinite": len(nonfinite), "nonfinite_days": nonfinite,
             "n_big": n_big, "n_big_verdict": n_v, "big_verdict_pct": pct(n_v, n_big),
             "n_big_all_screened_out": sum(r["all_screened_out"] for r in rows),
             "n_big_all_screened_out_with_verdict": sum(r["all_screened_out"] and r["verdict"]
@@ -230,8 +259,11 @@ def fetch(conn, env: str, tickers: list[str], start: date, end: date) -> tuple[d
 def render(res: dict, start: date, end: date, n_tickers: int) -> str:
     lines = [f"# Big-move coverage, {start} to {end} (k = {res['k']:g} ATR)", "",
              f"- Watchlist names: {n_tickers}; ticker-days with an ATR: "
-             f"{res['n_ticker_days'] - res['n_ticker_days_no_atr']} "
+             f"{res['n_ticker_days'] - res['n_ticker_days_no_atr'] - res['n_ticker_days_nonfinite']} "
              f"(without: {res['n_ticker_days_no_atr']})",
+             f"- Ticker-days not measured (a NaN or infinite close, or high/low/close in the ATR "
+             f"window; out of every count here, no bar dropped): {res['n_ticker_days_nonfinite']}"
+             + (f" ({', '.join(res['nonfinite_days'])})" if res["nonfinite_days"] else ""),
              f"- Days with |move| >= {res['k']:g} ATR: {res['n_big']}; with an analyst verdict: "
              f"{res['n_big_verdict']} ({res['big_verdict_pct']}%); ordinary days with a verdict: "
              f"{res['n_ordinary_verdict']} of {res['n_ordinary']} ({res['ordinary_verdict_pct']}%)",
@@ -252,13 +284,19 @@ def render(res: dict, start: date, end: date, n_tickers: int) -> str:
     return "\n".join(lines) + "\n"
 
 
+_BAR_QA = None
+
+
 def _bar_qa():
-    """scripts/_bar_qa.py (the non-finite bar flag) as a module."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_bar_qa.py")
-    spec = importlib.util.spec_from_file_location("_bar_qa", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    """scripts/_bar_qa.py (the non-finite bar flag) as a module, loaded once."""
+    global _BAR_QA
+    if _BAR_QA is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_bar_qa.py")
+        spec = importlib.util.spec_from_file_location("_bar_qa", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _BAR_QA = mod
+    return _BAR_QA
 
 
 def main(argv=None) -> int:

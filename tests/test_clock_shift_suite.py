@@ -176,6 +176,29 @@ def test_zero_day_baseline_keeps_the_system_arrow_pool():
     assert out.returncode == 0 and "1 passed" in out.stdout, out.stdout[-2000:]
 
 
+def test_pydantic_v1_is_imported_before_the_patch(tmp_path):
+    """pydantic.v1's ConstrainedDate subclasses date with its own metaclass; under
+    the fakes that import raised a metaclass conflict, so a FastAPI route test
+    (fastapi imports pydantic.v1 lazily) failed in every run, baseline included
+    (1136 full suites, 2026-11-27: test_catalyst_supersede's http route test)."""
+    import subprocess
+    order = _load("clock_shift_plugin")._PREIMPORT
+    assert order.index("pydantic") < order.index("pydantic.v1") < order.index("fastapi")
+    (tmp_path / "test_pv1.py").write_text(
+        "def test_pv1():\n"
+        "    import datetime\n"
+        "    assert datetime.date.__module__ == 'datetime' and hasattr(datetime.date, '_real')\n"
+        "    import pydantic.v1.types as t\n"
+        "    assert issubclass(t.ConstrainedDate, datetime.date._real)\n")
+    env = {**os.environ, "HELIOS_TEST_CLOCK_SHIFT_DAYS": "0",
+           "HELIOS_TEST_CLOCK_SHIFT_ROOT": str(tmp_path), "PYTHONPATH": _SCRIPTS,
+           "REDIS_URL": "redis://127.0.0.1:1/0"}
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                          "-p", "clock_shift_plugin", "test_pv1.py"],
+                         cwd=str(tmp_path), capture_output=True, text=True, env=env, timeout=300)
+    assert out.returncode == 0 and "1 passed" in out.stdout, out.stdout[-2000:]
+
+
 def test_time_time_is_shifted_only_on_request():
     import subprocess
     code = ("import time, datetime as d; r = time.time(); import clock_shift_plugin as p; "

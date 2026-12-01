@@ -32,7 +32,10 @@ the same two dates. Shown at 5 and 20 sessions only (the gap hunt's
 horizons; this script adds none), as mean and median, by gate and for all
 blocked rows. A row whose k-th bar is not cached yet is pending; a row whose
 session 0 is past the last cached bar is left out until the nightly cache
-has it.
+has it. A row whose base or k-th close (the name's or SPY's) is NaN or
+infinite is non-finite (forward_readout.collect's nf<k>): counted and named
+per horizon, out of pending and of the mean and median; no bar is dropped or
+changed (whether to is Luke's).
 
 Reclaim shadow (record only; agents/crew.py:_check_entry_gate_reclaims), from
 its activity_feed rows (stage entry_gate_reclaim_shadow, this env): per blocking
@@ -47,6 +50,16 @@ are the gap hunt's. The forward rows are records; which horizon an evaluation
 uses is a research choice (Luke). Which blocks an evaluation counts (first,
 latest, all) is a research choice (Luke); superseded rows keep every block
 countable.
+
+Non-finite rows (batch 1136 row 6 on): a NaN or infinite close makes the
+shadow write a row with "nonfinite": true and the shadow_key
+<record>:<event>:nonfinite, and no logged mark, so a repaired bar can still
+log the event. Such a row is part of its block record (the suffix is
+stripped before the record identity is taken), but it is never a reclaim,
+expiry or supersession: it is counted apart, per event, with its tickers.
+An expired row's nonfinite_events (events whose close was non-finite and
+never logged) is counted per event too. Counts only: whether such rows are
+dropped or repaired is Luke's.
 
 Every figure carries its n, and a figure on fewer than 5 values prints
 "insufficient (n=...)". Percentages and counts only: no prices, sizes or
@@ -201,6 +214,7 @@ def forward_groups(gate_rows, bars) -> dict[str, list[dict]]:
 
 
 RECLAIM_STAGE = "entry_gate_reclaim_shadow"
+NONFINITE_KEY_SUFFIX = ":nonfinite"   # crew's write(): a non-finite close's own shadow_key
 
 
 def reclaim_tally(rows) -> dict:
@@ -208,8 +222,13 @@ def reclaim_tally(rows) -> dict:
     record per shadow_key prefix (env:ticker:blocked_at), grouped by its gates
     ('trend', 'stopout+trend', ...): {group: {"records", "reclaimed",
     "sessions" (to reclaim, one per reclaimed record), "closed",
-    "closed_unreclaimed", "superseded"}}. A repeated shadow_key counts once
-    (the first row). Rows of another env are left out."""
+    "closed_unreclaimed", "superseded", "nonfinite_rows" ({event: rows}),
+    "nonfinite_tickers", "closed_nonfinite" ({event: expired records whose
+    nonfinite_events lists it}), "closed_nonfinite_tickers"}}. A repeated
+    shadow_key counts once (the first row). Rows of another env are left
+    out. A non-finite row (its shadow_key ends ':nonfinite', or
+    "nonfinite" is true) belongs to its record but is never its reclaim,
+    expiry or supersession."""
     recs: dict[str, dict] = {}
     seen: set[str] = set()
     for x in rows:
@@ -218,17 +237,33 @@ def reclaim_tally(rows) -> dict:
         if not sk.startswith(f"{ENV}:") or ":" not in sk or sk in seen:
             continue
         seen.add(sk)
-        ident = sk.rsplit(":", 1)[0]
+        nonfinite = sk.endswith(NONFINITE_KEY_SUFFIX) or x.get("nonfinite") is True
+        base = sk[:-len(NONFINITE_KEY_SUFFIX)] if sk.endswith(NONFINITE_KEY_SUFFIX) else sk
+        ident = base.rsplit(":", 1)[0]
         r = recs.setdefault(ident, {"gates": x.get("gates"), "reclaim": None, "expired": None,
-                                    "superseded": None})
-        if x.get("event") in ("reclaim", "expired", "superseded"):
+                                    "superseded": None, "nonfinite": []})
+        if nonfinite:
+            r["nonfinite"].append(str(x.get("event") or base.rsplit(":", 1)[-1]))
+        elif x.get("event") in ("reclaim", "expired", "superseded"):
             r[x["event"]] = x
     out: dict[str, dict] = {}
-    for r in recs.values():
+    for ident, r in recs.items():
         g = "+".join(str(v) for v in (r["gates"] or [])) or "unknown"
         o = out.setdefault(g, {"records": 0, "reclaimed": 0, "sessions": [], "closed": 0,
-                               "closed_unreclaimed": 0, "superseded": 0})
+                               "closed_unreclaimed": 0, "superseded": 0, "nonfinite_rows": {},
+                               "nonfinite_tickers": [], "closed_nonfinite": {},
+                               "closed_nonfinite_tickers": []})
+        ticker = ident.split(":")[1] if ident.count(":") >= 1 else ""
         o["records"] += 1
+        for ev in r["nonfinite"]:
+            o["nonfinite_rows"][ev] = o["nonfinite_rows"].get(ev, 0) + 1
+        if r["nonfinite"] and ticker not in o["nonfinite_tickers"]:
+            o["nonfinite_tickers"].append(ticker)
+        left = (r["expired"] or {}).get("nonfinite_events") or []
+        for ev in sorted({str(e) for e in left if e}):
+            o["closed_nonfinite"][ev] = o["closed_nonfinite"].get(ev, 0) + 1
+        if left and ticker not in o["closed_nonfinite_tickers"]:
+            o["closed_nonfinite_tickers"].append(ticker)
         if r["reclaim"] is not None:
             o["reclaimed"] += 1
             s = r["reclaim"].get("sessions")
@@ -259,6 +294,15 @@ def move(vals: list[float]) -> str:
         return figure(len(vals), "")
     return figure(len(vals), f"mean {statistics.mean(vals) * 100:+.1f}%, "
                              f"median {statistics.median(vals) * 100:+.1f}%")
+
+
+def _reclaim_nf_cell(counts: dict | None, tickers: list | None) -> str:
+    """'0', or 'forward_5 1, reclaim 1 (SNDK)': events in name order, then the
+    tickers."""
+    if not counts:
+        return "0"
+    ev = ", ".join(f"{k} {counts[k]}" for k in sorted(counts))
+    return f"{ev} ({', '.join(sorted(tickers or []))})"
 
 
 def _reason_key(r: str):
@@ -303,20 +347,23 @@ def readout(sessions: list[date], t: dict, groups: dict, head: str, now: datetim
               "One row per name per session 0 (gap hunt / forward_readout.py). "
               f"Price cache through {cached_through or 'unknown'}; rows past it are left out "
               "until it has them.", "",
-              "| group | rows | " + "".join(f"{k} sessions | pending at {k} | "
+              "| group | rows | " + "".join(f"{k} sessions | pending at {k} | non-finite at {k} | "
                                            for k in READOUT_HORIZONS),
-              "|---|---|" + "---|---|" * len(READOUT_HORIZONS)]
+              "|---|---|" + "---|---|---|" * len(READOUT_HORIZONS)]
     labels = sorted((g for g in groups if g != "all blocked"), key=_reason_key)
     for g in labels + (["all blocked"] if "all blocked" in groups else []):
         recs = groups[g]
         cells = ""
         for k in READOUT_HORIZONS:
             xs = [r[f"x{k}"] for r in recs if r.get(f"x{k}") is not None]
-            cells += f"{move(xs)} | {len(recs) - len(xs)} | "
+            bad = [r for r in recs if r.get(f"nf{k}")]
+            tick = sorted({t for r in bad for t in r[f"nf{k}"]})
+            nf = f"{len(bad)} ({', '.join(tick)})" if bad else "0"
+            cells += f"{move(xs)} | {len(recs) - len(xs) - len(bad)} | {nf} | "
         lines.append(f"| {g} | {len(recs)} | {cells}")
     if not groups:
         lines.append("| (no blocked rows with a cached session 0) | 0 | "
-                     + "- | - | " * len(READOUT_HORIZONS))
+                     + "- | - | - | " * len(READOUT_HORIZONS))
     lines += ["", "Rows of one day move together, so a few sessions can look like a pattern; "
               "n counts names x sessions, not independent draws."]
     if reclaims is not None or reclaim_read:
@@ -333,15 +380,23 @@ def readout(sessions: list[date], t: dict, groups: dict, head: str, now: datetim
         elif not reclaims:
             lines.append("No reclaim shadow rows yet.")
         else:
-            lines += ["| gates | records | reclaimed | sessions to reclaim | closed | "
-                      "closed without a reclaim | superseded |", "|---|---|---|---|---|---|---|"]
+            lines += ["Non-finite rows (a NaN or infinite close) belong to their record but are "
+                      "never a reclaim, expiry or supersession; they are counted apart by event, "
+                      "with their tickers. Closed with non-finite events = expired records whose "
+                      "nonfinite_events lists an event never logged. Whether such rows are "
+                      "dropped or repaired is Luke's.", "",
+                      "| gates | records | reclaimed | sessions to reclaim | closed | "
+                      "closed without a reclaim | superseded | non-finite rows | "
+                      "closed with non-finite events |", "|---|---|---|---|---|---|---|---|---|"]
             for g in sorted(reclaims, key=_reason_key):
                 o = reclaims[g]
                 ss = o["sessions"]
                 sess_txt = (figure(len(ss), f"median {statistics.median(ss):g}")
                             if ss else "n/a (n=0)")
                 lines.append(f"| {g} | {o['records']} | {o['reclaimed']} | {sess_txt} | "
-                             f"{o['closed']} | {o['closed_unreclaimed']} | {o['superseded']} |")
+                             f"{o['closed']} | {o['closed_unreclaimed']} | {o['superseded']} | "
+                             f"{_reclaim_nf_cell(o.get('nonfinite_rows'), o.get('nonfinite_tickers'))} | "
+                             f"{_reclaim_nf_cell(o.get('closed_nonfinite'), o.get('closed_nonfinite_tickers'))} |")
     return "\n".join(lines) + "\n"
 
 

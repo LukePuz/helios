@@ -248,8 +248,9 @@ def test_rescale_stale_head_dry_run(capsys):
         assert m.main([]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert lines[-1] == LINE
-    assert lines[-2] == f"{len(expected)} candidate step(s)."
-    assert len(lines) == len(expected) + 3                  # header, steps, count, flag
+    assert lines[-2].startswith("one-day steps not compared (a NaN or infinite close): ")
+    assert lines[-3] == f"{len(expected)} candidate step(s)."
+    assert len(lines) == len(expected) + 4                  # header, steps, count, skipped, flag
     seen = {}
     assert m.dry_run(conn_for(), None, seen) == expected and len(seen["AAA"]) == 30
 

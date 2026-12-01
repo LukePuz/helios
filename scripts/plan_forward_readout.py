@@ -29,7 +29,12 @@ picked), "neither, horizon over", "neither yet, horizon open", or
 "no sessions yet" ("no full session in horizon" when the horizon ended
 before one). A plan whose level was already on the wrong side of the
 entry price at creation is reported as "level past entry at creation" and
-not scored for that pair.
+not scored for that pair. A pair whose entry or level is NaN or infinite,
+or whose rule reads a NaN or infinite bar value (low / high, or close) at
+or before its first hit (any session when nothing hit), is "non-finite":
+not scored, counted and named (a NaN fails every comparison, so it would
+otherwise read as no hit); no bar is dropped or changed (whether to is
+Luke's).
 
 A level-distance section groups the scored outcomes by fixed display bins
 of the up/down distance ratio and of each level's own distance from entry
@@ -71,7 +76,7 @@ RULES = ("intraday", "close")
 OUTCOMES = ("down first", "up first", "both/same bar", "neither, horizon over",
             "neither yet, horizon open", "no sessions yet", "no full session in horizon",
             "level past entry at creation",
-            "level missing")
+            "level missing", "non-finite")
 SCORED = ("down first", "up first", "both/same bar", "neither, horizon over")
 # Fixed display bins for the level-distance section: (low, high, label),
 # low inclusive, high exclusive, None = open. For grouping the table only;
@@ -123,6 +128,12 @@ def horizon_sessions(bars: list[dict], created_at, horizon_end) -> list[dict]:
     return out
 
 
+def _finite(v) -> bool:
+    """False only for a NaN or infinite number; None counts as finite
+    (scripts/_bar_qa.py's is_finite)."""
+    return _bar_qa().is_finite(v)
+
+
 def _hit(b: dict, level: float, down: bool, rule: str) -> bool:
     if rule == "close":
         return b["close"] <= level if down else b["close"] >= level
@@ -132,12 +143,21 @@ def _hit(b: dict, level: float, down: bool, rule: str) -> bool:
 def score_pair(sessions: list[dict], entry, down_level, up_level, rule: str,
                horizon_end, last_bar: date | None) -> dict:
     """{"outcome", "index", "date"} for one level pair under one hit rule.
-    index is the 0-based session of the first hit (None when nothing hit)."""
+    index is the 0-based session of the first hit (None when nothing hit).
+    "non-finite" (with nonfinite: the bar's date, or "level") when the entry
+    or a level is NaN or infinite, or the bar value the rule reads is, at or
+    before the first hit."""
+    if not all(_finite(v) for v in (entry, down_level, up_level)):
+        return {"outcome": "non-finite", "index": None, "date": None, "nonfinite": "level"}
     if down_level is None or up_level is None or not entry:
         return {"outcome": "level missing", "index": None, "date": None}
     if down_level >= entry or up_level <= entry:
         return {"outcome": "level past entry at creation", "index": None, "date": None}
+    keys = ("close",) if rule == "close" else ("low", "high")
     for i, b in enumerate(sessions):
+        if not all(_finite(b.get(k)) for k in keys):
+            return {"outcome": "non-finite", "index": None, "date": None,
+                    "nonfinite": str(b["date"])}
         d, u = _hit(b, down_level, True, rule), _hit(b, up_level, False, rule)
         if d and u:
             return {"outcome": "both/same bar", "index": i, "date": b["date"]}
@@ -167,7 +187,8 @@ def analyse_plan(plan: dict, bars: list[dict]) -> dict:
     closed_d = closed.astimezone(NY).date() if closed else None
     out = {"plan": plan, "sessions": len(sess), "pairs": {},
            "pct": {k: (round((_num(plan.get(k)) / entry - 1) * 100, 2)
-                       if _num(plan.get(k)) and entry else None)
+                       if _num(plan.get(k)) and entry and _finite(_num(plan.get(k)))
+                       and _finite(entry) else None)
                    for k in ("invalidation_price", "target_price", "structural_stop", "t1")}}
     for name, down_k, up_k in PAIRS:
         res = {}
@@ -212,6 +233,12 @@ def _pair_table(recs: list[dict], pair: str, rule: str) -> list[str]:
     hits = [x for x in scored if x["date"] is not None]
     lines.append(f"First hit while the plan was still in force: "
                  f"{count(sum(bool(x['in_force']) for x in hits), len(hits))}.")
+    bad = sorted(f"{r['plan']['ticker']} plan {r['plan']['id']} ({x['nonfinite']})"
+                 for r, x in ((r, r["pairs"][pair][rule]) for r in recs)
+                 if x["outcome"] == "non-finite")
+    lines.append(f"Non-finite (NaN or infinite level, or bar value at or before the first hit; "
+                 f"not scored, no bar dropped): {len(bad)}" + (f": {', '.join(bad)}" if bad else "")
+                 + ".")
     return lines
 
 
@@ -376,13 +403,19 @@ def _fetch(since: date, env: str):
     return plans, bars
 
 
+_BAR_QA = None
+
+
 def _bar_qa():
-    """scripts/_bar_qa.py (the non-finite bar flag) as a module."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_bar_qa.py")
-    spec = importlib.util.spec_from_file_location("_bar_qa", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    """scripts/_bar_qa.py (the non-finite bar flag) as a module, loaded once."""
+    global _BAR_QA
+    if _BAR_QA is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_bar_qa.py")
+        spec = importlib.util.spec_from_file_location("_bar_qa", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _BAR_QA = mod
+    return _BAR_QA
 
 
 def main() -> None:

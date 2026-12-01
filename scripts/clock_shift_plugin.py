@@ -32,9 +32,13 @@ REAL_TIME = getattr(_time.time, "_real_time", _time.time)
 ENV = "HELIOS_TEST_CLOCK_SHIFT_DAYS"
 
 # Imported before the patch so their own module-level bindings stay real.
+# pydantic.v1 subclasses date with its own metaclass (types.py ConstrainedDate),
+# which conflicts with the fakes' metaclass; fastapi imports it lazily when a
+# route is declared, so it is named here, not only fastapi.
 _PREIMPORT = ("pandas", "numpy", "psycopg2", "psycopg2.extras", "celery", "kombu", "redis",
               "requests", "urllib3", "dateutil", "dateutil.parser", "pytz", "zoneinfo",
-              "yfinance", "_pytest.junitxml", "_pytest.terminal")
+              "yfinance", "pydantic", "pydantic.v1", "fastapi",
+              "_pytest.junitxml", "_pytest.terminal")
 
 
 def make_fakes(days: int):

@@ -18,6 +18,16 @@ Two sources:
     logged (from its forward_logged), per horizon. A record is ticker +
     verdict ET date (the shadow key's identity).
 
+Non-finite rows (batch 1136 row 6 on): a NaN or infinite close makes the
+writer log a row with "nonfinite": true, move_pct None and the shadow_key
+<record>:<event>:nonfinite, and no logged mark, so a repaired bar can still
+log the event; the book record keeps the event in nonfinite_seen. Such rows
+are counted apart (nonfinite_by_event, with their tickers), not under
+by_event or by_action_event. An expired row's nonfinite_events (events whose
+close was non-finite and never logged) is counted per horizon
+(expired_missing_nonfinite) and shown beside each missing record. Counts
+only: whether such rows are dropped or repaired is Luke's.
+
 When neither source exists (no book key, and no activity row of the stage at
 any time) every count prints "not loaded".
 
@@ -61,9 +71,11 @@ ROWS_EVER_SQL = "SELECT count(*) FROM activity_feed WHERE stage = %(stage)s"
 BOOK_SQL = "SELECT value FROM system_state WHERE key = %(key)s"
 
 BOOK_COUNTS = ("records", "by_action", "with_base_bar", "waiting_for_base_bar", "logged_events",
-               "overdue")
+               "nonfinite_seen_events", "overdue")
 ROW_COUNTS = ("rows", "by_event", "by_action_event", "records_seen", "base_bar_mismatch",
-              "expired_window_incomplete", "expired_missing_forward")
+              "expired_window_incomplete", "expired_missing_forward", "nonfinite_by_event",
+              "nonfinite_tickers", "expired_missing_nonfinite")
+NONFINITE_KEY_SUFFIX = ":nonfinite"   # crew's write(): a non-finite close's own shadow_key
 
 
 def _book(raw) -> dict | None:
@@ -118,15 +130,24 @@ def build(rows: list[dict], book_raw, rows_ever: int, today: date) -> dict:
               "with_base_bar": sum(1 for r in recs if r.get("base_bar_date")),
               "waiting_for_base_bar": sum(1 for r in recs if not r.get("base_bar_date")),
               "logged_events": dict(sorted(logged.items())),
+              "nonfinite_seen_events": dict(sorted(Counter(
+                  k for r in recs for k in (r.get("nonfinite_seen") or {})).items())),
               "overdue": len(overdue)}
     by_event, by_ae, ids, mismatch, incomplete = Counter(), Counter(), set(), 0, 0
     missing_by_h, missing = Counter(), []
+    nf_by_event, nf_tickers, nf_missing_by_h = Counter(), set(), Counter()
     for y in rows:
         ex = y.get("extra_json") or {}
         ev, act = ex.get("event") or "n/a", ex.get("action") or "n/a"
+        ticker = str(y.get("ticker") or "").upper()
+        ids.add((ticker, ex.get("verdict_et_date")))
+        if (str(ex.get("shadow_key") or "").endswith(NONFINITE_KEY_SUFFIX)
+                or ex.get("nonfinite") is True):
+            nf_by_event[ev] += 1
+            nf_tickers.add(ticker)
+            continue
         by_event[ev] += 1
         by_ae[f"{act} {ev}"] += 1
-        ids.add((str(y.get("ticker") or "").upper(), ex.get("verdict_et_date")))
         if ex.get("base_bar_matches") is False:
             mismatch += 1
         if ev == "expired":
@@ -134,17 +155,25 @@ def build(rows: list[dict], book_raw, rows_ever: int, today: date) -> dict:
                 incomplete += 1
             got = set(ex.get("forward_logged") or [])
             lacks = [f"forward_{h}" for h in HORIZONS if f"forward_{h}" not in got]
+            nf_left = sorted({str(e) for e in (ex.get("nonfinite_events") or []) if e})
             for k in lacks:
                 missing_by_h[k] += 1
+                if k in nf_left:
+                    nf_missing_by_h[k] += 1
             if lacks:
                 missing.append({"ticker": y.get("ticker"), "verdict_et_date": ex.get("verdict_et_date"),
                                 "action": act, "sessions": ex.get("sessions"),
-                                "window_complete": ex.get("window_complete"), "missing": lacks})
+                                "window_complete": ex.get("window_complete"), "missing": lacks,
+                                "nonfinite": [k for k in lacks if k in nf_left]})
     rw = {"rows": len(rows), "by_event": dict(sorted(by_event.items())),
           "by_action_event": dict(sorted(by_ae.items())), "records_seen": len(ids),
           "base_bar_mismatch": mismatch, "expired_window_incomplete": incomplete,
           "expired_missing_forward": {f"forward_{h}": missing_by_h.get(f"forward_{h}", 0)
-                                      for h in HORIZONS}}
+                                      for h in HORIZONS},
+          "nonfinite_by_event": dict(sorted(nf_by_event.items())),
+          "nonfinite_tickers": ", ".join(sorted(nf_tickers)) or "none",
+          "expired_missing_nonfinite": {f"forward_{h}": nf_missing_by_h.get(f"forward_{h}", 0)
+                                        for h in HORIZONS}}
     return {"loaded": True, "book": bk, "rows": rw, "overdue": overdue, "missing": missing,
             "book_read": book_read}
 
@@ -171,10 +200,12 @@ def render(res: dict, env: str, since: str, until: str) -> str:
               f"{', '.join(o['logged']) or 'none'} |" for o in res["overdue"]]
     if res["missing"]:
         L += ["", "## Expired records with forward events never logged", "",
-              "| ticker | verdict ET date | action | sessions | window complete | missing |",
-              "|---|---|---|---|---|---|"]
+              "| ticker | verdict ET date | action | sessions | window complete | missing | "
+              "of these, non-finite close |",
+              "|---|---|---|---|---|---|---|"]
         L += [f"| {m['ticker']} | {m['verdict_et_date']} | {m['action']} | {m['sessions']} | "
-              f"{m['window_complete']} | {', '.join(m['missing'])} |" for m in res["missing"]]
+              f"{m['window_complete']} | {', '.join(m['missing'])} | "
+              f"{', '.join(m.get('nonfinite') or []) or 'none'} |" for m in res["missing"]]
     return "\n".join(L) + "\n"
 
 

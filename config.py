@@ -1377,3 +1377,10 @@ SCREENER_FALLBACK_WORD_MATCH = False
 IB_HOST      = os.getenv("IB_HOST",      "127.0.0.1")
 IB_PORT      = int(os.getenv("IB_PORT",      _IB_PORT_DEFAULT))
 IB_CLIENT_ID = int(os.getenv("IB_CLIENT_ID", _IB_CLIENT_ID_DEFAULT))
+
+# Whole-position risk cap (option (c) for the NVDA average-down,
+# 2026-12-01): an ADD's size leaves the held shares' risk to the shared
+# stop plus the add's within RISK_PCT_PER_TRADE. Off: recorded only
+# (size_position's position_risk_cap), sizing unchanged. The replay sizer
+# (size_legacy) mirrors it when given held_qty and held_stop.
+POSITION_RISK_CAP_ENABLED = False

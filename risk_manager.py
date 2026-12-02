@@ -1889,6 +1889,34 @@ class RiskManager:
         if SETUP_GATES_ENABLED:
             new_path = self._size_position_setup_gates(ticker, conviction, bucket, regime, price, pv)
             if new_path is not None:
+                # The whole-position cap is applied to this path too: when on,
+                # an add is cut to the room left, or blocked (record either way).
+                import config as _cfg
+                shares_sg = int(new_path.get("shares_initial") or 0)
+                prc_on = bool(getattr(_cfg, "POSITION_RISK_CAP_ENABLED", False))
+                prc_sg = (self._position_risk_cap(ticker, self.current_position_value(ticker), price,
+                                                  new_path.get("stop_loss_price"), pv, shares_sg)
+                          if shares_sg > 0 and (prc_on or not self.simulation) else None)
+                new_path["position_risk_cap"] = prc_sg
+                if prc_sg and prc_sg.get("enforced") and prc_sg.get("allowed_shares") is not None \
+                        and prc_sg["allowed_shares"] < shares_sg:
+                    n = prc_sg["allowed_shares"]
+                    new_path["flags"] = list(new_path.get("flags") or []) + [
+                        f"Whole-position risk: {n} shares (vs {shares_sg}) for {ticker} "
+                        f"within the {RISK_PCT_PER_TRADE:.1%} cap ({prc_sg.get('read')})"]
+                    new_path["shares_initial"] = n
+                    new_path["initial_dollar"] = round(n * price, 2)
+                    order_pct = round(n * price / pv, 4) if pv else 0
+                    if isinstance(new_path.get("position_size_pct"), (int, float)):
+                        new_path["position_size_pct"] = min(new_path["position_size_pct"], order_pct)
+                    if isinstance(new_path.get("dollar_amount"), (int, float)):
+                        new_path["dollar_amount"] = min(new_path["dollar_amount"], round(n * price, 2))
+                    new_path["order_pct"] = order_pct
+                    sp = new_path.get("stop_loss_price")
+                    if isinstance(sp, (int, float)) and sp < price:
+                        new_path["max_loss_if_stopped"] = round(n * (price - sp), 2)
+                    if n == 0:
+                        new_path["cash_blocked"] = False
                 return new_path
 
         band  = _conviction_band(conviction)
@@ -2095,6 +2123,35 @@ class RiskManager:
                 shares_initial = risk_based_shares
                 initial_dollar = shares_initial * price
 
+        # Whole-position risk cap (option (c), 2026-12-01; config switch,
+        # shipped off). An ADD puts the whole position on one stop
+        # (execution._whole_position_stop: the higher of the old and new
+        # stop), so the per-trade cap above, which counts only the added
+        # shares, lets a one-share add to a large loser double that name's
+        # open risk. With the switch on, the existing shares' risk to that
+        # stop is charged first and the add gets only what is left of
+        # RISK_PCT_PER_TRADE. Off: the same numbers go into
+        # position_risk_cap with would_shares, and sizing is unchanged.
+        prc = self._position_risk_cap(ticker, held, price, stop_price, pv, shares_initial)
+        if prc is not None:
+            if prc.get("enforced") and prc.get("allowed_shares") is not None \
+                    and prc["allowed_shares"] < shares_initial:
+                if prc["allowed_shares"] < 1:
+                    return {"position_size_pct": 0, "dollar_amount": 0, "shares_initial": 0,
+                            "cash_blocked": False, "position_risk_cap": prc, **floor_record,
+                            "flags": flags + [
+                                (f"Whole-position risk: the held {ticker} shares already risk "
+                                 f"{prc['existing_risk_pct']:.2%} of equity to the stop, leaving no room "
+                                 f"for 1 more share within the {RISK_PCT_PER_TRADE:.1%} cap — skipping"
+                                 if prc.get("existing_risk_pct") is not None else
+                                 f"Whole-position risk: {ticker} buy blocked, the check could not "
+                                 f"run ({prc.get('read')}) — skipping")]}
+                flags.append(
+                    f"Whole-position risk: {prc['allowed_shares']} shares (vs {shares_initial}) keep "
+                    f"{ticker}'s total risk to the stop at/under {RISK_PCT_PER_TRADE:.1%} of equity")
+                shares_initial = prc["allowed_shares"]
+                initial_dollar = shares_initial * price
+
         # Trailing stop params
         trail_activate = TRAILING_STOP_ACTIVATE.get(bucket)
         trail_dist_lo, trail_dist_hi = TRAILING_STOP_DISTANCE.get(bucket, (None, None))
@@ -2123,6 +2180,7 @@ class RiskManager:
             "stop_method":         stop_method,
             "trailing_stop_activate_at_gain_pct": trail_activate,
             "trailing_stop_distance_pct": trail_distance,
+            "position_risk_cap": prc,
             "max_loss_if_stopped": round(max_loss, 2),
             "regime_multiplier":   mult,
             "bucket":              bucket,
@@ -2947,6 +3005,127 @@ class RiskManager:
     # ------------------------------------------------------------------
     # Backward-compatible methods (used by remaining code)
     # ------------------------------------------------------------------
+
+    def _position_risk_cap(self, ticker: str, held: float, price: float, stop_price,
+                           pv: float, shares: int) -> dict | None:
+        """The whole-position risk check for an add (see size_position).
+
+        Worst case, so that on mode never understates risk:
+        - held shares (broker qty) are charged to the existing stop record,
+          the lowest level they can sit on: execution._whole_position_stop
+          puts the whole position at the higher of the old and new stop, or
+          keeps the old stop for the old shares when the record read is
+          ambiguous. When that record is at or above the price (a gap below
+          the old stop), they are charged to stop_price: the stop guard either
+          falls back to it (enforce) or keeps the above-market level, which
+          sells at once (shadow); stop_price is the worse of the two.
+        - added shares are charged to stop_price.
+        Fails closed in on mode (allowed_shares 0) when the held value, the
+        held qty or the stop record can't be read, when shares are held with
+        no stop record, or when no stop below the price is known. On mode
+        also reads the working SELL stops (one bounded re-read): the held
+        shares are charged to the lowest one below the price when that is
+        under the record, and the add is blocked when they don't cover every
+        held share. Queued adds are not counted: crew skips a ticker with an
+        active approval pending (ROUTE_APPROVAL_PENDING), and a deferred
+        entry is re-sized at execution against the filled shares. Off: the
+        same record with would_shares (without the stop re-read), and sizing
+        is unchanged. None when
+        nothing is held, and in a simulation with the switch off (no read,
+        like the vol shadow). Never raises."""
+        import config
+        on = bool(getattr(config, "POSITION_RISK_CAP_ENABLED", False))
+        if self.simulation and not on:
+            return None
+        out = {"version": 3, "enforced": on, "existing_risk_pct": None, "allowed_shares": None,
+               "would_shares": None, "held_shares": None, "stop_used_held": None,
+               "stop_used_add": None, "prior_stop": None, "read": "ok"}
+
+        def closed(why: str) -> dict:
+            out["read"] = why
+            out["allowed_shares"] = out["would_shares"] = 0
+            return out
+        try:
+            if on and (not held or held <= 0):
+                try:     # current_position_value reads any broker error as 0
+                    held = self._held_value_strict(ticker)
+                except _StopRecordNoBroker:
+                    # A stop record with no broker position (stale, or an empty
+                    # list after a reconnect): blocked, as the name cap does.
+                    self._alert_stop_record_no_broker(ticker)
+                    return closed("stop record but no broker position")
+                except Exception as e:
+                    return closed(f"held unreadable: {type(e).__name__}")
+            if not held or held <= 0 or not price or price <= 0:
+                return None
+            if not pv or pv <= 0:
+                return closed("no portfolio value")
+            try:
+                pos = self._client.get_open_position(ticker)
+                qty = abs(float(pos.qty))
+                if not qty > 0:
+                    raise ValueError("qty not positive")
+            except Exception as e:
+                return closed(f"qty unreadable: {type(e).__name__}")
+            out["held_shares"] = qty
+            try:
+                import db
+                row = db.get_position_stop(ticker, strict=True)
+            except Exception as e:
+                return closed(f"stop record unreadable: {type(e).__name__}")
+            prior = float(row["stop_price"]) if row and row.get("stop_price") else None
+            out["prior_stop"] = prior
+            if prior is None:
+                return closed("held with no stop record")
+            if not stop_price or not 0 < stop_price < price:
+                return closed("no stop below the price")
+            held_stop = prior if prior < price else stop_price
+            if on and not self.simulation:   # a simulation places no order: the record alone
+                # The record is not always the resting stop (a failed modify,
+                # the ADD ambiguous path keeps the old one): charge the held
+                # shares to the lowest working SELL stop below the price, and
+                # block when the stops don't cover every held share.
+                try:
+                    resting = _reread_resting_stops(ticker)
+                except Exception as e:
+                    return closed(f"resting stops unreadable: {type(e).__name__}")
+                if any(not o.get("stop_price") for o in resting):
+                    return closed("resting stop level unreadable")
+                # Only a stop below the price is a known protection level; one
+                # at or above it is triggered-unfilled or read on a stale price.
+                # An STP LMT counts at its stop price (its limit is not read).
+                usable = [o for o in resting if 0 < float(o["stop_price"]) < price]
+                covered = sum(float(o.get("qty") or 0) for o in usable)
+                out["resting_covered_qty"] = covered
+                if covered + 1e-6 < qty:
+                    return closed("held shares not fully covered by resting stops")
+                if usable:
+                    held_stop = min(held_stop, min(float(o["stop_price"]) for o in usable))
+            out["stop_used_held"], out["stop_used_add"] = round(held_stop, 4), round(stop_price, 4)
+            existing = qty * (price - held_stop)
+            out["existing_risk_pct"] = round(existing / pv, 6)
+            room = pv * RISK_PCT_PER_TRADE - existing
+            allowed = max(0, min(shares, int(room / (price - stop_price)))) if room > 0 else 0
+            out["allowed_shares"] = out["would_shares"] = allowed
+            # Record only (option (b), a stop raised before an add): the add's
+            # room if the held shares' stop were at the broker's average cost.
+            # Worst case, like would_shares: held at the average cost, added at
+            # stop_price; the real max(avg, stop_price) whole-position stop gives
+            # at least this much room. Never used for sizing. Absent on a
+            # closed() exit (not computed); None when it doesn't apply.
+            try:
+                avg = float(getattr(pos, "avg_entry_price", 0) or 0)
+                if held_stop < avg < price:
+                    room_b = pv * RISK_PCT_PER_TRADE - qty * (price - avg)
+                    out["would_shares_stop_at_avg_cost"] = (
+                        max(0, min(shares, int(room_b / (price - stop_price)))) if room_b > 0 else 0)
+                else:
+                    out["would_shares_stop_at_avg_cost"] = None
+            except Exception:
+                out["would_shares_stop_at_avg_cost"] = None
+            return out
+        except Exception as e:
+            return closed(f"error: {type(e).__name__}")
 
     def current_position_value(self, symbol: str) -> float:
         try:

@@ -1931,6 +1931,9 @@ DEFERRED_ENTRY_MAX_AGE_HOURS = 16
 # or the halt check unreadable, or the re-size raised): the buy is neither sized
 # nor expired, and is not executed at the approved size; it waits for a retry.
 _RESIZE_UNREADABLE = "concentration_unreadable"
+# position_risk_cap read values that are real states, not read failures.
+_PRC_REAL_STATES = ("ok", "held with no stop record", "no stop below the price",
+                    "stop record but no broker position")
 DEFERRED_RECHECK_RETRY_MINUTES = 5
 DEFERRED_RECHECK_MAX_ATTEMPTS = 200   # about 16 h at 5 min
 
@@ -1961,6 +1964,12 @@ def _deferred_buy_shares_now(approval: dict) -> int | None:
             # it go at the approved size: keep it for a retry.
             log.warning(f"retry_deferred_entry: [{approval.get('ticker')}] halt check "
                         f"unreadable; not executed, kept for a retry")
+            return _RESIZE_UNREADABLE
+        prc = sizing.get("position_risk_cap")
+        if isinstance(prc, dict) and prc.get("enforced") and prc.get("read") not in _PRC_REAL_STATES:
+            # A failed read inside the whole-position cap is not a real 0.
+            log.warning(f"retry_deferred_entry: [{approval.get('ticker')}] position risk "
+                        f"check unreadable ({prc.get('read')}); not executed, kept for a retry")
             return _RESIZE_UNREADABLE
         shares = rm.shares_after_concentration(approval["ticker"], sizing, bucket,
                                                name_cap=True, price=float(price))

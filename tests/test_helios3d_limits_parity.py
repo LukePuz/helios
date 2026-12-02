@@ -66,6 +66,9 @@ def live(monkeypatch):
     monkeypatch.setattr(db, "get_state", lambda k, d=None: {"trading_halted_paper": "false"}.get(k, d))
     monkeypatch.setattr(db, "set_state", lambda *a, **k: None)
     monkeypatch.setattr(db, "get_all_position_stops", lambda: state["stops"])
+    # size_position's whole-position cap record reads the stop row for a
+    # held name; no real read in tests (cases override it).
+    monkeypatch.setattr(db, "get_position_stop", lambda *a, **k: None)
     monkeypatch.setattr(risk_manager.RiskManager, "calculate_stop",
                         lambda self, t, p, b, **k: (state["stop_price"], "fixture"))
 
@@ -423,3 +426,39 @@ def test_single_position_flag_uses_the_tier_cap(live, monkeypatch):
     rm = live(100_000.0, 100_000.0, [])
     got = rm.check_concentration("COST", 0.16, bucket="Compounder")
     assert any("exceeds Compounder cap 12%" in f for f in got["flags"])
+
+
+@pytest.mark.parametrize("held_qty,record,new_stop,price,pv,resting,blocked", [
+    (1.0, 144.0, 144.0, 180.0, 2_000.0, None, True),     # the min-lot case: blocked
+    (60.0, 70.0, 70.0, 100.0, 100_000.0, None, False),   # cut to the room left
+    (30.0, 75.0, 80.0, 100.0, 100_000.0, None, False),   # small held position, not cut
+    (60.0, 60.0, 70.0, 100.0, 100_000.0, None, True),    # held charged to the lower record
+    (40.0, 75.0, 80.0, 100.0, 100_000.0, 65.0, False),   # a resting stop below the record
+    (60.0, 105.0, 70.0, 100.0, 100_000.0, 75.0, False),  # record above the price: new stop
+])
+def test_position_risk_cap_parity(live, monkeypatch, held_qty, record, new_stop, price, pv,
+                                  resting, blocked):
+    monkeypatch.setattr(config, "POSITION_RISK_CAP_ENABLED", True)
+    monkeypatch.setattr(db, "get_position_stop", lambda *a, **k: {"stop_price": record})
+    rest = resting if resting is not None else record
+    monkeypatch.setattr(risk_manager, "_reread_resting_stops",
+                        lambda t: [{"qty": held_qty, "stop_price": rest}])
+    build = live
+    build.state["stop_price"] = new_stop
+    held = held_qty * price
+    rm = build(pv, pv, [_pos("TKR", held, qty=held_qty)])
+    got_live = rm.size_position("TKR", 9, "Compounder", "Risk-On", price)
+    held_stop = min(record if record < price else new_stop, rest if rest < price else float("inf"))
+    got_pure = limits.size_legacy(conviction=9, bucket="Compounder", regime="Risk-On", price=price,
+                                  pv=pv, cash=pv, held_value=held, open_count=1,
+                                  stop_price=new_stop, held_qty=held_qty, held_stop=held_stop,
+                                  current_heat_pct=None)
+    assert got_live["shares_initial"] == got_pure["shares_initial"], (got_live.get("flags"), got_pure)
+    if blocked:
+        assert got_pure["reason"] == "position_risk_cap" and got_live["shares_initial"] == 0
+    else:
+        assert got_live["shares_initial"] > 0
+
+
+def test_the_mirror_charges_a_held_stop_at_or_above_the_price_to_the_new_stop():
+    assert limits.position_risk_cap_shares(100_000.0, 100.0, 90.0, 1000.0, 101.0, 500) == 0

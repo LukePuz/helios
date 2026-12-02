@@ -337,6 +337,11 @@ def sizing_step(rec: dict, replayed: dict, route: dict, approval: dict | None,
         out["reason"] = "setup-gate sizing path: needs classify_setup and the trade ladder at the time"
         return out
     drift = sorted(k for k in SIZING_CONFIG_KEYS if cfg[k] != _jsonable(_current_config(k)))
+    # POSITION_RISK_CAP_ENABLED is not in provenance.config; a decision made
+    # before it existed ran with the cap off, so an absent value reads False.
+    if bool(cfg.get("POSITION_RISK_CAP_ENABLED", False)) != \
+            bool(_current_config("POSITION_RISK_CAP_ENABLED", False)):
+        drift.append("POSITION_RISK_CAP_ENABLED")
     if drift:
         out["reason"] = "config changed since the decision: " + ", ".join(drift)
         return out
@@ -353,6 +358,10 @@ def sizing_step(rec: dict, replayed: dict, route: dict, approval: dict | None,
     from helios3d.portfolio import limits
     positions = portfolio.get("positions") or {}
     held = _num((positions.get(rec["ticker"]) or {}).get("market_value")) or 0.0
+    if held > 0 and _current_config("POSITION_RISK_CAP_ENABLED", False):
+        out["reason"] = ("position risk cap on: the held qty and the stop it charges are "
+                         "not read for replay")
+        return out
     r = limits.size_legacy(conviction=int(approval.get("conviction") or replayed["final_conviction"]),
                            bucket=bucket, regime=regime, price=float(price),
                            pv=float(portfolio["pv"]), cash=float(portfolio["cash"]),

@@ -5270,7 +5270,10 @@ def _route_to_approval(result: dict, regime: dict, trading_client) -> None:
                 flags = sizing.get("flags", [])
                 log.info(f"[{ticker}] Risk sizing returned 0 shares: {flags}")
                 _log_route_exit(ticker, "ROUTE_ZERO_SHARES", result, "; ".join(flags),
-                                decision_extra={**(_add_guard_record(ticker, result, sizing) or {}), **rx})
+                                decision_extra={**(_add_guard_record(ticker, result, sizing) or {}), **rx,
+                                                # absent key: sizing exited before the cap ran
+                                                "position_risk_cap": sizing.get(
+                                                    "position_risk_cap", {"computed": False})})
                 _shadow_swap(rm, ticker, conviction, sizing, result)
                 _c6_bar_tier_floor(result, regime_str, price, sizing)   # log-only
                 return

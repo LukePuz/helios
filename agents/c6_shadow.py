@@ -254,6 +254,7 @@ def _sizing_block(sizing: dict) -> str:
                         ("already at/near target", "at_target"), ("Invalid price", "invalid_price"),
                         ("single-share cap", "single_share_cap"),
                         ("per-trade risk cap", "risk_cap"),
+                        ("Whole-position risk", "position_risk_cap"),
                         ("less than 1 share", "under_one_share")):
         if text in flags:
             return label

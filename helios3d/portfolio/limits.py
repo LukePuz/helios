@@ -215,6 +215,28 @@ def risk_cap_shares(pv: float, price: float, stop_price: float | None) -> int | 
     return int(pv * _cfg.RISK_PCT_PER_TRADE / (price - stop_price))
 
 
+def position_risk_cap_shares(pv: float, price: float, stop_price: float | None,
+                             held_qty: float | None, held_stop: float | None,
+                             shares: int) -> int:
+    """RiskManager._position_risk_cap's sizing in on mode, with its reads as
+    arguments: the most of `shares` an add may buy so held_qty x (price -
+    held_stop) plus the add x (price - stop_price) stays within
+    RISK_PCT_PER_TRADE of equity. held_stop is the level the live check
+    charges the held shares to (the lower of the stop record, or stop_price
+    when the record is at or above the price, and the lowest working stop
+    below the price). 0 where live fails closed: no held qty or held stop,
+    no stop below the price, or no equity."""
+    if not pv or pv <= 0 or not held_qty or held_qty <= 0 or held_stop is None:
+        return 0
+    if not stop_price or not 0 < stop_price < price:
+        return 0
+    if held_stop >= price:      # live charges the held shares to the new stop then
+        held_stop = stop_price
+    existing = held_qty * (price - held_stop)
+    room = pv * _cfg.RISK_PCT_PER_TRADE - existing
+    return max(0, min(shares, int(room / (price - stop_price)))) if room > 0 else 0
+
+
 def portfolio_heat_pct(equity: float, positions: dict, stops: list[dict]) -> dict:
     """db.get_portfolio_heat_pct with its DB read (position_stops rows) as an
     argument. positions: {ticker: {"qty": float}}; stops: rows with ticker,
@@ -300,12 +322,15 @@ def _zero(reason: str, cash_blocked: bool = False, **extra) -> dict:
 def size_legacy(*, conviction: int, bucket: str, regime: str, price: float, pv: float,
                 cash: float, held_value: float = 0.0, open_count: int | None = 0,
                 stop_price: float | None = None, halted: bool = False,
-                halt_unknown: bool = False, current_heat_pct: float | None = None) -> dict:
+                halt_unknown: bool = False, current_heat_pct: float | None = None,
+                held_qty: float | None = None, held_stop: float | None = None) -> dict:
     """The legacy sizing path step for step. reason codes for a zero result:
     halted, conviction_floor, no_band, max_positions, at_target, bad_price,
-    single_share_cap, under_one_share, risk_cap. A sized result has reason
-    "sized" and the live dict's numeric fields. heat_shadow is filled only
-    when current_heat_pct is given."""
+    single_share_cap, under_one_share, risk_cap, position_risk_cap. A sized
+    result has reason "sized" and the live dict's numeric fields. heat_shadow
+    is filled only when current_heat_pct is given. With
+    config.POSITION_RISK_CAP_ENABLED on and held_value > 0, an add is cut by
+    position_risk_cap_shares (held_qty, held_stop as that function takes)."""
     if halted:
         return _zero("halted", halt_unknown=halt_unknown)
     if below_conviction_floor(conviction, pv):
@@ -340,6 +365,13 @@ def size_legacy(*, conviction: int, bucket: str, regime: str, price: float, pv: 
         if rc < 1:
             return _zero("risk_cap")
         shares, initial_dollar, risk_cut = rc, rc * price, True
+
+    if held_value and held_value > 0 and getattr(_cfg, "POSITION_RISK_CAP_ENABLED", False):
+        allowed = position_risk_cap_shares(pv, price, stop_price, held_qty, held_stop, shares)
+        if allowed < shares:
+            if allowed < 1:
+                return _zero("position_risk_cap")
+            shares, initial_dollar = allowed, allowed * price
 
     initial_cost = shares * price
     max_loss = (initial_cost - shares * stop_price) if stop_price else initial_cost * 0.35

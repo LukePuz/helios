@@ -220,16 +220,19 @@ def _legs(session=None, snap=None, quote=None, yf_price=None):
             patch.dict("sys.modules", {"yfinance": yf})]
 
 
-@pytest.mark.parametrize("legs, price, source, as_of, stale", [
+@pytest.mark.parametrize("legs, price, source, as_of, stale, qsrc", [
     (dict(session={"price": 101.0, "bar_time": BAR, "session": "after-hours"}), 101.0,
-     "session_quote", BAR, None),
-    (dict(snap={"price": 102.0}), 102.0, "polygon_snapshot", None, None),
-    (dict(quote={"mid": 103.0, "is_stale": True, "bar_time": BAR}), 103.0, "latest_quote", BAR, True),
-    (dict(yf_price=104.0), 104.0, "yfinance_info", None, None),
-    (dict(), None, None, None, None),
+     "session_quote", BAR, None, None),
+    (dict(snap={"price": 102.0}), 102.0, "polygon_snapshot", None, None, None),
+    (dict(quote={"mid": 103.0, "is_stale": True, "bar_time": BAR, "price_source": "daily_fallback"}),
+     103.0, "latest_quote", BAR, True, "daily_fallback"),
+    (dict(quote={"mid": 103.0, "is_stale": True, "bar_time": BAR}), 103.0, "latest_quote", BAR, True,
+     None),
+    (dict(yf_price=104.0), 104.0, "yfinance_info", None, None, None),
+    (dict(), None, None, None, None, None),
 ])
 def test_get_price_says_which_source_answered_and_the_price_is_unchanged(legs, price, source,
-                                                                          as_of, stale):
+                                                                          as_of, stale, qsrc):
     from contextlib import ExitStack
     with ExitStack() as st:
         for p in _legs(**legs):
@@ -238,7 +241,7 @@ def test_get_price_says_which_source_answered_and_the_price_is_unchanged(legs, p
         info = {}
         assert crew._get_price("NVDA", None, info=info) == plain == price
     utc = info.pop("as_of_utc")   # the sizing record's zone-known time (aware sources only)
-    assert info == {"source": source, "as_of": as_of, "is_stale": stale}
+    assert info == {"source": source, "as_of": as_of, "is_stale": stale, "quote_price_source": qsrc}
     assert utc == (crew._aware_utc(as_of) if source == "session_quote" else None)
 
 
@@ -246,14 +249,15 @@ def test_brief_price_record_ages_from_the_source_time():
     r = crew._brief_price_record({"source": "latest_quote", "as_of": BAR, "is_stale": True},
                                  (BAR + timedelta(minutes=3, seconds=4)).isoformat())
     assert r == {"brief_price_source": "latest_quote", "brief_price_as_of": BAR.isoformat(),
-                 "brief_price_age_s": 184.0, "brief_price_is_stale": True}
+                 "brief_price_age_s": 184.0, "brief_price_is_stale": True,
+                 "brief_price_quote_source": None}
     # A naive session_quote time is ET, as market_data reads that source's bars.
     naive = crew._brief_price_record({"source": "session_quote",
                                       "as_of": datetime(2026, 11, 20, 8, 0)}, BAR.isoformat())
     assert naive["brief_price_as_of"] == BAR.isoformat() and naive["brief_price_age_s"] == 0.0
     assert crew._brief_price_record(None, None) == {
         "brief_price_source": None, "brief_price_as_of": None, "brief_price_age_s": None,
-        "brief_price_is_stale": None}
+        "brief_price_is_stale": None, "brief_price_quote_source": None}
     assert crew._brief_price_record({"as_of": "not a time"}, "x")["brief_price_age_s"] is None
 
 

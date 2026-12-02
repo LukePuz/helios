@@ -442,7 +442,8 @@ def send_daily_digest(
 
     if dead_sources:
         # Source health (low severity; names only): polled with no good poll
-        # for SOURCE_HEALTH_DEAD_SESSIONS+ sessions (ingestion/source_health.py).
+        # for SOURCE_HEALTH_DEAD_SESSIONS+ sessions (ingestion/source_health.py),
+        # each with its time since the last good poll ("stale 3.2 d").
         try:
             from config import SOURCE_HEALTH_DEAD_SESSIONS as _dead_n
         except Exception:

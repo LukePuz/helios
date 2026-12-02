@@ -191,6 +191,27 @@ _MAJOR_CATALYST_KEYWORDS = [
 ]
 
 
+def _fallback_ticker_matches(event: dict) -> tuple[list, list]:
+    """The keyword fallback's ticker lists for an event: (substring,
+    wordmatch). Both start with the event's own ticker when it is on the
+    watchlist. substring adds every watchlist symbol found anywhere in the
+    lowercased title and text (the fallback's rule: "v" in "volume" gives V,
+    "ter" in "interest" gives TER); wordmatch adds a symbol only as a whole
+    token, case-sensitive, in the original text (a case-insensitive word
+    match would still find BE, NOW, NET, MA ... in ordinary words)."""
+    raw = f"{event.get('title','')} {event.get('text','')}"
+    text = raw.lower()
+    ticker = str(event.get("ticker") or "").upper()
+    sub = [ticker] if ticker in SYMBOLS else []
+    word = list(sub)
+    for sym in SYMBOLS:
+        if sym.lower() in text and sym not in sub:
+            sub.append(sym)
+        if sym not in word and re.search(rf"(?<![A-Za-z0-9]){re.escape(sym)}(?![A-Za-z0-9])", raw):
+            word.append(sym)
+    return sub, word
+
+
 def _keyword_fallback(event: dict, tier: str = "Watch") -> dict:
     """
     Heuristic fallback when Ollama is not available.
@@ -213,20 +234,23 @@ def _keyword_fallback(event: dict, tier: str = "Watch") -> dict:
         "is it a buy", "should you buy", "why is", "why did", "stocks that explain",
         "stocks to watch", "top gainers", "top losers", "here's why", "explained",
     ]
+    import config
+    word_match_on = bool(getattr(config, "SCREENER_FALLBACK_WORD_MATCH", False))
+    substring, wordmatch = _fallback_ticker_matches(event)
     if any(kw in text for kw in low_signal_keywords):
         return {
             "relevant": False, "urgency": "eod", "affected_tickers": [],
             "reason": "Keyword heuristic: looks like a recap/opinion piece, not new information",
             "indirect_effects": None, "model_used": "keyword_fallback",
+            "fallback_wordmatch": _fallback_wordmatch_record(
+                False, substring, wordmatch, word_match_on, low_signal=True),
         }
 
     is_urgent = any(kw in text for kw in urgent_keywords)
 
-    # Find affected tickers by mention
-    affected = [ticker] if ticker in SYMBOLS else []
-    for sym in SYMBOLS:
-        if sym.lower() in text and sym not in affected:
-            affected.append(sym)
+    # Find affected tickers by mention: a substring of the text, or (with
+    # SCREENER_FALLBACK_WORD_MATCH on; off by default) a whole token.
+    affected = list(wordmatch if word_match_on else substring)
 
     # Without the model to judge "genuinely new information," the fallback
     # only fires on an explicit urgent keyword hit — matches the tightened
@@ -250,7 +274,22 @@ def _keyword_fallback(event: dict, tier: str = "Watch") -> dict:
         "reason":           "Keyword heuristic (Ollama not available)",
         "indirect_effects": None,
         "model_used":       "keyword_fallback",
+        "fallback_wordmatch": _fallback_wordmatch_record(is_urgent, substring, wordmatch,
+                                                         word_match_on),
     }
+
+
+def _fallback_wordmatch_record(is_urgent: bool, substring: list, wordmatch: list,
+                               word_match_on: bool, low_signal: bool = False) -> dict:
+    """Record only (gap hunt 2026-11-24 item 1): both ticker lists of a
+    keyword-fallback screen and the relevance each would give, before any
+    held-name override. The screen used the substring list unless
+    SCREENER_FALLBACK_WORD_MATCH is on; switching it on is Luke's."""
+    return {"affected_substring": list(substring), "affected_wordmatch": list(wordmatch),
+            "would_relevant_substring": bool(is_urgent and substring) and not low_signal,
+            "would_relevant_wordmatch": bool(is_urgent and wordmatch) and not low_signal,
+            "urgent_keyword": bool(is_urgent), "low_signal": low_signal,
+            "word_match_on": word_match_on}
 
 
 
@@ -494,6 +533,44 @@ def _held_negative_override(result: dict, ticker: str, source: str, title: str, 
                   reason=f"Held position: {'rating change' if source == 'analyst_ratings' else 'negative headline'} "
                          f"(screener said: {str(result.get('reason', ''))[:120]})")
     log.info(f"[{ticker}] Screener override: held position, {source}, tone={tone}")
+
+
+def _held_override_ticker_record(result: dict, ticker: str, source: str, title: str) -> dict | None:
+    """Record only (roadmap 04e9 N3, audit 2026-11-24-0856 #3): for a held
+    name's override (_held_negative_override set override) or its cooldown
+    skip, whether the item is about the ticker at all. The override reads
+    the title's tone, never the 7B's affected_tickers, so a market-wide
+    headline tagged to a held ticker reaches the 72B. Keys:
+      event: "override" or "cooldown_skip"; kind: "rating" / "headline";
+      tickers: the 7B's affected_tickers as _readthrough_record parses them
+        (None when the reply had no list);
+      names_ticker: the held ticker is in that list (None without a list);
+      title_names_company: the ticker or its watchlist company in the title
+        (_title_names_ticker, None when unreadable);
+      would_skip: what a rule requiring the held ticker in the 7B's list
+        would have done (True unless names_ticker is True);
+      rule: that rule's name.
+    None for any other item. Nothing reads it: the override, its cooldown
+    keys and routing are unchanged (changing them is Luke's). Never raises."""
+    try:
+        if result.get("override") == "held_negative_or_rating":
+            event = "override"
+        elif result.get("override_skipped") == "cooldown":
+            event = "cooldown_skip"
+        else:
+            return None
+        tickers = _readthrough_record(result, ticker).get("affected_tickers")
+        names = None if tickers is None else str(ticker).upper() in tickers
+        # A keyword-fallback screen's list is the fallback's (empty when it
+        # passed nothing), not the 7B's: model says which judged the item.
+        return {"event": event, "kind": "rating" if source == "analyst_ratings" else "headline",
+                "tickers": tickers, "names_ticker": names,
+                "title_names_company": _title_names_ticker(ticker, title),
+                "would_skip": names is not True, "rule": "held_ticker_in_7b_tickers",
+                "model": result.get("model_used") or "keyword_fallback"}
+    except Exception as e:
+        log.debug(f"[{ticker}] held override ticker record failed: {e}")
+        return {"error": type(e).__name__}
 
 
 _RATING_DOWN = re.compile(r"\bdown\s+[A-Z][A-Z0-9.\-]*:")          # "<Firm> down NVDA: ..."
@@ -780,6 +857,8 @@ def screen(event: dict) -> dict:
             fallback_reason = "invalid_json"
     if fallback_reason:
         _note_keyword_fallback(fallback_reason)   # alert only (M275)
+    # The fallback's ticker-match record goes to provenance, not the result.
+    fallback_wordmatch = result.pop("fallback_wordmatch", None) if fallback_reason else None
     # A 7B reply without urgency raised KeyError below and lost the event.
     # "eod" is the fallback's non-urgent value and the prompt's default.
     if result.get("urgency") is None:
@@ -845,6 +924,9 @@ def screen(event: dict) -> dict:
             "new_fact": result.get("new_fact"),
             "override": result.get("override"),
             "title_names_ticker": _title_names_ticker(ticker, title),
+            # Record only: is an overridden (or cooldown-skipped) held item
+            # about the ticker? None for every other item.
+            "held_override_ticker": _held_override_ticker_record(result, ticker, source, title),
             "would_pass_held_negative": held_negative_shadow,
             "opinion_shadow": opinion_shadow,
             "catalyst_shadow": catalyst_shadow,
@@ -860,6 +942,9 @@ def screen(event: dict) -> dict:
         }
         if fallback_reason:
             result["provenance"]["fallback_reason"] = fallback_reason
+        # Record only: the keyword fallback's substring and whole-token
+        # ticker lists (None when the 7B judged the item).
+        result["provenance"]["fallback_wordmatch"] = fallback_wordmatch
         if urgency_missing:
             result["provenance"]["urgency_missing"] = True
         if relevant_invalid:

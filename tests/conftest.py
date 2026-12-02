@@ -398,7 +398,7 @@ def _no_source_health_io(monkeypatch):
     a test restores them; tests/test_source_health.py does."""
     from ingestion import source_health
     monkeypatch.setattr(source_health, "_redis", lambda: None)
-    monkeypatch.setattr(source_health, "daily_record", lambda now=None: [])
+    monkeypatch.setattr(source_health, "daily_record", lambda now=None, stale_out=None: [])
 
 
 @pytest.fixture(autouse=True)
@@ -433,6 +433,20 @@ def _no_story_dedup_read(monkeypatch):
     turns it on."""
     import config
     _switch_off(monkeypatch, config, "STORY_DEDUP_SHADOW_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_story_cluster_embed(monkeypatch):
+    """The story-cluster shadow embeds titles with the CPU MiniLM model
+    (story_dedup._embed_titles -> vector_store.embed_many). Stubbed in both
+    modes so no test loads the model, with a fresh per-test vector cache;
+    tests/test_story_cluster.py passes its own embed."""
+    from agents import story_dedup
+
+    def _stub(texts):
+        raise RuntimeError("embedding stubbed in tests")
+    monkeypatch.setattr(story_dedup, "_embed_titles", _stub)
+    monkeypatch.setattr(story_dedup, "_EMBED_CACHE", {})
 
 
 @pytest.fixture(autouse=True)

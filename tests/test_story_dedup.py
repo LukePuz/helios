@@ -190,11 +190,15 @@ def test_db_rows_carry_signal_id_and_source():
     import db
     conn = MagicMock()
     cur = conn.cursor.return_value.__enter__.return_value
-    cur.fetchall.return_value = [(NOW, "T", "U", "HOLD", 7, "news")]
+    cur.fetchall.return_value = [(NOW, "T", "U", "HOLD", 7, "news", {"cluster_id": "NVDA:x"}),
+                                 (NOW, "T2", "U2", "ADD", 8, "news", None)]
     with patch("db._get_conn", return_value=conn), patch("db._put_conn"):
         rows = db.recent_event_verdicts("NVDA", 60)
     assert rows == [{"timestamp": NOW, "title": "T", "url": "U", "model_action": "HOLD",
-                     "signal_id": 7, "source": "news"}]
+                     "signal_id": 7, "source": "news", "story_cluster": {"cluster_id": "NVDA:x"}},
+                    {"timestamp": NOW, "title": "T2", "url": "U2", "model_action": "ADD",
+                     "signal_id": 8, "source": "news", "story_cluster": None}]
+    assert "'story_dedup'->'story_cluster'" in cur.execute.call_args[0][0]
 
 
 # ── deep_analyze integration ────────────────────────────────────────────────

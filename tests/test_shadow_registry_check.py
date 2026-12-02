@@ -261,7 +261,7 @@ def test_a_failed_read_is_shown_not_counted():
 
 def test_every_batch_card_is_listed_once():
     names = [st["stage"] for st in src.STAGES]
-    assert len(names) == len(set(names)) == 45
+    assert len(names) == len(set(names)) == 47
     assert {st["card"] for st in src.STAGES} >= {"held-exit candidates", "book heat",
                                                  "above-market stop guard",
                                                  "self-consistency vote on routed entries",
@@ -270,7 +270,9 @@ def test_every_batch_card_is_listed_once():
                                                  "same-day consensus on OPEN/ADD routing",
                                                  "forward closes after non-routed verdicts",
                                                  "per-source data health",
-                                                 "fresh read before a reconcile trim"}
+                                                 "fresh read before a reconcile trim",
+                                                 "story clusters of event verdicts",
+                                                 "held-override item tied to the ticker by the 7B"}
 
 
 def test_unrouted_verdict_forwards_is_conditional_with_no_trigger():
@@ -303,6 +305,15 @@ def test_reconcile_trim_fresh_check_is_conditional_with_no_trigger():
     assert st["expect_rows"] == "conditional"
     assert "trigger" not in st
     assert st["sources"] == (src._stage("reconcile_trim_fresh_check"),)
+
+
+def test_story_cluster_is_always_on_the_event_verdicts_story_dedup():
+    """story_cluster sits inside story_dedup on every event verdict while
+    both switches are on, like story_dedup_event_cluster."""
+    st = {s["stage"]: s for s in src.STAGES}["story_cluster"]
+    assert st["switch"] == "STORY_CLUSTER_SHADOW_ENABLED"
+    assert st["expect_rows"] == "always"
+    assert st["sources"] == ((src._SIG, "provenance->'trigger'->'story_dedup' ? 'story_cluster'"),)
 
 
 def test_every_switch_is_in_config():
@@ -349,8 +360,8 @@ def test_text_marks_silent_and_not_recording():
     text = src.render_text(lines, _meta())
     assert "VERDICT_VOTE_SHADOW_ENABLED=False (not recording)" in text
     always = [st["stage"] for st in src.STAGES if st["expect_rows"] == "always"]
-    assert len(always) == 11
-    assert f"{len(always)} silent, 0 alarm of 45 stages." in text
+    assert len(always) == 12
+    assert f"{len(always)} silent, 0 alarm of 47 stages." in text
     assert "no trigger yet" in text
     assert "no switch" in text
     assert "$" not in text
@@ -369,7 +380,7 @@ def test_text_marks_alarm_and_a_triggered_silent_stage():
     assert by["book_heat"]["silent"] is True
     assert by["hwm_guard"]["alarm"] is True
     assert by["risk_subcheck_fail"]["alarm"] is True
-    assert "1 silent, 2 alarm of 45 stages." in text
+    assert "1 silent, 2 alarm of 47 stages." in text
 
 
 def test_json_is_serialisable():

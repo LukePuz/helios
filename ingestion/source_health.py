@@ -36,6 +36,24 @@ blocked after the call, else error (it returns {} only on a failure or a
 missing key), anything else ok; FRED [] is empty (a failed fetch also
 returns []) unless FRED_API_KEY is missing (error), a non-empty list ok.
 
+Staleness (roadmap 04bd / 04e9; engineering health, not a study metric):
+- stale_for_s: seconds since the source's last ok poll. A source with no
+  ok poll since capture began (first_poll_at) gets the seconds since then
+  instead, marked stale_for_s_lower_bound (it has been stale at least that
+  long).
+- failing_for_s: while the source's current polls are not ok (consec_not_ok
+  above 0), the seconds since the first not-ok poll after its last ok one
+  (not_ok_since). A gap with no poll at all (a weekend for a weekday-only
+  poller) before that first not-ok poll doesn't count; one inside a not-ok
+  streak does.
+- stale (past its threshold): failing_for_s at or above the source's
+  SOURCE_HEALTH_STALE_AFTER_S (config, per source; engineering defaults).
+  A blocked source is never stale: blocked polls leave the streak alone.
+  scripts/batch_verify.py WARNs on these; the digest line carries
+  stale_for_s for each source it names. No Telegram alert of its own.
+- A hash written before not_ok_since / first_poll_at existed gets them at
+  its next poll, so the first readings after a deploy are lower bounds.
+
 Nothing here retries, falls back, or changes what a poller returns. No data
 values are stored: outcomes, counts and times only.
 """
@@ -128,19 +146,23 @@ def note(source: str, outcome: str, now: datetime | None = None) -> bool:
         key = _prefix() + source
         pipe = cli.pipeline(transaction=False)
         pipe.hset(key, mapping={"last_poll_at": ts, "last_outcome": outcome})
+        pipe.hsetnx(key, "first_poll_at", ts)            # capture start, kept
         if outcome == OK:
             pipe.hset(key, mapping={"last_ok_at": ts, "consec_empty": 0, "consec_error": 0,
                                     "consec_not_ok": 0})
+            pipe.hdel(key, "not_ok_since")
         elif outcome == BLOCKED:
             pipe.hset(key, "last_blocked_at", ts)   # streak counters untouched
         elif outcome == EMPTY:
             pipe.hincrby(key, "consec_empty", 1)
             pipe.hset(key, "consec_error", 0)
             pipe.hincrby(key, "consec_not_ok", 1)
+            pipe.hsetnx(key, "not_ok_since", ts)        # the streak's first not-ok poll
         else:
             pipe.hincrby(key, "consec_error", 1)
             pipe.hset(key, mapping={"consec_empty": 0, "last_error_at": ts})
             pipe.hincrby(key, "consec_not_ok", 1)
+            pipe.hsetnx(key, "not_ok_since", ts)
         pipe.hincrby(key, _DAY_FIELD.format(day=_et_day(now), outcome=outcome), 1)
         pipe.expire(key, _KEY_TTL_S)
         pipe.execute()
@@ -246,6 +268,91 @@ def _read_hashes(cli, env: str) -> dict:
     return out
 
 
+def stale_after_s(source: str) -> float:
+    """The source's staleness threshold in seconds (engineering default):
+    SOURCE_HEALTH_STALE_AFTER_S_BY_SOURCE[source], else its longest key
+    ending in ":" that source starts with (a family, e.g. "fred:"), else
+    SOURCE_HEALTH_STALE_AFTER_S."""
+    try:
+        import config
+        by = dict(getattr(config, "SOURCE_HEALTH_STALE_AFTER_S_BY_SOURCE", {}) or {})
+        default = float(getattr(config, "SOURCE_HEALTH_STALE_AFTER_S", 2 * 86400))
+    except Exception:
+        by, default = {}, 2 * 86400.0
+    if source in by:
+        return float(by[source])
+    fams = [k for k in by if k.endswith(":") and source.startswith(k)]
+    return float(by[max(fams, key=len)]) if fams else default
+
+
+def _secs(now: datetime, iso) -> float | None:
+    if not iso:
+        return None
+    try:
+        t = datetime.fromisoformat(str(iso))
+        t = t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+        return round(max((now - t).total_seconds(), 0.0), 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def staleness(source: str, h: dict, now: datetime, last_success_at=None) -> dict:
+    """One source's staleness from its hash (see the module note):
+    stale_for_s (+ stale_for_s_lower_bound), first_poll_at, not_ok_since,
+    failing_for_s, stale_after_s and stale. last_success_at: the book's when
+    the hash has none. Times and seconds only."""
+    last_ok = h.get("last_ok_at") or last_success_at
+    first = h.get("first_poll_at")
+    stale_for = _secs(now, last_ok)
+    lower = False
+    if stale_for is None and first:
+        stale_for, lower = _secs(now, first), True
+    failing = _int(h.get("consec_not_ok")) > 0
+    since = h.get("not_ok_since") if failing else None
+    failing_for = _secs(now, since)
+    threshold = stale_after_s(source)
+    blocked = h.get("last_outcome") == BLOCKED
+    return {"stale_for_s": stale_for, "stale_for_s_lower_bound": lower,
+            "first_poll_at": first, "not_ok_since": since, "failing_for_s": failing_for,
+            "stale_after_s": threshold,
+            "stale": bool(not blocked and failing_for is not None and failing_for >= threshold)}
+
+
+def stale_report(now: datetime | None = None) -> dict:
+    """Every noted source's staleness, live from Redis, for
+    scripts/batch_verify.py: {"read": "ok" | "off" | "error: <type>",
+    "sources": {name: staleness + last_outcome, consec_error, consec_empty,
+    consec_not_ok, last_poll_at}}. Read-only (scan + hgetall). Never
+    raises."""
+    try:
+        if not _enabled():
+            return {"read": "off", "sources": {}}
+        now = now or datetime.now(timezone.utc)
+        cli = _redis()
+        if cli is None:
+            return {"read": "error: redis unavailable", "sources": {}}
+        out = {}
+        for name, h in sorted(_read_hashes(cli, _env()).items()):
+            out[name] = {**staleness(name, h, now), "last_outcome": h.get("last_outcome"),
+                         "consec_error": _int(h.get("consec_error")),
+                         "consec_empty": _int(h.get("consec_empty")),
+                         "consec_not_ok": _int(h.get("consec_not_ok")),
+                         "last_poll_at": h.get("last_poll_at")}
+        return {"read": "ok", "sources": out}
+    except Exception as e:
+        return {"read": f"error: {type(e).__name__}", "sources": {}}
+
+
+def label(source: str, stale: dict | None) -> str:
+    """The digest's name for a source: "name (stale 12.3 d)", with ">=" for
+    a lower bound; the bare name when its staleness is unknown."""
+    s = (stale or {}).get("stale_for_s")
+    if s is None:
+        return source
+    amount = f"{s / 86400:.1f} d" if s >= 86400 else f"{s / 3600:.1f} h"
+    return f"{source} (stale {'>=' if stale.get('stale_for_s_lower_bound') else ''}{amount})"
+
+
 def _judge(book_entry: dict, h: dict, day: str) -> dict:
     """One source's entry for day: today's counts, streaks and dead_sessions
     (idempotent within a day: a rerun recomputes from the stored base)."""
@@ -284,13 +391,14 @@ def _judge(book_entry: dict, h: dict, day: str) -> dict:
                       "last_poll_at": h.get("last_poll_at") or prev.get("last_poll_at")}}
 
 
-def daily_record(now: datetime | None = None) -> list[str]:
+def daily_record(now: datetime | None = None, stale_out: dict | None = None) -> list[str]:
     """Once a day (tasks.send_daily_digest, its own try): judge each source
     for today, update the streak book, write one source_health activity row,
     and return the names dead for SOURCE_HEALTH_DEAD_SESSIONS+ sessions
     (sorted). [] when off, or when nothing is dead. A failed Redis read
     writes a row saying so, leaves the book alone, and returns []. Never
-    raises."""
+    raises. stale_out (optional dict): filled with each source's staleness
+    (staleness()), for the digest line's label()."""
     try:
         if not _enabled():
             return []
@@ -306,7 +414,7 @@ def daily_record(now: datetime | None = None) -> list[str]:
         except Exception as e:
             db.log_activity_direct(STAGE, "", f"Source health {day}: Redis read failed",
                                    "neutral", {"day": day, "env": env, "read": type(e).__name__,
-                                               "sources": {}, "dead": []})
+                                               "sources": {}, "dead": [], "stale": []})
             return []
         book_key = f"source_health_{env}"
         try:
@@ -319,7 +427,11 @@ def daily_record(now: datetime | None = None) -> list[str]:
         for name in sorted(set(hashes) | set(book or {})):
             entry = _judge((book or {}).get(name), hashes.get(name, {}), day)
             new_book[name] = entry.pop("_book")
+            entry.update(staleness(name, hashes.get(name, {}), now, entry["last_success_at"]))
             sources[name] = entry
+            if stale_out is not None:
+                stale_out[name] = {k: entry[k] for k in ("stale_for_s", "stale_for_s_lower_bound",
+                                                         "failing_for_s", "stale")}
             # today's day fields stay; older ones go (the hash keeps one day)
             try:
                 old = [f for f in hashes.get(name, {}) if f.startswith("day:")
@@ -330,6 +442,7 @@ def daily_record(now: datetime | None = None) -> list[str]:
                 pass
         dead = sorted(n for n, s in sources.items()
                       if s["dead_sessions"] >= threshold and not s["blocked_only"])
+        stale = sorted(n for n, s in sources.items() if s["stale"])
         if book is not None:
             db.set_state(book_key, json.dumps(new_book, default=str))
         db.log_activity_direct(
@@ -337,7 +450,7 @@ def daily_record(now: datetime | None = None) -> list[str]:
                         + (f" ({', '.join(dead)})" if dead else "")),
             "negative" if dead else "neutral",
             {"day": day, "env": env, "read": "ok" if book is not None else "book_unreadable",
-             "threshold": threshold, "dead": dead, "sources": sources})
+             "threshold": threshold, "dead": dead, "stale": stale, "sources": sources})
         return dead
     except Exception as e:
         log.warning(f"source health daily record failed: {type(e).__name__}: {e}")

@@ -316,6 +316,19 @@ STAGES = (
     {"stage": "reconcile_trim_fresh_check", "card": "fresh read before a reconcile trim",
      "switch": "RECONCILE_TRIM_FRESH_CHECK_MODE", "expect_rows": "conditional",
      "sources": (_stage("reconcile_trim_fresh_check"),)},
+    # Inside story_dedup on every event verdict while both switches are on.
+    {"stage": "story_cluster", "card": "story clusters of event verdicts",
+     "switch": "STORY_CLUSTER_SHADOW_ENABLED", "expect_rows": "always",
+     "sources": ((_SIG, "provenance->'trigger'->'story_dedup' ? 'story_cluster'"),)},
+    # On a held name's screener override (SCREENED_IN) or its cooldown skip
+    # (SCREENED_OUT); null on every other screener row. The trigger is those rows.
+    {"stage": "held_override_ticker", "card": "held-override item tied to the ticker by the 7B",
+     "switch": None, "writer": ("agents/screener.py", '"held_override_ticker"'),
+     "expect_rows": "conditional",
+     "trigger": (_SIG, "(signal = 'SCREENED_IN' AND provenance->>'override' = 'held_negative_or_rating') "
+                       "OR (signal = 'SCREENED_OUT' AND "
+                       "provenance->'would_pass_held_negative'->>'override_skipped' = 'cooldown')"),
+     "sources": ((_SIG, "jsonb_typeof(provenance->'held_override_ticker') = 'object'"),)},
 )
 
 

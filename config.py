@@ -536,6 +536,26 @@ FEED_HEALTH_EXCLUDED_SOURCES = ("news_title",)
 # capture, no row, no line. Not read from .env.
 SOURCE_HEALTH_RECORD_ENABLED = True
 SOURCE_HEALTH_DEAD_SESSIONS = 2
+# Source staleness (ingestion/source_health.py, roadmap 04bd / 04e9; report
+# only: the digest line's "stale" and a scripts/batch_verify.py WARN, no
+# Telegram alert of its own). A source is stale past its threshold when it
+# has been polled without an ok poll for at least this many seconds, counted
+# from the first not-ok poll after its last ok one (a weekend with no poll
+# before that doesn't count). Engineering defaults, set from each poller's
+# cadence and when an empty poll is normal; not a study metric:
+# - 1 day: sources polled at least hourly whose empty poll means a failure
+#   (the live VIX every 2 min on weekdays, options every 5 min, FRED hourly,
+#   Polygon on demand) or that count only errors (EDGAR, insider);
+# - 3 days: analyst ratings (every 30 min, every day; a weekend with no
+#   rating change in its window can be normal);
+# - 2 days for the rest (the news feeds).
+# A key ending in ":" covers a family (fred:<series>, news:<feed>).
+SOURCE_HEALTH_STALE_AFTER_S = 2 * 86400
+SOURCE_HEALTH_STALE_AFTER_S_BY_SOURCE = {
+    "yfinance_vix": 86400, "options": 86400, "fred:": 86400, "polygon": 86400,
+    "polygon_snapshot": 86400, "edgar": 86400, "insider": 86400,
+    "analyst_ratings": 3 * 86400,
+}
 # Fundamentals freeze watch (tasks.refresh_fundamentals, record only): after
 # each refresh, how many tickers' target_mean_price or forward_eps changed
 # from their previous fundamentals_history row (a fundamentals_changes
@@ -581,6 +601,16 @@ STOPOUT_REENTRY_SHADOW_ENABLED = True
 # gate below reads its trend check: false skips the read and so also turns off
 # the trend gate. Not read from .env.
 ENTRY_QUALITY_SHADOW_ENABLED = True
+# torch intra-op threads in every Celery pool child (torch_threads.cap, from
+# tasks._cap_torch_threads at worker_process_init; applied when the child
+# first imports torch, so a child that never embeds never loads it). The
+# workers embed with the CPU MiniLM (the brief's semantic memory, vector-store
+# writes) on the cores the 7B screener uses; torch's default, one thread per
+# physical core (12), spent 1.5-2.5 CPU-s per encode under load. Any count
+# below 12 changes some embeddings by float rounding (at most 1.7e-7); the
+# 1129 CHANGELOG has the measurement. 2 is an engineering default. 0 turns it
+# off. Takes effect at the next worker start.
+TORCH_WORKER_THREADS = 2
 # Story de-duplication and staleness shadow (record only;
 # agents/story_dedup.py). Each event analysis records on its verdict's
 # provenance.trigger.story_dedup a story key (normalised title plus source
@@ -600,6 +630,24 @@ STORY_STALE_CUTOFF_HOURS = 24
 # threshold can be applied later. Record only; nothing is skipped and the
 # screener is unchanged. Not read from .env.
 STORY_EVENT_CLUSTER_JACCARD = 0.5
+# Story-cluster shadow on the same record (story_dedup.story_cluster; record
+# only, roadmap 04e9): each event analysis joins the cluster of the earlier
+# event verdict on the ticker (STORY_DEDUP_WINDOW_HOURS) it repeats (same URL
+# or story key) or whose title is most similar by CPU MiniLM cosine (the
+# embedder vector_store already loads; never the GPU) when that is at least
+# STORY_CLUSTER_COSINE, else starts one; cluster_id, cluster_size_so_far and
+# first_seen go on the verdict. 0.6 is an engineering default for the label;
+# the cosine is stored and scripts/story_cluster_readout.py --cosine can
+# re-cluster at any value. At most STORY_CLUSTER_MAX_PRIOR earlier titles are
+# compared. Nothing is skipped; story_dedup's labels, the screener, the
+# prompt, the brief and routing are unchanged. Not read from .env.
+STORY_CLUSTER_SHADOW_ENABLED = True
+STORY_CLUSTER_COSINE = 0.6
+STORY_CLUSTER_MAX_PRIOR = 200
+# torch intra-op threads for the cluster's title embedding (restored after
+# each call): torch's default (one per core) cost 1.5-2.5 CPU-s per title
+# under load, CPU the 7B screener shares, against about 20 ms on one thread.
+STORY_CLUSTER_EMBED_THREADS = 1
 # Read-through record (record only; agents/crew.py:_read_through_record). When
 # an event is analysed, one activity row (stage read_through) lists the
 # related symbols the brief names for the event's ticker
@@ -1286,6 +1334,22 @@ RECONCILE_TRIM_FRESH_CHECK_MODE = "shadow"
 # (migrations 93, 94). 0 turns the wait off (no stamp; today's behaviour).
 FILL_TIME_WAIT_S = 2.0
 
+# Keep the analyst model warm (ops; tasks.ollama_keep_warm). The analyst's
+# request sets no keep_alive, so the GPU ollama unloads the 72B after its
+# default 5 idle minutes and the next call waits ~87 s for a reload (41-47
+# reloads a day between 05:00 and 19:00 on 11-20 and 11-23, from journalctl).
+# Every 4 minutes on weekdays 05:00-18:56 ET a load-only /api/generate (no
+# prompt) with the analyst's own model and options and keep_alive
+# OLLAMA_KEEP_WARM_KEEP_ALIVE_S refreshes the loaded model's idle timer.
+# It is sent only while /api/ps shows the analyst model loaded at the
+# analyst's context length, so it never loads or reloads a model (a weekly
+# self-review at num_ctx 8192, or nothing loaded: skipped) and never takes
+# the server's single slot (ollama serves a load-only request without a
+# completion). Same model, same prompt, same options: no analyst input
+# changes. Not read from .env.
+OLLAMA_KEEP_WARM_ENABLED = True
+OLLAMA_KEEP_WARM_KEEP_ALIVE_S = 600
+
 # ---------------------------------------------------------------------------
 # Ollama model config
 # ---------------------------------------------------------------------------
@@ -1294,6 +1358,13 @@ OLLAMA_HOST      = os.getenv("OLLAMA_HOST", "http://localhost:11434")
 SCREENER_MODEL   = os.getenv("SCREENER_MODEL", "qwen2.5:7b")
 ANALYST_MODEL    = os.getenv("ANALYST_MODEL", "qwen2.5:72b")
 CHAT_MODEL       = os.getenv("CHAT_MODEL",    "qwen2.5:3b")   # never use 72b — must not be interrupted
+# The screener's keyword fallback (used when the 7B times out or replies
+# without JSON) finds a screen's tickers by substring, so "volume" names V and
+# "interest" names TER. True: whole tokens only, case-sensitive. Default off;
+# switching it on is Luke's (it changes which items reach the analyst). Not
+# read from .env. Both lists are recorded either way
+# (provenance.fallback_wordmatch).
+SCREENER_FALLBACK_WORD_MATCH = False
 
 # ---------------------------------------------------------------------------
 # Interactive Brokers connection

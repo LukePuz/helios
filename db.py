@@ -7353,7 +7353,9 @@ def flag_orphan_outcomes(held: set[str]) -> tuple[int, int]:
 def recent_event_verdicts(ticker: str, minutes: int = 15, strict: bool = False) -> list[dict]:
     """Event-triggered analyst verdicts on the ticker in the last `minutes`
     (this env), newest first: [{timestamp, title, url, model_action,
-    signal_id, source}]. Debounce shadow, A0700-2; the story de-dup shadow
+    signal_id, source, story_cluster}] (story_cluster: the row's
+    provenance.trigger.story_dedup.story_cluster, None before it was
+    recorded). Debounce shadow, A0700-2; the story de-dup shadow
     (agents/story_dedup.py) reads it with strict=True, which raises on a DB
     error instead of returning []."""
     conn = _get_conn()
@@ -7361,15 +7363,17 @@ def recent_event_verdicts(ticker: str, minutes: int = 15, strict: bool = False) 
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT timestamp, provenance->'trigger'->>'title', provenance->'trigger'->>'url', "
-                "decision->>'model_action', id, provenance->'trigger'->>'source' FROM signals "
+                "decision->>'model_action', id, provenance->'trigger'->>'source', "
+                "provenance->'trigger'->'story_dedup'->'story_cluster' FROM signals "
                 "WHERE symbol=%s AND trading_env=%s AND provenance->'trigger'->>'path' = 'event' "
                 "AND signal NOT IN %s "
                 "AND timestamp > NOW() - make_interval(mins => %s) ORDER BY timestamp DESC",
                 (ticker, TRADING_ENV, _NON_ANALYST_SIGNALS, minutes),
             )
             return [{"timestamp": ts, "title": t, "url": u, "model_action": a,
-                     "signal_id": sid, "source": src}
-                    for ts, t, u, a, sid, src in cur.fetchall()]
+                     "signal_id": sid, "source": src,
+                     "story_cluster": sc if isinstance(sc, dict) else None}
+                    for ts, t, u, a, sid, src, sc in cur.fetchall()]
     except Exception as e:
         logging.error(f"recent_event_verdicts({ticker}) failed: {e}")
         if strict:

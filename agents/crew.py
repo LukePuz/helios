@@ -199,14 +199,18 @@ def _as_of_utc(info: dict | None) -> datetime | None:
 def _brief_price_record(info: dict | None, built_at: str | None) -> dict:
     """trigger keys for the brief's price (record only): brief_price_source,
     brief_price_as_of (UTC ISO), brief_price_age_s (built_at minus as_of, in
-    seconds, 1 dp) and brief_price_is_stale, from _get_price's info. The
-    time is _as_of_utc's: None (with the age) when the source's zone is not
-    known. None where unknown. Never raises."""
+    seconds, 1 dp), brief_price_is_stale and brief_price_quote_source (the
+    latest quote's own bars: "1min" or "daily_fallback", the prior session's
+    daily close, as at the open when IBKR returns no 1-min bars; None for
+    the other sources), from _get_price's info. The time is _as_of_utc's:
+    None (with the age) when the source's zone is not known. None where
+    unknown. Never raises."""
     out = {"brief_price_source": None, "brief_price_as_of": None, "brief_price_age_s": None,
-           "brief_price_is_stale": None}
+           "brief_price_is_stale": None, "brief_price_quote_source": None}
     try:
         info = info or {}
         out["brief_price_source"] = info.get("source")
+        out["brief_price_quote_source"] = info.get("quote_price_source")
         st = info.get("is_stale")
         out["brief_price_is_stale"] = bool(st) if st is not None else None
         as_of = _as_of_utc(info)
@@ -5613,12 +5617,15 @@ def _get_price(ticker: str, client, info: dict | None = None) -> float | None:
     ("session_quote", "polygon_snapshot", "latest_quote", "yfinance_info",
     or None when none did), as_of (that source's own bar time when it has
     one, else None), as_of_utc (that time as an aware UTC datetime where the
-    source gave its zone, else None) and is_stale (the latest quote's flag;
-    None for the others). Only values the sources already return; the price
-    is unchanged."""
-    def note(source, as_of=None, is_stale=None, as_of_utc=None):
+    source gave its zone, else None), is_stale (the latest quote's flag;
+    None for the others) and quote_price_source (the latest quote's own
+    price_source from market_data: "1min", or "daily_fallback" when it had
+    no 1-min bars and used the last daily bar; None for the others). Only
+    values the sources already return; the price is unchanged."""
+    def note(source, as_of=None, is_stale=None, as_of_utc=None, quote_price_source=None):
         if info is not None:
-            info.update(source=source, as_of=as_of, is_stale=is_stale, as_of_utc=as_of_utc)
+            info.update(source=source, as_of=as_of, is_stale=is_stale, as_of_utc=as_of_utc,
+                        quote_price_source=quote_price_source)
     note(None)
     # Outside regular hours, the last extended-hours trade (Luke D6, 10-29);
     # the regular-hours quote below is the prior close all night.
@@ -5644,7 +5651,8 @@ def _get_price(ticker: str, client, info: dict | None = None) -> float | None:
         q = quotes.get(ticker, {})
         mid = q.get("mid")
         if mid:
-            note("latest_quote", q.get("bar_time"), q.get("is_stale"), q.get("bar_time_utc"))
+            note("latest_quote", q.get("bar_time"), q.get("is_stale"), q.get("bar_time_utc"),
+                 q.get("price_source"))
             return float(mid)
     except Exception:
         pass

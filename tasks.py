@@ -145,7 +145,7 @@ LLM_EVENT_EXPIRES_SECONDS = 4 * 3600
 # the "orders" queue and wait for the result. The direct-call branch also
 # means celery_orders_worker's own tasks never call back into themselves.
 from celery.signals import (beat_init, task_failure, task_postrun, task_prerun, task_revoked,
-                            worker_init, worker_process_shutdown, worker_ready)
+                            worker_init, worker_process_init, worker_process_shutdown, worker_ready)
 
 
 def _boot_service_name(sender) -> str:
@@ -211,6 +211,21 @@ def _drain_on_child_exit(**_):
         ibkr.drain_commission_queue()
     except Exception as e:
         log.debug(f"commission drain at child exit failed: {e}")
+
+
+@worker_process_init.connect
+def _cap_torch_threads(**_):
+    """In each pool child: cap torch's intra-op threads at
+    config.TORCH_WORKER_THREADS (torch_threads.cap: now if torch is already
+    imported, else when the child first imports it). Never raises, so a
+    child always starts."""
+    try:
+        import config
+        import torch_threads
+        res = torch_threads.cap(getattr(config, "TORCH_WORKER_THREADS", 0))
+        log.debug(f"torch thread cap: {res}")
+    except Exception as e:
+        log.warning(f"torch thread cap not set: {type(e).__name__}: {e}")
 
 
 @beat_init.connect
@@ -826,6 +841,14 @@ app.conf.beat_schedule = {
         "task":     "tasks.check_ollama_gpu_health",
         "schedule": 1800,
         "options":  {"expires": 1800},
+    },
+    # Keep the analyst model warm (config OLLAMA_KEEP_WARM_ENABLED): every
+    # 4 minutes on weekdays 05:00-18:56 ET, a load-only request that only
+    # refreshes an already-loaded 72B's idle timer (see the task).
+    "ollama-keep-warm": {
+        "task":     "tasks.ollama_keep_warm",
+        "schedule": crontab(minute="*/4", hour="5-18", day_of_week="mon-fri"),
+        "options":  {"queue": "ops", "expires": 180},
     },
     # ChromaDB collection integrity — hourly. The 2026-07-17 write-lock fix
     # (vector_store._write_lock) stopped concurrent-write races from
@@ -9377,7 +9400,9 @@ def send_daily_digest(self):
     dead_sources = []
     try:
         from ingestion import source_health
-        dead_sources = source_health.daily_record()
+        stale: dict = {}
+        dead_sources = [source_health.label(n, stale.get(n))   # "name (stale 3.2 d)"
+                        for n in source_health.daily_record(stale_out=stale)]
     except Exception as e:
         log.warning(f"source health record failed: {type(e).__name__}: {e}")
         dead_sources = []
@@ -12958,6 +12983,66 @@ def check_ollama_gpu_health(self):
         restart_ollama_and_alert(f"{ANALYST_MODEL} unresponsive after {elapsed:.0f}s (periodic check)")
     except Exception as e:
         log.error(f"check_ollama_gpu_health failed: {e}")
+
+
+_KEEP_WARM_PS_TIMEOUT_S = 5
+_KEEP_WARM_POST_TIMEOUT_S = 15
+
+
+def _ollama_keep_warm_body() -> str:
+    """One keep-warm pass (config OLLAMA_KEEP_WARM_ENABLED). Reads /api/ps;
+    only when the analyst model is loaded at the analyst's own context
+    length does it send a load-only /api/generate (no prompt) with the
+    analyst's model and options (agents.analyst._ollama_options, read, not
+    changed) and keep_alive OLLAMA_KEEP_WARM_KEEP_ALIVE_S. On a loaded model
+    with the same runner options ollama serves that request from its
+    scheduler alone (refreshing the idle timer, no completion, so not the
+    single slot), and it never loads or reloads a model. Returns what it
+    did, for the log and tests. Never raises."""
+    try:
+        import config
+        if not getattr(config, "OLLAMA_KEEP_WARM_ENABLED", False):
+            return "off"
+        import requests
+        from agents import analyst
+        model, host = analyst.ANALYST_MODEL, analyst.OLLAMA_HOST
+        options = analyst._ollama_options()
+        try:
+            models = requests.get(f"{host}/api/ps", timeout=_KEEP_WARM_PS_TIMEOUT_S
+                                  ).json().get("models") or []
+        except Exception as e:
+            log.warning(f"ollama keep-warm: /api/ps unreadable ({type(e).__name__}); skipped")
+            return "ps unreadable"
+        names = {model, model if ":" in model.split("/")[-1] else f"{model}:latest"}
+        m = next((m for m in models if names & {m.get("name"), m.get("model")}), None)
+        if m is None:
+            return "not loaded"          # the next analysis loads it, as before
+        ctx = m.get("context_length")
+        if ctx != options.get("num_ctx"):
+            return f"loaded at another context ({ctx})"   # a ping would force a reload
+        keep = int(getattr(config, "OLLAMA_KEEP_WARM_KEEP_ALIVE_S", 600))
+        resp = requests.post(f"{host}/api/generate",
+                             json={"model": model, "stream": False, "keep_alive": f"{keep}s",
+                                   "options": options},
+                             timeout=_KEEP_WARM_POST_TIMEOUT_S)
+        resp.raise_for_status()
+        reason = (resp.json() or {}).get("done_reason")
+        return "refreshed" if reason == "load" else f"unexpected reply ({reason})"
+    except Exception as e:
+        log.warning(f"ollama keep-warm failed: {type(e).__name__}: {e}")
+        return f"failed: {type(e).__name__}"
+
+
+@app.task(name="tasks.ollama_keep_warm", ignore_result=True, soft_time_limit=40, time_limit=60)
+def ollama_keep_warm():
+    """Ops, every 4 min weekdays 05:00-18:56 ET (beat ollama-keep-warm):
+    _ollama_keep_warm_body. Logs only what isn't routine."""
+    out = _ollama_keep_warm_body()
+    if out in ("refreshed", "not loaded", "off"):
+        log.debug(f"ollama keep-warm: {out}")
+    else:
+        log.info(f"ollama keep-warm: {out}")
+    return out
 
 
 _VECTOR_STORE_CHECK_SCRIPT = """

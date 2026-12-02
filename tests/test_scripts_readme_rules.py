@@ -16,6 +16,9 @@ AGENTS_IMPORT_EXEMPT = {
     "batch_verify.py", "fire_test.py", "g33_resume_check.py", "prompt_ab.py",
     "prompt_order_ab.py", "redact_stored_prompts.py", "rr_vs_stop.py",
     "screener_tone_readout.py", "shadow_outcomes.py", "verdict_spread.py",
+    # batch-1129 (branch predates this guard): imports agents.story_dedup only,
+    # whose module imports are stdlib (agents/__init__.py is empty).
+    "story_cluster_readout.py",
 }
 # DB readouts with no pooler-port (6543) check. Existing, not yet reworked.
 PORT_CHECK_EXEMPT: set[str] = set()   # shadow_readout.py fixed 2026-11-30

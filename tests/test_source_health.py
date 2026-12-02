@@ -32,6 +32,14 @@ class _Pipe:
         self.ops.append(("expire", key, s))
         return self
 
+    def hsetnx(self, key, field, value):
+        self.ops.append(("hsetnx", key, field, value))
+        return self
+
+    def hdel(self, key, *fields):
+        self.ops.append(("hdel", key, fields))
+        return self
+
     def execute(self):
         if self.r.fail:
             raise self.r.fail
@@ -41,6 +49,11 @@ class _Pipe:
                 h.update({k: str(v) for k, v in op[2].items()})
             elif op[0] == "hincrby":
                 h[op[2]] = str(int(h.get(op[2], 0)) + op[3])
+            elif op[0] == "hsetnx":
+                h.setdefault(op[2], str(op[3]))
+            elif op[0] == "hdel":
+                for f in op[2]:
+                    h.pop(f, None)
             else:
                 self.r.ttl[op[1]] = op[2]
         return []
@@ -228,7 +241,9 @@ class TestDailyRecord:
         assert set(src) == {"polls", "ok", "empty", "error", "blocked", "judged", "dead_today",
                             "blocked_only", "last_blocked_at", "consec_empty",
                             "consec_error", "consec_not_ok", "last_poll_at", "last_success_at",
-                            "last_error_at", "days_since_success", "dead_sessions"}
+                            "last_error_at", "days_since_success", "dead_sessions",
+                            "stale_for_s", "stale_for_s_lower_bound", "first_poll_at",
+                            "not_ok_since", "failing_for_s", "stale_after_s", "stale"}
 
     def test_a_blocked_source_is_never_dead_and_never_named(self, fake):
         state = {}
@@ -490,3 +505,146 @@ class TestHooks:
              patch("redis.Redis.from_url", return_value=MagicMock()):
             tasks.cache_live_vix()
         assert noted == [("yfinance_vix", expect)]
+
+
+# ── staleness (roadmap 04bd / 04e9) ──────────────────────────────────────────
+
+def _h(fake, source):
+    return fake.h["helios:source_health:live:" + source]
+
+
+class TestStaleness:
+    def test_streak_start_is_kept_and_cleared_by_an_ok_poll(self, fake):
+        t0 = _T - timedelta(hours=30)
+        sh.note("analyst_ratings", sh.OK, now=t0 - timedelta(hours=1))
+        sh.note("analyst_ratings", sh.EMPTY, now=t0)
+        sh.note("analyst_ratings", sh.EMPTY, now=t0 + timedelta(hours=1))
+        sh.note("analyst_ratings", sh.ERROR, now=t0 + timedelta(hours=2))
+        h = _h(fake, "analyst_ratings")
+        assert h["not_ok_since"] == t0.isoformat()            # the first not-ok poll
+        assert h["first_poll_at"] == (t0 - timedelta(hours=1)).isoformat()
+        assert (h["consec_not_ok"], h["consec_error"], h["consec_empty"]) == ("3", "1", "0")
+        sh.note("analyst_ratings", sh.OK, now=_T)
+        h = _h(fake, "analyst_ratings")
+        assert "not_ok_since" not in h and h["consec_not_ok"] == "0"
+        assert h["first_poll_at"] == (t0 - timedelta(hours=1)).isoformat()
+
+    def test_a_blocked_poll_leaves_the_streak_start_alone(self, fake):
+        sh.note("polygon", sh.BLOCKED, now=_T)
+        assert "not_ok_since" not in _h(fake, "polygon")
+
+    def test_zero_items_while_polling_goes_stale_past_its_threshold(self, fake, monkeypatch):
+        """The ratings case: every poll runs and returns 0 items (EMPTY)."""
+        monkeypatch.setattr("config.SOURCE_HEALTH_STALE_AFTER_S_BY_SOURCE",
+                            {"analyst_ratings": 3 * 86400})
+        last_ok = _T - timedelta(days=12)
+        sh.note("analyst_ratings", sh.OK, now=last_ok)
+        for d in range(12, 0, -1):
+            sh.note("analyst_ratings", sh.EMPTY, now=_T - timedelta(days=d) + timedelta(hours=1))
+        s = sh.staleness("analyst_ratings", _h(fake, "analyst_ratings"), _T)
+        assert s["stale_for_s"] == 12 * 86400 and s["stale_for_s_lower_bound"] is False
+        assert s["failing_for_s"] == 12 * 86400 - 3600
+        assert s["stale_after_s"] == 3 * 86400 and s["stale"] is True
+
+    def test_at_and_just_below_the_threshold(self, fake, monkeypatch):
+        monkeypatch.setattr("config.SOURCE_HEALTH_STALE_AFTER_S_BY_SOURCE", {"options": 86400})
+        sh.note("options", sh.ERROR, now=_T - timedelta(seconds=86400))
+        assert sh.staleness("options", _h(fake, "options"), _T)["stale"] is True
+        assert sh.staleness("options", _h(fake, "options"),
+                            _T - timedelta(seconds=1))["stale"] is False
+
+    def test_an_unpolled_gap_before_the_streak_does_not_count(self, fake, monkeypatch):
+        """Friday's last ok poll, nothing over the weekend, one empty poll on
+        Monday: stale since Friday, but failing only since Monday's poll."""
+        monkeypatch.setattr("config.SOURCE_HEALTH_STALE_AFTER_S_BY_SOURCE", {"yfinance_vix": 86400})
+        sh.note("yfinance_vix", sh.OK, now=_T - timedelta(days=3))
+        sh.note("yfinance_vix", sh.ERROR, now=_T - timedelta(minutes=2))
+        s = sh.staleness("yfinance_vix", _h(fake, "yfinance_vix"), _T)
+        assert s["stale_for_s"] == 3 * 86400 and s["failing_for_s"] == 120.0
+        assert s["stale"] is False
+
+    def test_never_ok_since_capture_is_a_lower_bound(self, fake):
+        sh.note("fred:DGS10", sh.EMPTY, now=_T - timedelta(hours=5))
+        s = sh.staleness("fred:DGS10", _h(fake, "fred:DGS10"), _T)
+        assert s["stale_for_s"] == 5 * 3600 and s["stale_for_s_lower_bound"] is True
+
+    def test_a_blocked_source_is_never_stale(self, fake, monkeypatch):
+        monkeypatch.setattr("config.SOURCE_HEALTH_STALE_AFTER_S_BY_SOURCE", {"polygon": 60})
+        sh.note("polygon", sh.ERROR, now=_T - timedelta(days=2))
+        sh.note("polygon", sh.BLOCKED, now=_T - timedelta(hours=1))
+        s = sh.staleness("polygon", _h(fake, "polygon"), _T)
+        assert s["failing_for_s"] == 2 * 86400 and s["stale"] is False
+
+    def test_a_hash_from_before_the_change_gets_its_start_at_the_next_poll(self, fake):
+        key = "helios:source_health:live:news:reuters"
+        fake.h[key] = {"consec_not_ok": "40", "consec_empty": "40", "last_outcome": "empty"}
+        s = sh.staleness("news:reuters", fake.h[key], _T)
+        assert s["failing_for_s"] is None and s["stale"] is False and s["stale_for_s"] is None
+        sh.note("news:reuters", sh.EMPTY, now=_T - timedelta(hours=1))
+        assert sh.staleness("news:reuters", fake.h[key], _T)["failing_for_s"] == 3600
+
+    @pytest.mark.parametrize("source, expected", [
+        ("analyst_ratings", 3 * 86400), ("fred:DGS10", 86400), ("fred:", 86400),
+        ("news:reuters", 2 * 86400), ("polygon_snapshot", 86400), ("unknown", 2 * 86400),
+    ])
+    def test_thresholds_by_source_family_and_default(self, source, expected):
+        assert sh.stale_after_s(source) == expected
+
+    def test_shipped_thresholds_are_engineering_defaults_in_config(self):
+        import config
+        assert config.SOURCE_HEALTH_STALE_AFTER_S == 2 * 86400
+        assert config.SOURCE_HEALTH_STALE_AFTER_S_BY_SOURCE["analyst_ratings"] == 3 * 86400
+        assert all(v > 0 for v in config.SOURCE_HEALTH_STALE_AFTER_S_BY_SOURCE.values())
+
+    def test_label(self):
+        assert sh.label("x", None) == "x"
+        assert sh.label("x", {"stale_for_s": None}) == "x"
+        assert sh.label("x", {"stale_for_s": 12.25 * 86400}) == "x (stale 12.2 d)"
+        assert sh.label("x", {"stale_for_s": 5400, "stale_for_s_lower_bound": True}) \
+            == "x (stale >=1.5 h)"
+
+    def test_stale_report_reads_live_and_never_raises(self, fake):
+        sh.note("options", sh.ERROR, now=_T - timedelta(days=2))
+        rep = sh.stale_report(_T)
+        assert rep["read"] == "ok" and rep["sources"]["options"]["stale"] is True
+        assert rep["sources"]["options"]["consec_error"] == 1
+        fake.fail = ConnectionError("down")
+        assert sh.stale_report(_T) == {"read": "error: ConnectionError", "sources": {}}
+
+    def test_stale_report_off(self, fake, monkeypatch):
+        monkeypatch.setattr("config.SOURCE_HEALTH_RECORD_ENABLED", False)
+        assert sh.stale_report(_T) == {"read": "off", "sources": {}}
+
+
+class TestStaleInTheDailyRecord:
+    _task = TestDigest._task
+
+    def test_the_row_and_the_digest_label_carry_staleness(self, fake):
+        sh.note("analyst_ratings", sh.OK, now=_T - timedelta(days=12))
+        for d in (2, 1):
+            _day(fake, "analyst_ratings", _T - timedelta(days=d), [sh.EMPTY])
+        state = {}
+        TestDailyRecord()._run(_T - timedelta(days=1), state)
+        _day(fake, "analyst_ratings", _T, [sh.EMPTY])
+        stale: dict = {}
+        rows = []
+        with patch("db.get_state_strict", side_effect=lambda k, d=None: state.get(k, d)), \
+             patch("db.set_state", side_effect=lambda k, v: state.__setitem__(k, v)), \
+             patch("db.log_activity_direct", side_effect=lambda *a, **k: rows.append(a) or True):
+            dead = sh.daily_record(now=_T, stale_out=stale)
+        assert dead == ["analyst_ratings"]
+        src = rows[0][4]["sources"]["analyst_ratings"]
+        assert src["stale_for_s"] == 12 * 86400
+        # failing since the first empty poll 2 days ago: under ratings' 3-day default
+        assert src["failing_for_s"] == 2 * 86400 and src["stale"] is False
+        assert rows[0][4]["stale"] == []
+        assert sh.label("analyst_ratings", stale["analyst_ratings"]) \
+            == "analyst_ratings (stale 12.0 d)"
+
+    def test_the_task_labels_the_dead_sources_with_staleness(self):
+        def daily(now=None, stale_out=None):
+            stale_out["fred:VIXCLS"] = {"stale_for_s": 2.5 * 86400,
+                                        "stale_for_s_lower_bound": False}
+            return ["fred:VIXCLS"]
+        digest = self._task(daily)
+        assert digest.call_args.kwargs["dead_sources"] == ["fred:VIXCLS (stale 2.5 d)"]

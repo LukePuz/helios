@@ -246,6 +246,17 @@ Records:
                       its count and dates (or the read error); never FAIL.
                       Only the non-finite values leave the DB, never a price.
                       Its own READ ONLY transaction (30 s statement timeout).
+  source_staleness    ingestion/source_health.py's per-source Redis hashes,
+                      read live (scan + hgetall; not a row since --since).
+                      WARN-only, never FAIL: WARN for each source stale past
+                      its threshold (polled with no ok poll for at least
+                      SOURCE_HEALTH_STALE_AFTER_S[source], from the first
+                      not-ok poll after the last ok one; engineering
+                      defaults in config.py), listing failing_for and
+                      stale_for; WARN when the hashes can't be read or no
+                      source has been noted yet. A blocked source (the
+                      vendor plan refuses it) is noted, not WARN. OK
+                      otherwise, and with SOURCE_HEALTH_RECORD_ENABLED off.
 
 activity_feed has no env column: rows are filtered on extra_json.env only
 where the row carries one (broker_sell_seen). Counts and percentages only:
@@ -255,7 +266,8 @@ no prices, quantities or account values.
         scripts/batch_verify.py [--since "2026-11-24 05:00"] [--out FILE]
 
 Read-only: one DB transaction opened READ ONLY, then rolled back (and the
-entry funnel's own, the same way); the log files are only read. Exit status 1 when any line is FAIL.
+entry funnel's own, the same way); the log files and the source-health Redis
+hashes are only read. Exit status 1 when any line is FAIL.
 """
 from __future__ import annotations
 
@@ -1046,6 +1058,61 @@ def check_feed_health(rows, env: str, since: datetime, now: datetime,
     if chk["rows"] == 0:
         chk["why"] = f"no row, with {len(due)} session-day run(s) due in the window"
     return chk
+
+
+def _dur(s) -> str:
+    if s is None:
+        return "unknown"
+    return f"{s / 86400:.1f} d" if s >= 86400 else f"{s / 3600:.1f} h"
+
+
+def check_source_staleness(report: dict | None) -> dict:
+    """report: ingestion.source_health.stale_report() ({"read", "sources"}).
+    WARN-only (module docstring): a WARN names each source stale past its
+    threshold; blocked sources are a note."""
+    chk = _new("source_staleness", "ingestion/source_health.py Redis hashes (live)",
+               "WARN for a source polled with no ok poll for at least its "
+               "SOURCE_HEALTH_STALE_AFTER_S threshold (engineering default); never FAIL")
+    report = report or {"read": "error: not read", "sources": {}}
+    read, sources = report.get("read"), report.get("sources") or {}
+    if read == "off":
+        chk["status"], chk["why"] = "OK", "SOURCE_HEALTH_RECORD_ENABLED off: not checked"
+        return chk
+    if read != "ok":
+        chk["status"], chk["why"] = "WARN", f"source-health hashes not read ({read})"
+        return chk
+    chk["rows"] = chk["triggered"] = len(sources)
+    stale, blocked = [], []
+    for name, s in sorted(sources.items()):
+        _read(chk, "last_outcome", s.get("last_outcome"))
+        bound = ">=" if s.get("stale_for_s_lower_bound") else ""
+        if s.get("last_outcome") == "blocked":
+            blocked.append(f"{name} (stale {bound}{_dur(s.get('stale_for_s'))})")
+        if s.get("stale"):
+            stale.append(f"{name} (failing {_dur(s.get('failing_for_s'))} >= "
+                         f"{_dur(s.get('stale_after_s'))}, stale {bound}{_dur(s.get('stale_for_s'))}"
+                         f", {s.get('consec_error', 0)} error / {s.get('consec_empty', 0)} empty "
+                         f"in a row)")
+    if blocked:
+        chk["notes"].append("blocked by the vendor plan (not judged): " + ", ".join(blocked))
+    if not sources:
+        chk["status"], chk["why"] = "WARN", "no source noted yet"
+    elif stale:
+        chk["status"] = "WARN"
+        chk["why"] = f"{len(stale)} stale past threshold: " + "; ".join(stale)
+    else:
+        chk["status"], chk["why"] = "OK", f"{len(sources)} source(s), none stale past threshold"
+    return chk
+
+
+def source_staleness_report(now: datetime) -> dict:
+    """ingestion.source_health.stale_report(now) as this clone loads it. Never
+    raises."""
+    try:
+        from ingestion import source_health
+        return source_health.stale_report(now)
+    except Exception as e:
+        return {"read": f"error: {type(e).__name__}", "sources": {}}
 
 
 def _funnel_sum_ok(counts) -> bool | None:
@@ -1946,7 +2013,8 @@ def run_checks(gate_rows, trim_rows, event_rows, approvals, activity, exits, hou
                feed_health_on: bool = True, verdict_rows=(), target_anchor_on: bool = True,
                news_timeline=(True, ("event", "daily_scan")), plan_reseed_on: bool = True,
                screened_out_rows=(), own_ticker_sha: str | None = None,
-               scan_funnel_on: bool = True, nonfinite_bars=None):
+               scan_funnel_on: bool = True, nonfinite_bars=None,
+               source_staleness: dict | None = None):
     checks = [check_entry_gate(gate_rows), check_story_dedup(event_rows),
               check_source_mix(event_rows),
               *check_approvals(approvals),
@@ -1971,6 +2039,8 @@ def run_checks(gate_rows, trim_rows, event_rows, approvals, activity, exits, hou
         checks.append(check_watchlist_parse(watchlist))
     if nonfinite_bars is not None:
         checks.append(check_nonfinite_bars(nonfinite_bars))
+    if source_staleness is not None:
+        checks.append(check_source_staleness(source_staleness))
     _note_entry_basis(checks, approvals)
     seen = [r for r in activity if r.get("stage") == "broker_sell_seen"
             and (_as_dict(r.get("extra")) or {}).get("env") in (None, env)]
@@ -2002,7 +2072,8 @@ def main() -> None:
                                    screened_out_rows=_fetch_screened_out(since, TRADING_ENV),
                                    own_ticker_sha=own_ticker_patterns_sha(),
                                    scan_funnel_on=scan_tier_funnel_enabled(),
-                                   nonfinite_bars=fetch_nonfinite_bars())
+                                   nonfinite_bars=fetch_nonfinite_bars(),
+                                   source_staleness=source_staleness_report(now))
     text = readout(checks, since, TRADING_ENV, _git_head(ROOT), now, unmatched)
     if args.out:
         with open(args.out, "w") as f:

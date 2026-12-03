@@ -857,6 +857,18 @@ SAME_DAY_CONSENSUS_LIMIT = 200
 NEWS_TIMELINE_RECORD_ENABLED = True
 NEWS_TIMELINE_PATHS = ("event", "daily_scan")
 
+# Option-contract quote pages (audit 2026-12-01 12:53 #1): Google News and
+# yfinance return pages such as "ANET Dec 2026 125.000 call
+# (ANET261204C00125000) Stock Price", whose title carries an OCC option
+# symbol. They were 27% of screened items on 12-01, none was ever judged
+# relevant, and they delay held-name items in the screen queue. Off (the
+# shipped default): every poll logs how many it saw (would drop) and
+# nothing else changes. On: they are skipped after the seen and age checks,
+# so they never reach the screener or seen_items (news yield and
+# feed_health's news counts step down from the switch date). Which items
+# enter the news stream is Luke's call. Not read from .env.
+NEWS_OPTION_PAGE_FILTER_ENABLED = False
+
 # Scan tier funnel (record only; agents/scan_funnel.py). After each daily
 # scan's enqueue, one activity row (stage "scan_tier_funnel") with, per
 # watchlist tier, how many names went in, how many each pre-analyst filter

@@ -407,3 +407,32 @@ def test_prompt_and_brief_are_byte_identical_with_the_cluster_record_on_and_off(
     assert "story_cluster" not in off_trig["story_dedup"]
     for word in ("story_cluster", "cluster_id", "cluster_size", "f905a9", "cosine"):
         assert word not in on_prompt
+
+
+def test_the_cluster_record_carries_its_elapsed_ms(on):
+    with patch("db.recent_event_verdicts", return_value=_live_prior()):
+        rec = sd.story_dedup_record("NVDA", {"title": "huang returns", "source": "news"})
+    ms = rec["story_cluster"]["elapsed_ms"]
+    assert isinstance(ms, float) and ms >= 0
+
+
+def test_no_elapsed_ms_when_the_read_failed_or_the_cluster_raised(on, monkeypatch):
+    with patch("db.recent_event_verdicts", side_effect=RuntimeError("db down")):
+        rec = sd.story_dedup_record("NVDA", {"title": "huang returns", "source": "news"})
+    assert "elapsed_ms" not in rec["story_cluster"]
+    monkeypatch.setattr(sd, "story_cluster", lambda *a, **k: 1 / 0)
+    with patch("db.recent_event_verdicts", return_value=_live_prior()):
+        rec = sd.story_dedup_record("NVDA", {"title": "huang returns", "source": "news"})
+    assert "elapsed_ms" not in rec["story_cluster"]
+
+
+def test_the_cluster_record_carries_the_torch_thread_status(on, monkeypatch):
+    import torch_threads
+    monkeypatch.setitem(torch_threads._state, "status", "intra 4, interop set")
+    with patch("db.recent_event_verdicts", return_value=_live_prior()):
+        rec = sd.story_dedup_record("NVDA", {"title": "huang returns", "source": "news"})
+    assert rec["story_cluster"]["torch_threads"] == "intra 4, interop set"
+    monkeypatch.setitem(torch_threads._state, "status", None)
+    with patch("db.recent_event_verdicts", return_value=_live_prior()):
+        rec = sd.story_dedup_record("NVDA", {"title": "huang returns", "source": "news"})
+    assert rec["story_cluster"]["torch_threads"] is None

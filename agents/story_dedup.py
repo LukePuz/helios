@@ -547,11 +547,20 @@ def story_dedup_record(ticker: str, trigger: dict | None) -> dict | None:
         if getattr(config, "STORY_CLUSTER_SHADOW_ENABLED", False):
             try:
                 if read == "ok":
+                    from time import perf_counter   # module-level "time" is datetime.time
+                    t0 = perf_counter()
                     rec["story_cluster"] = story_cluster(
                         ticker, trigger or {}, prior, decided_at, window,
                         float(config.STORY_CLUSTER_COSINE), rec.get("duplicate_of"),
                         embed=_embed_titles, max_prior=int(config.STORY_CLUSTER_MAX_PRIOR),
                         cache=_EMBED_CACHE)
+                    if isinstance(rec["story_cluster"], dict):   # record only: embed + compare time
+                        rec["story_cluster"]["elapsed_ms"] = round((perf_counter() - t0) * 1000, 1)
+                        try:   # this process's torch thread cap, for reading elapsed_ms
+                            import torch_threads
+                            rec["story_cluster"]["torch_threads"] = torch_threads.status()
+                        except Exception as e:
+                            rec["story_cluster"]["torch_threads"] = f"error: {type(e).__name__}"
                 else:
                     rec["story_cluster"] = {"version": STORY_CLUSTER_VERSION, "cluster_id": None,
                                             "cluster_size_so_far": None, "read": read}

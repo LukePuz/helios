@@ -20,7 +20,7 @@ def test_records_the_verdicts_shown_and_broker_held():
                    "has_stop_row": True, "prior_verdicts_before_open": None,
                    "conviction_shown": None, "entry_conviction": None,
                    "conviction_mismatch": None, "entry_conviction_read": "no_thesis",
-                   "held_broker": True, "held_broker_reason": "snapshot"}
+                   "entry_plan_available": None, "held_broker": True, "held_broker_reason": "snapshot"}
 
 
 def test_broker_position_without_a_stop_row_is_visible():
@@ -226,4 +226,21 @@ def test_no_conviction_keys_when_the_section_is_not_shown():
     out = _exposure("Held 9 days; conviction at entry 3\n", {"original_thesis": {"conviction": 6}})
     assert out["position_context_shown"] is False
     assert not any(k in out for k in ("conviction_shown", "entry_conviction",
-                                      "conviction_mismatch", "entry_conviction_read"))
+                                      "conviction_mismatch", "entry_conviction_read",
+                                      "entry_plan_available"))
+
+
+def test_entry_plan_available_names_the_stored_parts():
+    orig = {"conviction": 6, "catalyst": {"event": "Q3 earnings", "date": "2026-11-19"},
+            "expected_return_pct": 12, "expected_downside_pct": None, "key_risks": ["supply"]}
+    out = _exposure(_HELD.format(c=6), {"original_thesis": orig})
+    assert out["entry_plan_available"] == {"catalyst": True, "catalyst_date": True,
+                                           "expected_return_pct": True,
+                                           "expected_downside_pct": False, "key_risks": True}
+    out = _exposure(_HELD.format(c=6), {"original_thesis": {"conviction": 6, "catalyst": "x",
+                                                           "key_risks": []}})
+    assert out["entry_plan_available"] == {"catalyst": False, "catalyst_date": False,
+                                           "expected_return_pct": False,
+                                           "expected_downside_pct": False, "key_risks": False}
+    out = _exposure(_HELD.format(c=6), ctx_exc=RuntimeError("db down"))
+    assert out["entry_plan_available"] is None

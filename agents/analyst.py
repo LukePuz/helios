@@ -1216,7 +1216,8 @@ def _entry_conviction_record(ticker: str, shown) -> dict:
     conviction parsed from the brief's "Held ..." line: an int, "n/a", or
     None when the line was absent. Never raises."""
     out = {"conviction_shown": shown if isinstance(shown, int) else None,
-           "entry_conviction": None, "conviction_mismatch": None, "entry_conviction_read": None}
+           "entry_conviction": None, "conviction_mismatch": None, "entry_conviction_read": None,
+           "entry_plan_available": None}
     try:
         import db
         ctx = db.get_position_context(ticker, strict=True) or {}
@@ -1224,6 +1225,7 @@ def _entry_conviction_record(ticker: str, shown) -> dict:
         if not isinstance(orig, dict):
             out["entry_conviction_read"] = "no_thesis"
             return out
+        out["entry_plan_available"] = _entry_plan_available(orig)
         ec = orig.get("conviction")
         out["entry_conviction"] = (int(ec) if isinstance(ec, (int, float))
                                    and not isinstance(ec, bool) and float(ec).is_integer()
@@ -1234,6 +1236,20 @@ def _entry_conviction_record(ticker: str, shown) -> dict:
     except Exception as e:
         out["entry_conviction_read"] = f"error: {type(e).__name__}"
     return out
+
+
+def _entry_plan_available(orig: dict) -> dict:
+    """Record only (audit 2026-12-01 14:53 #1): which parts of the stored
+    entry plan (position_stops.original_thesis) exist for this held name.
+    The brief shows only its thesis line; this sizes what an entry-plan
+    block would have to show. Booleans only, no values."""
+    cat = orig.get("catalyst") if isinstance(orig.get("catalyst"), dict) else {}
+    risks = orig.get("key_risks")
+    return {"catalyst": bool(cat.get("event") or cat.get("description") or cat.get("name")),
+            "catalyst_date": bool(cat.get("date")),
+            "expected_return_pct": orig.get("expected_return_pct") is not None,
+            "expected_downside_pct": orig.get("expected_downside_pct") is not None,
+            "key_risks": bool(risks) if isinstance(risks, (list, str)) else False}
 
 
 def _downside_vs_stop_shown(parsed: dict, stop_shown) -> float | None:

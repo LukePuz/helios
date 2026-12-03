@@ -133,6 +133,8 @@ def _yfinance_news(ticker: str) -> list[dict]:
             _AGED_OUT[f"yfinance:{ticker}"] = _AGED_OUT.get(f"yfinance:{ticker}", 0) + 1
             continue
         fresh += 1
+        if _option_page_skip("yfinance", ticker, title):
+            continue
         pub_note = f" (published {published:%Y-%m-%d %H:%M} UTC)" if published else ""
 
         results.append({
@@ -154,6 +156,38 @@ def _yfinance_news(ticker: str) -> list[dict]:
 
 
 _ENTITY_DROPS: dict[str, int] = {}
+# Option-contract quote pages seen this poll, per "feed:ticker" (log-only;
+# dropped only when config.NEWS_OPTION_PAGE_FILTER_ENABLED is on).
+_OPTION_PAGES: dict[str, int] = {}
+# Google News items past the _FEED_CAP slice whose pubDate is inside the age
+# window, per ticker (audit 2026-12-01 14:53 #3; log-only). An upper bound on
+# fresh items the cap leaves unread: they are not checked against seen_items
+# (one DB read each) or the entity filter.
+_PAST_CAP_IN_WINDOW: dict[str, int] = {}
+_OCC_SYMBOL = re.compile(r"\b[A-Z]{1,6}\d{6}[CP]\d{8}\b")
+
+
+def is_option_page(title: str) -> bool:
+    """True when the title carries an OCC option symbol, such as
+    ANET261204C00125000 (an option-contract quote page). Never raises."""
+    try:
+        return bool(_OCC_SYMBOL.search(title or ""))
+    except Exception:
+        return False
+
+
+def _option_page_skip(feed: str, ticker: str, title: str) -> bool:
+    """Counts an option page for this poll's log line and returns True when
+    the filter is on (the caller skips the item). Never raises."""
+    if not is_option_page(title):
+        return False
+    key = f"{feed}:{ticker}"
+    _OPTION_PAGES[key] = _OPTION_PAGES.get(key, 0) + 1
+    try:
+        import config
+        return bool(getattr(config, "NEWS_OPTION_PAGE_FILTER_ENABLED", False))
+    except Exception:
+        return False
 # Log-only, per poll (audit 2026-11-07 03:08 #5): health checks only that the
 # poll ran, and a fetch failure is a debug line returning [], so a feed that
 # fails for every ticker looked like a quiet one. Per feed: tickers polled,
@@ -340,6 +374,8 @@ def _google_news_rss(ticker: str, company: str = "") -> list[dict]:
             _AGED_OUT[f"google_news:{ticker}"] = _AGED_OUT.get(f"google_news:{ticker}", 0) + 1
             continue
         fresh += 1
+        if _option_page_skip("google_news", ticker, title):
+            continue
         if company and not mentions_company(ticker, company, title):
             _ENTITY_DROPS[ticker] = _ENTITY_DROPS.get(ticker, 0) + 1
             continue
@@ -360,6 +396,14 @@ def _google_news_rss(ticker: str, company: str = "") -> list[dict]:
         })
     if len(feed) > _FEED_CAP and fresh == _FEED_CAP:
         _CAP_HITS.setdefault("google_news", []).append(ticker)
+    try:   # log-only; reads nothing beyond the feed already fetched
+        past = sum(1 for it in feed[_FEED_CAP:]
+                   if (it.findtext("title") or "").strip()
+                   and not _too_old(_parse_published((it.findtext("pubDate") or "").strip())))
+        if past:
+            _PAST_CAP_IN_WINDOW[ticker] = past
+    except Exception as e:
+        log.debug(f"[{ticker}] past-cap count failed: {type(e).__name__}")
     _note_feed("google_news", ticker, raw=len(feed), returned=len(results))
     return results
 
@@ -380,6 +424,8 @@ def poll_once() -> list[dict]:
     all_items = []
     batch_keys = set()
     _ENTITY_DROPS.clear()
+    _OPTION_PAGES.clear()
+    _PAST_CAP_IN_WINDOW.clear()
     _CAP_HITS.clear()
     _AGED_OUT.clear()
     _FEED_STATS.clear()
@@ -399,6 +445,18 @@ def poll_once() -> list[dict]:
     if _ENTITY_DROPS:
         log.info(f"News entity filter dropped {sum(_ENTITY_DROPS.values())} Google News item(s) "
                  f"not naming the company: {dict(sorted(_ENTITY_DROPS.items()))}")
+    if _OPTION_PAGES:
+        try:
+            import config
+            on = bool(getattr(config, "NEWS_OPTION_PAGE_FILTER_ENABLED", False))
+        except Exception:
+            on = False
+        log.info(f"News option-contract pages {'dropped' if on else 'seen (filter off, would drop)'}: "
+                 f"{sum(_OPTION_PAGES.values())} {dict(sorted(_OPTION_PAGES.items()))}")
+    if _PAST_CAP_IN_WINDOW:
+        log.info(f"News Google items past the cap ({_FEED_CAP}) with a pubDate in the age window "
+                 f"(log-only, an upper bound; not seen- or entity-checked): "
+                 f"{sum(_PAST_CAP_IN_WINDOW.values())} across {len(_PAST_CAP_IN_WINDOW)} ticker(s)")
     if _CAP_HITS:
         log.info(f"News feed cap ({_FEED_CAP}) hit with every item unseen and in window, so more may "
                  f"have been cut (log-only, a lower bound): "

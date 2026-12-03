@@ -7223,6 +7223,42 @@ def get_portfolio_heat_pct(equity: float, positions: dict[str, dict]) -> dict:
 # Earnings calendar
 # ---------------------------------------------------------------------------
 
+IMMINENT_EARNINGS_DAYS = 3   # a removed date this close is warned about (log only)
+
+
+def _warn_imminent_earnings_removed(cur, ticker: str, new_date, gone_dates) -> None:
+    """Log only (audit 2026-12-01 19:53 #5): replace_future deletes every
+    other future date, including a print 1-3 days out, when the source drops
+    it (ZS 12-02 on 12-01, LITE 11-05 on 11-03). A WARNING names a removed
+    date within IMMINENT_EARNINGS_DAYS calendar days and whether the ticker
+    has a stop row (held). Changes nothing. Never raises."""
+    try:
+        from datetime import date as _date
+        from agents.catalyst_time import today_et
+        today = today_et()
+        near = []
+        for d in gone_dates:
+            if isinstance(d, str):
+                d = _date.fromisoformat(d[:10])
+            if 0 < (d - today).days <= IMMINENT_EARNINGS_DAYS:
+                near.append(str(d))
+        if not near:
+            return
+        cur.execute("SAVEPOINT imminent")
+        try:
+            cur.execute("SELECT 1 FROM position_stops WHERE ticker=%s LIMIT 1", (ticker,))
+            held = cur.fetchone() is not None
+            cur.execute("RELEASE SAVEPOINT imminent")
+        except Exception:
+            cur.execute("ROLLBACK TO SAVEPOINT imminent")
+            held = None
+        logging.warning(f"[{ticker}] imminent earnings date removed: {', '.join(near)} "
+                        f"(within {IMMINENT_EARNINGS_DAYS} days; replaced by {new_date}; "
+                        f"held={held}). The pre-print review reads this calendar.")
+    except Exception as e:
+        logging.debug(f"[{ticker}] imminent earnings check failed: {type(e).__name__}")
+
+
 def upsert_earnings_date(ticker: str, earnings_date, confirmed: bool = False,
                          replace_future: bool = False) -> None:
     """With replace_future, other future dates for the ticker are removed in
@@ -7253,10 +7289,12 @@ def upsert_earnings_date(ticker: str, earnings_date, confirmed: bool = False,
                     "AND earnings_date <> %s RETURNING earnings_date",
                     (ticker, earnings_date),
                 )
-                gone = [str(r[0]) for r in cur.fetchall()]
+                gone_dates = [r[0] for r in cur.fetchall()]
+                gone = [str(d) for d in gone_dates]
                 if gone:
                     logging.info(f"[{ticker}] earnings date moved to {earnings_date}; "
                                  f"removed {', '.join(gone)}")
+                    _warn_imminent_earnings_removed(cur, ticker, earnings_date, gone_dates)
             cur.execute(
                 "INSERT INTO earnings_calendar (ticker, earnings_date, confirmed, refreshed_at) "
                 "VALUES (%s,%s,%s,NOW()) "

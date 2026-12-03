@@ -8970,34 +8970,43 @@ def refresh_price_history(self):
         count = refresh_all_price_history()
         log.info(f"Price history refreshed: {count} tickers updated")
         _heartbeat_ok("price_history", count)
+        hooks: dict[str, object] = {}   # per-hook result for one summary line (log-only)
         try:
-            _check_pending_entries()   # log-only shadow on the bars just stored
+            hooks["pending_entries"] = _check_pending_entries()   # log-only shadow on the bars just stored
         except Exception as e:
+            hooks["pending_entries"] = "failed"
             log.warning(f"pending entries hook failed: {e}")
         try:
             # Record only: gate-blocked buys' reclaim and forward moves, on the same bars.
             from agents.crew import _check_entry_gate_reclaims
-            _check_entry_gate_reclaims()
+            hooks["entry_gate_reclaims"] = _check_entry_gate_reclaims()
         except Exception as e:
+            hooks["entry_gate_reclaims"] = "failed"
             log.warning(f"entry gate reclaim hook failed: {e}")
         try:
             # Record only: non-routed verdicts' forward closes, on the same bars.
             from agents.crew import _check_unrouted_verdict_forwards
-            _check_unrouted_verdict_forwards()
+            hooks["unrouted_verdict_forwards"] = _check_unrouted_verdict_forwards()
         except Exception as e:
+            hooks["unrouted_verdict_forwards"] = "failed"
             log.warning(f"unrouted verdict forward hook failed: {e}")
         try:
-            _log_plan_cross_section()   # log-only snapshot; never fails this task
+            hooks["plan_cross_section"] = _log_plan_cross_section()   # log-only snapshot; never fails this task
         except Exception as e:
+            hooks["plan_cross_section"] = "failed"
             log.warning(f"plan cross-section hook failed: {e}")
         try:
-            _check_tranche2_shadow()   # log-only; never fails this task
+            hooks["tranche2_shadow"] = _check_tranche2_shadow()   # log-only; never fails this task
         except Exception as e:
+            hooks["tranche2_shadow"] = "failed"
             log.warning(f"tranche2 shadow hook failed: {e}")
         try:
-            _check_c6_bar_outcomes()   # log-only; never fails this task
+            hooks["c6_bar_outcomes"] = _check_c6_bar_outcomes()   # log-only; never fails this task
         except Exception as e:
+            hooks["c6_bar_outcomes"] = "failed"
             log.warning(f"c6 bar outcomes hook failed: {e}")
+        log.info("Price history hooks: " + ", ".join(
+            f"{k}={v if isinstance(v, (int, str)) else '?'}" for k, v in hooks.items()))
     except Exception as e:
         log.error(f"refresh_price_history failed: {e}")
         _heartbeat_fail("price_history", str(e))

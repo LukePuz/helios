@@ -93,9 +93,9 @@ def test_record_write_failure_after_the_trail_leaves_exactly_one_stop():
     assert not [a for a in r["alerts"] if a["action"] == "FIX_STOP"]
     assert _sent(r["send"], "STOP RECORD NOT UPDATED") == 1
     # every write is still tried on its own
-    r["set_id"].assert_called_once_with("NVDA", 9)
-    r["update"].assert_called_once_with("NVDA", 94.0, 101.0)
-    r["params"].assert_called_once_with("NVDA", 7.0, None)
+    r["set_id"].assert_called_once_with("NVDA", 9, strict=True)
+    r["update"].assert_called_once_with("NVDA", 94.0, 101.0, strict=True)
+    r["params"].assert_called_once_with("NVDA", 7.0, None, strict=True)
 
 
 def test_record_write_failure_after_the_trail_skips_the_fallback_move_too():
@@ -169,7 +169,7 @@ def test_breakeven_record_failure_after_placement_does_not_raise():
          patch("alerts._send") as send:
         assert _rm()._breakeven_without_sale("NVDA", 1, 100.0) is True
     place.assert_called_once()
-    taken.assert_called_once_with("NVDA", 100.0)
+    taken.assert_called_once_with("NVDA", 100.0, strict=True)
     assert _sent(send, "STOP RECORD NOT UPDATED") == 1
 
 
@@ -264,7 +264,7 @@ def test_breakeven_stop_is_floored_at_a_higher_resting_trail():
     ok, place, taken, send = _breakeven([_stp(103.0)])
     assert ok is True
     place.assert_called_once_with("NVDA", 1, 103.0, market_price=110.0)
-    taken.assert_called_once_with("NVDA", 103.0)
+    taken.assert_called_once_with("NVDA", 103.0, strict=True)
     send.assert_not_called()
 
 

@@ -236,7 +236,7 @@ def test_the_sql_is_env_bounded_and_reads_the_prior_plan():
 
 def test_the_record_keys_are_plans():
     src = open(os.path.join(pr.ROOT, "agents", "plans.py")).read()
-    assert 'return {"revise_triggers": fired, "catalyst_month_only_pair": pair}' in src
+    assert 'return {"revise_triggers": fired, "catalyst_month_only_pair": pair,' in src
     assert 'out["new_plan_id"] = db.insert_plan(' in src
     assert '"ladder_atr": a}' in src
     for t in pr.TRIGGERS:
@@ -466,7 +466,7 @@ def test_the_entry_and_band_rules_are_the_codes():
     assert plans.count("db.insert_plan(_with_levels(new, parsed, price, ticker, today") == 2
     assert "lv = compile_plan(parsed, price, ladder, None, today)" in plans
     assert 'seed.update(source="held_seed", entry_price=stop["entry_price"],' in plans
-    assert '"plan_id": db.insert_plan(seed)' in plans
+    assert '"plan_id": db.insert_plan(_with_levels(seed, parsed, price, ticker, today,' in plans
     assert 't1 = resist[0]["price"] if resist else None' in plans
     assert 'add_trigger=resist[0].get("band_high") if resist else None,' in plans
     assert 'resist = [r for r in rungs if atr and r["price"] >= price + atr]' in plans

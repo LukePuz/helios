@@ -67,9 +67,8 @@ Records:
                       reads.held_exit.
   add_lot_r, broker_sell_seen, entry_gate_split_fail_open,
   price_cache_rescale, price_cache_scale_gap, price_cache_rescale_failed,
-  add_stop_qty, add_stale_record, stop_above_market_guard,
-  add_loser_gate_shadow, plan_compiled_hit, pt_stop_qty, late_fill_expect,
-  late_fill_held_before
+  add_stop_qty, add_stale_record, add_loser_gate_shadow, plan_compiled_hit,
+  pt_stop_qty, late_fill_expect, late_fill_held_before
                       activity rows; no independent trigger is in the DB, so
                       FAIL means a row missing a required field or >20% error
                       reads. A price_cache_rescale_failed row counts as an
@@ -80,8 +79,9 @@ Records:
                       with no seen row within 30 min of the fill (a note, not
                       a FAIL: the watcher skips a sell the reconcile already
                       booked under its order id).
-                      Rows of a moded record (stop_above_market_guard,
-                      late_fill_expect, late_fill_held_before) carry mode:
+                      Rows of a moded record (late_fill_expect,
+                      late_fill_held_before; stop_above_market_guard below)
+                      carry mode:
                       extra FAIL when a row's mode is not the config mode
                       this clone loads (the deploy didn't load the intended
                       mode). add_loser_gate_shadow is written only in shadow.
@@ -138,6 +138,13 @@ Records:
                       OK with no rows, WARN on any row (the line lists the
                       reasons); FAIL on a row missing reason, env, mode,
                       action or stored.
+  stop_above_market_guard
+                      activity rows (risk_manager._stop_guard_row): a stop
+                      level at or above the market price, or no usable price
+                      (shadow writes would_* outcomes). Inverted: OK with no
+                      rows, WARN on any row (the line lists outcome, mode and
+                      path); FAIL on a row missing mode, path or outcome, or
+                      whose mode is not the STOP_GUARD_MODE this clone loads.
   fundamentals_changes
                       activity rows (tasks._fundamentals_change_record), one
                       per fundamentals refresh (beat 17:00 ET, Mon-Fri).
@@ -268,6 +275,24 @@ no prices, quantities or account values.
 Read-only: one DB transaction opened READ ONLY, then rolled back (and the
 entry funnel's own, the same way); the log files and the source-health Redis
 hashes are only read. Exit status 1 when any line is FAIL.
+
+First-exercise register (audit 2026-11-26-0056 #1), appended to every run:
+the order-path members of batches 1126-1135 (REGISTER), each with its
+batch's load in this clone (from the "Merge batch-NNNN" merge and the
+deploy-* tag that holds it) and, per member, whether its watched path has
+fired since that load (a log line in logs/celery_*.log, or a row; count and
+first time) or is still unexercised. A readout only: it never sets the exit
+status, and its own failure is one line. Its DB counts run in one more READ
+ONLY transaction (SET LOCAL statement_timeout 5 s, a savepoint per count,
+rolled back).
+
+  --register-only     print the register alone.
+  --clone DIR         read the load tags, logs (unless --logs-dir) and the
+                      db/config modules from DIR, so the register can run
+                      from dev against the live clone before this script is
+                      deployed:
+        env -C <live clone> SUPABASE_PORT=6543 <live clone>/venv/bin/python \\
+            <dev>/scripts/batch_verify.py --register-only --clone <live clone>
 """
 from __future__ import annotations
 
@@ -289,7 +314,7 @@ BUY_ACTIONS = ("OPEN", "ADD")
 SEEN_MATCH_TOLERANCE = timedelta(minutes=30)
 ACTIVITY_STAGES = ("add_lot_r", "broker_sell_seen", "entry_gate_split_fail_open",
                    "price_cache_rescale", "price_cache_scale_gap", "price_cache_rescale_failed",
-                   "add_stop_qty", "add_stale_record", "stop_above_market_guard",
+                   "add_stop_qty", "add_stale_record",
                    "add_loser_gate_shadow", "plan_compiled_hit", "pt_stop_qty",
                    "late_fill_expect", "late_fill_held_before", "entry_basis",
                    "entry_ref_age", "stop_slippage_partial", "book_gap_risk", "book_deployment",
@@ -303,8 +328,9 @@ VOTE_REQUIRED = ("signal_id", "status", "draws", "actions", "majority_action",
                  "model_pass_majority", "prompt_sha", "options_match", "busy_tries")
 # Activity stages that should not appear at all: any row is a WARN
 # (check_risk_subcheck_fail), and none is OK.
-ALARM_STAGES = ("risk_subcheck_fail", "hwm_guard")
+ALARM_STAGES = ("risk_subcheck_fail", "hwm_guard", "stop_above_market_guard")
 HWM_GUARD_REQUIRED = ("reason", "env", "mode", "action", "stored")
+STOP_GUARD_REQUIRED = ("mode", "path", "outcome")
 FUNDAMENTALS_STAGE = "fundamentals_changes"
 FUNDAMENTALS_REQUIRED = ("tickers", "changed", "no_prior", "judged", "unchanged_streak", "flagged",
                          "alerted", "env", "since", "params")
@@ -666,10 +692,6 @@ _ACTIVITY_SPECS = {
                       ("undersized", lambda e: bool(e.get("undersize_flags")))]),
     "add_stale_record": (("record", "new_stop_vs_prior_stop_pct", "reclassified_open"),
                          [("reclassified_open", lambda e: e.get("reclassified_open"))]),
-    "stop_above_market_guard": (("mode", "path", "outcome"),
-                                [("path", lambda e: e.get("path")),
-                                 ("outcome", lambda e: e.get("outcome")),
-                                 ("resting_read", lambda e: e.get("resting_read"))]),
     "add_loser_gate_shadow": (("add_loser_gate", "path", "approval_id"),
                               [("avg_cost_read", lambda e: (e.get("add_loser_gate") or {})
                                 .get("avg_cost_read")),
@@ -925,6 +947,42 @@ def check_hwm_guard(rows, env: str) -> dict:
                       "is unusable; check system_state high_water_mark_" + env)
     else:
         chk["status"], chk["why"] = "OK", "no unusable high-water mark"
+    return chk
+
+
+def check_stop_above_market_guard(rows, env: str, mode: str | None = None) -> dict:
+    """rows: activity rows ({id, stage, ticker, extra}); only stage
+    stop_above_market_guard is read. mode: the STOP_GUARD_MODE this clone
+    loads (None: not checked). Inverted rule: OK with none, WARN on any row
+    (listing outcome, mode and path), FAIL on a row missing a
+    STOP_GUARD_REQUIRED key or in another mode."""
+    stage = "stop_above_market_guard"
+    chk = _new(stage, f"activity_feed stage {stage}",
+               "none expected; any row is WARN (a stop level at or above the market price, "
+               "or no usable price); required keys " + ", ".join(STOP_GUARD_REQUIRED)
+               + (f"; mode {mode} ({MODED_STAGES[stage]})" if mode is not None else ""))
+    for r, extra in _env_rows(rows, stage, env):
+        chk["rows"] += 1
+        chk["triggered"] += 1
+        if any(k not in extra for k in STOP_GUARD_REQUIRED):
+            chk["missing"].append(r.get("id"))
+        for key in ("outcome", "mode", "path", "resting_read"):
+            _read(chk, key, extra.get(key))
+        if mode is not None and extra.get("mode") != mode:
+            chk["extra_fail"].append(f"row {r.get('id')}: mode {_label(extra.get('mode'))}, "
+                                     f"config {MODED_STAGES[stage]} is {mode}")
+    fail = list(chk["extra_fail"])
+    if chk["missing"]:
+        fail.insert(0, f"{len(chk['missing'])} of {chk['rows']} rows lack a required key")
+    if fail:
+        chk["status"], chk["why"] = "FAIL", "; ".join(fail)
+    elif chk["rows"]:
+        outcomes = ", ".join(sorted(chk["reads"].get("outcome", {})))
+        chk["status"] = "WARN"
+        chk["why"] = (f"{chk['rows']} row(s), outcome(s) {outcomes}: a stop level was at or above "
+                      "the market price, or no usable price was read; see the rows' path")
+    else:
+        chk["status"], chk["why"] = "OK", "no stop at or above the market"
     return chk
 
 
@@ -1888,6 +1946,357 @@ def readout(checks: list[dict], since: datetime, env: str, head: str, now: datet
     return "\n".join(lines) + "\n"
 
 
+# ---------------------------------------------------------------- first-exercise register
+
+# Order-path members of batches 1126-1135 (audit 2026-11-26-0056 #1; 1135
+# from audit 2026-11-26-0256 #1), from each batch's deploy checklist
+# (sections 4/5: grep lines and DB checks).
+# (batch, member, what runs, signals, note). A signal is
+#   ("log", label, regex)   a line in logs/celery_*.log (and .log.1)
+#   ("db", label, kind, arg) a count from REGISTER_SQL[kind]
+#   ("watch", label, kind, arg) a count read like "db" and shown, but not a
+#                           firing (it counts what the member may have missed)
+# A member has fired once any log or db signal has a line or a row since its
+# batch's load in the clone read. "(proxy)" labels count the condition the
+# path runs on, not a line of its own.
+REGISTER = (
+    ("1126", "re-protect plan", "tasks._reprotect_plan decisions on the late and queued re-protect",
+     (("log", "re-protect decision", r"reconcile: (?:late|queued) re-protect: "),),
+     ""),
+    ("1126", "part-filled cancel", "a stop of ours filled during a re-protect cancel",
+     (("log", "filled during the cancel", r"FILLED during the cancel|shares FILLED before it"),),
+     ""),
+    ("1127", "permId match", "reconcile's fill lookup (permId when the row has one) and m117's remainder match",
+     (("log", "reconcile fill lookup", r"Late fill found for order|reconcile_unconfirmed_orders: "
+                                       r"fill lookup failed for"),
+      ("log", "queued flat-exit remainder", r"reconcile: flat after a part-filled")),
+     "a lookup that finds no fill logs nothing"),
+    ("1127", "fill-record wait", "ibkr.place_market_order's wait for the execution records",
+     (("db", "market fills stamped", "orders_stamp", None),
+      ("log", "wait line", r"fill records complete after|fill records still short of the filled "
+                           r"count|fill-record wait failed")),
+     "a stamp (true or false) means the wait ran; its lines come only on a lag or a failure"),
+    ("1127", "fill-time stamp", "orders.fill_time_complete and trade_outcomes.exit_fill_complete writes",
+     (("db", "orders stamped", "orders_stamp", None),
+      ("db", "outcomes stamped", "exit_stamp", None),
+      ("log", "stamp failed or column missing", r"fill_time_complete stamp for order row .* failed|"
+                                                r"exit_fill_complete stamp failed|column "
+                                                r"(?:fill_time_complete|exit_fill_complete) is missing")),
+     ""),
+    ("1127", "add-stale-guard", "execution._whole_position_stop's stale-record branch on an ADD",
+     (("db", "add_stale_record with old_stop_state", "stage_key", ("add_stale_record", "old_stop_state")),
+      ("log", "ADD check", r"ADD check: open orders unreadable|ADD check: reads show .* after a .*-share fill")),
+     ""),
+    ("1127", "stale-record-basis broker reads", "stale_record_at_entry rows, written in execute_approved's finally",
+     (("db", "stale_record_at_entry with entry_record_basis", "stage_key",
+       ("stale_record_at_entry", "entry_record_basis")),),
+     ""),
+    ("1128", "reconcile-trim-fresh-check shadow", "tasks._flush_trim_fresh_shadow after an over-cover trim",
+     (("db", "reconcile_trim_fresh_check rows", "stage", "reconcile_trim_fresh_check"),
+      ("log", "check failed or row not written", r"trim fresh (?:shadow )?check failed|"
+                                                 r"reconcile_trim_fresh_check row not written")),
+     "a row comes only when the fresh read disagrees or fails; a clean trim leaves none"),
+    ("1131", "stop-record-strict", "the strict stop-record writers behind _record_placed_stop",
+     (("db", "stop rows last written since the load (proxy)", "stop_rows", None),
+      ("log", "placed but the record failed", r"is placed at the broker but the record")),
+     ""),
+    ("1132", "stop-writer-connect-retry", "the stop and fill writers' fast connect retry",
+     (("db", "stop rows last written since the load (proxy)", "stop_rows", None),
+      ("log", "transient connect retry", r"(?:upsert_position_stop|delete_position_stop|"
+                                         r"set_stop_broker_order_id|update_trailing_stop|"
+                                         r"set_trail_params|mark_profit_target_taken|"
+                                         r"mark_order_cancelled|update_order_fill|"
+                                         r"mark_submitted_order_fill): transient connect error, "
+                                         r"retrying in")),
+     "the retry line comes only on a fast connect error; other writers' retries are not counted"),
+    ("1132", "prelog-no-wait", "one-attempt order and trade writes between a fill and its stop",
+     (("db", "market-order fills (proxy)", "market_fills", None),),
+     "no line of its own; a spill shows only in replay_spill"),
+    ("1133", "stale-sizing drift (row 13)", "execution._stale_sizing_drift_shadow in execute_approved",
+     (("db", "stale_sizing_drift rows", "stage", "stale_sizing_drift"),),
+     "a row comes only on a buy sized on a stale price that passes the drift guard"),
+    ("1134", "publish_bounded in execute_approved's finally (row 4)", "the stale-sizing Yahoo publish",
+     (("db", "stale_sizing_yahoo rows", "stage", "stale_sizing_yahoo"),
+      ("log", "not queued", r"stale sizing Yahoo shadow not queued")),
+     ""),
+    ("1134", "live stale-quote publish (row 4)", "the stale_quote_fallback_shadow publish through publish_bounded",
+     (("db", "quote_fallback_shadow rows", "stage", "quote_fallback_shadow"),
+      ("log", "not queued", r"quote fallback shadow not queued")),
+     "rows came before the load too; only rows since the load count"),
+    ("1135", "deferred fill stamp (rows 1-2)",
+     "the fill-time stamp written after the stop (config.FILL_STAMP_AFTER_STOP) on "
+     "execute_approved's non-bracket BUY and TRIM fills (row 1) and execute_manual's "
+     "buys and part sells (row 2)",
+     (("db", "orders stamped", "orders_stamp", None),
+      ("log", "guarded skip", r"deferred fill stamp skipped: filled_qty moved"),
+      ("watch", "market BUY fills with no stamp", "unstamped_market_fills", None)),
+     "orders stamped counts inline stamps too; no stamp also comes from a fill with no "
+     "stamp value, a reconcile reset, a kill before the flush, or a guarded skip"),
+)
+REGISTER_BATCHES = tuple(dict.fromkeys(m[0] for m in REGISTER))
+REGISTER_LOG_GLOB = "celery_*.log"
+REGISTER_STATEMENT_TIMEOUT_MS = 5000
+_ENV_OK = "(extra_json->>'env' IS NULL OR extra_json->>'env' = %(env)s)"
+REGISTER_SQL = {
+    "stage": "SELECT count(*), min(ts) FROM activity_feed WHERE stage = %(arg)s AND ts >= %(since)s "
+             "AND " + _ENV_OK,
+    "stage_key": "SELECT count(*), min(ts) FROM activity_feed WHERE stage = %(stage)s "
+                 "AND ts >= %(since)s AND extra_json->>%(key)s IS NOT NULL AND " + _ENV_OK,
+    "orders_stamp": "SELECT count(*), min(COALESCE(filled_at, created_at)) FROM orders "
+                    "WHERE trading_env = %(env)s AND COALESCE(filled_at, created_at) >= %(since)s "
+                    "AND fill_time_complete IS NOT NULL",
+    "exit_stamp": "SELECT count(*), min(COALESCE(exit_fill_at, exit_date)) FROM trade_outcomes "
+                  "WHERE trading_env = %(env)s AND COALESCE(exit_fill_at, exit_date) >= %(since)s "
+                  "AND exit_fill_complete IS NOT NULL",
+    "stop_rows": "SELECT count(*), min(updated_at) FROM position_stops "
+                 "WHERE trading_env = %(env)s AND updated_at >= %(since)s",
+    "market_fills": "SELECT count(*), min(COALESCE(filled_at, created_at)) FROM orders "
+                    "WHERE trading_env = %(env)s AND COALESCE(filled_at, created_at) >= %(since)s "
+                    "AND order_type = 'MARKET' AND status IN ('filled', 'partial')",
+    "unstamped_market_fills": "SELECT count(*), min(COALESCE(filled_at, created_at)) FROM orders "
+                              "WHERE trading_env = %(env)s "
+                              "AND COALESCE(filled_at, created_at) >= %(since)s "
+                              "AND order_type = 'MARKET' AND side = 'BUY' "
+                              "AND status IN ('filled', 'partial') AND fill_time_complete IS NULL",
+}
+_MERGE_RE = re.compile(r"^Merge batch-(\d{4})\b")
+_DEPLOY_TAG_RE = re.compile(r"^deploy-(\d{4}-\d\d-\d\d)")
+_LOG_TS_RE = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
+
+
+def _git_lines(root: str, *args) -> list[str]:
+    import subprocess
+    out = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True,
+                         timeout=20, check=True).stdout
+    return [ln for ln in out.splitlines() if ln.strip()]
+
+
+def register_loads(root: str, git=_git_lines) -> dict:
+    """{batch: {"at", "tag", "basis"}} for each REGISTER batch merged into
+    the clone's HEAD as "Merge batch-NNNN: ..." (the deploy checklists'
+    merge subject). The load is the earliest deploy-* tag that contains the
+    merge: 05:00 ET on the tag's date, or the tagged commit's time when that
+    is later (an intraday deploy). A merge no tag contains loads at its own
+    commit time. A batch with no merge is absent (not loaded). Never raises:
+    a git failure gives {"error": ...}."""
+    try:
+        merges = {}
+        for ln in git(root, "log", "--merges", "--format=%H %ct %s", "HEAD"):
+            sha, ct, subj = (ln.split(" ", 2) + ["", ""])[:3]
+            m = _MERGE_RE.match(subj)
+            if m and m.group(1) in REGISTER_BATCHES:
+                merges[m.group(1)] = (sha, int(ct))      # log is newest first: keep the oldest
+        loads = {}
+        for batch, (sha, ct) in merges.items():
+            merged_at = datetime.fromtimestamp(ct, timezone.utc)
+            tags = sorted(t for t in git(root, "tag", "-l", "deploy-*", "--contains", sha)
+                          if _DEPLOY_TAG_RE.match(t))
+            if not tags:
+                loads[batch] = {"at": merged_at, "tag": None, "basis": "merge commit time (no deploy tag)"}
+                continue
+            tag = tags[0]
+            day = date.fromisoformat(_DEPLOY_TAG_RE.match(tag).group(1))
+            tagged_at = datetime.fromtimestamp(int(git(root, "log", "-1", "--format=%ct", tag)[0]),
+                                               timezone.utc)
+            at = max(datetime.combine(day, time(5), tzinfo=NY), tagged_at)
+            loads[batch] = {"at": at, "tag": tag, "basis": f"deploy tag {tag}"}
+        return loads
+    except Exception as e:
+        return {"error": type(e).__name__}
+
+
+def register_log_hits(log_dir: str, wanted) -> dict:
+    """wanted: {(regex, since)}. Returns {(regex, since): {"n", "first"}} over
+    the Celery logs (REGISTER_LOG_GLOB, and each one's .1 when it was written
+    after the earliest since; the box logs in ET). Lines without a leading
+    timestamp are skipped. Only counts and times leave this function."""
+    hits = {k: {"n": 0, "first": None} for k in wanted}
+    if not wanted:
+        return hits
+    floor = min(s for _, s in wanted)
+    floor_text = floor.astimezone(NY).strftime("%Y-%m-%d %H:%M:%S")
+    compiled = [(k, re.compile(k[0])) for k in wanted]
+    any_re = re.compile("|".join(f"(?:{k[0]})" for k in wanted))
+    paths = []
+    for p in sorted(glob.glob(os.path.join(log_dir, REGISTER_LOG_GLOB))):
+        paths.append(p)
+        try:
+            if os.path.getmtime(p + ".1") >= floor.timestamp():
+                paths.append(p + ".1")
+        except OSError:
+            pass
+    for path in paths:
+        try:
+            with open(path, errors="replace") as f:
+                for line in f:
+                    if line[1:20] < floor_text or not any_re.search(line):
+                        continue
+                    m = _LOG_TS_RE.match(line)
+                    if not m:
+                        continue
+                    ts = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=NY)
+                    for k, rx in compiled:
+                        if ts >= k[1] and rx.search(line):
+                            h = hits[k]
+                            h["n"] += 1
+                            if h["first"] is None or ts < h["first"]:
+                                h["first"] = ts
+        except OSError:
+            continue
+    return hits
+
+
+def register_db_hits(wanted, env: str) -> dict:
+    """wanted: {(kind, arg, since)}. One READ ONLY transaction with SET LOCAL
+    statement_timeout = REGISTER_STATEMENT_TIMEOUT_MS, rolled back; each
+    count under its own savepoint, so a missing column (a migration not yet
+    applied) is that count's error only. Returns {(kind, arg, since):
+    {"n", "first"} or {"error"}}."""
+    import db
+    out = {}
+    conn = db._get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute("SET LOCAL statement_timeout = %s", (REGISTER_STATEMENT_TIMEOUT_MS,))
+            for kind, arg, since in sorted(wanted, key=lambda k: (k[0], str(k[1]), k[2])):
+                params = {"env": env, "since": since, "arg": arg}
+                if kind == "stage_key":
+                    params["stage"], params["key"] = arg
+                    params["arg"] = None
+                cur.execute("SAVEPOINT register_count")
+                try:
+                    cur.execute(REGISTER_SQL[kind], params)
+                    n, first = cur.fetchone()
+                    out[(kind, arg, since)] = {"n": int(n or 0), "first": _aware(first)}
+                    cur.execute("RELEASE SAVEPOINT register_count")
+                except Exception as e:
+                    out[(kind, arg, since)] = {"error": type(e).__name__}
+                    cur.execute("ROLLBACK TO SAVEPOINT register_count")
+    finally:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        db._put_conn(conn)
+    return out
+
+
+def register_rows(loads: dict, log_hits: dict, db_hits: dict) -> list[dict]:
+    """One row per REGISTER member: status FIRED (a signal has a line or a
+    row since the load), UNEXERCISED (every signal read, none since the
+    load), UNREAD (no signal could be read), or NOT LOADED (the batch has no
+    merge in the clone). A watch signal is shown and never sets the status."""
+    rows = []
+    for batch, member, what, signals, note in REGISTER:
+        load = loads.get(batch)
+        row = {"batch": batch, "member": member, "what": what, "note": note, "load": load,
+               "signals": [], "first": None}
+        if not load:
+            row["status"] = "NOT LOADED"
+            rows.append(row)
+            continue
+        since = load["at"]
+        for sig in signals:
+            if sig[0] == "log":
+                h = log_hits.get((sig[2], since)) or {"error": "not read"}
+                unit = "lines"
+            else:
+                h = db_hits.get((sig[2], sig[3], since)) or {"error": "not read"}
+                unit = "rows"
+            row["signals"].append({"kind": sig[0], "label": sig[1], "unit": unit, **h})
+            if sig[0] == "watch":
+                continue
+            if h.get("first") and (row["first"] is None or h["first"] < row["first"]):
+                row["first"] = h["first"]
+        read = [s for s in row["signals"] if "error" not in s and s["kind"] != "watch"]
+        if any(s["n"] for s in read):
+            row["status"] = "FIRED"
+        elif read:
+            row["status"] = "UNEXERCISED"
+        else:
+            row["status"] = "UNREAD"
+        rows.append(row)
+    return rows
+
+
+def run_register(root: str, log_dir: str, env: str, git=_git_lines,
+                 log_reader=register_log_hits, db_reader=register_db_hits) -> dict:
+    """Loads, then every loaded member's signals. Never raises."""
+    loads = register_loads(root, git)
+    if "error" in loads:
+        return {"loads": loads, "rows": register_rows({}, {}, {}), "fills": {}}
+    logs, dbs, fills = set(), set(), set()
+    for batch, _m, _w, signals, _n in REGISTER:
+        if batch not in loads:
+            continue
+        since = loads[batch]["at"]
+        fills.add(("market_fills", None, since))
+        for sig in signals:
+            if sig[0] == "log":
+                logs.add((sig[2], since))
+            else:
+                dbs.add((sig[2], sig[3], since))
+    try:
+        log_hits = log_reader(log_dir, logs) if logs else {}
+    except Exception as e:
+        log_hits = {k: {"error": type(e).__name__} for k in logs}
+    try:
+        db_hits = db_reader(dbs | fills, env) if (dbs or fills) else {}
+    except Exception as e:
+        db_hits = {k: {"error": type(e).__name__} for k in dbs | fills}
+    fill_counts = {b: db_hits.get(("market_fills", None, loads[b]["at"]), {"error": "not read"})
+                   for b in REGISTER_BATCHES if b in loads}
+    return {"loads": loads, "rows": register_rows(loads, log_hits, db_hits), "fills": fill_counts}
+
+
+def _et(t) -> str:
+    return t.astimezone(NY).strftime("%m-%d %H:%M") if t else "-"
+
+
+def register_text(reg: dict, clone: str, now: datetime | None = None) -> str:
+    """Markdown for run_register's result. A load later than now is marked
+    "not reached yet" (its members read 0 until it starts)."""
+    loads, rows = reg["loads"], reg["rows"]
+    lines = ["", "# First-exercise register (order-path members, batches "
+             f"{REGISTER_BATCHES[0]}-{REGISTER_BATCHES[-1]})", "",
+             f"Readout only: it never sets the exit status. Clone read: {clone}. A member has "
+             "fired once any of its signals has a log line (logs/celery_*.log) or a row since its "
+             "batch's load; first times are ET. Counts only.", ""]
+    if "error" in loads:
+        lines.append(f"Loads not read (git: {loads['error']}); every member is NOT LOADED below.")
+        lines.append("")
+    lines += ["| batch | load (ET) | basis | market-order fills since the load |", "|---|---|---|---|"]
+    for b in REGISTER_BATCHES:
+        ld = loads.get(b) if "error" not in loads else None
+        if not ld:
+            lines.append(f"| {b} | - | not loaded in this clone | - |")
+            continue
+        f = reg["fills"].get(b) or {"error": "not read"}
+        fills = (f"not read ({f['error']})" if "error" in f
+                 else f"{f['n']} (first {_et(f.get('first'))})")
+        pending = " (not reached yet)" if now is not None and ld["at"] > now else ""
+        lines.append(f"| {b} | {_et(ld['at'])}{pending} | {ld['basis']} | {fills} |")
+    lines += ["", "| batch | member | status | first (ET) | signals |", "|---|---|---|---|---|"]
+    for r in rows:
+        sig = "; ".join(f"{s['label']}" + (" (watch)" if s["kind"] == "watch" else "") + ": "
+                        + (f"not read ({s['error']})" if "error" in s else f"{s['n']} {s['unit']}")
+                        for s in r["signals"])
+        lines.append(f"| {r['batch']} | {r['member']} | {r['status']} | {_et(r['first'])} | {sig or '-'} |")
+    loaded = [r for r in rows if r["status"] != "NOT LOADED"]
+    fired = sum(r["status"] == "FIRED" for r in loaded)
+    lines += ["", f"Loaded members fired: {fired} of {len(loaded)}"
+              + (f" ({fired / len(loaded):.0%})" if loaded else "")
+              + f"; unexercised {sum(r['status'] == 'UNEXERCISED' for r in loaded)}; "
+              f"unread {sum(r['status'] == 'UNREAD' for r in loaded)}; "
+              f"not loaded {len(rows) - len(loaded)}."
+              + (" Every loaded member has fired once." if loaded and fired == len(loaded) else ""),
+              "", "Members (what runs; the signal patterns are REGISTER in scripts/batch_verify.py):"]
+    for r in rows:
+        lines.append(f"- {r['batch']} {r['member']}: {r['what']}" + (f". Note: {r['note']}" if r["note"] else ""))
+    return "\n".join(lines) + "\n"
+
+
 # ---------------------------------------------------------------- I/O
 
 def _fetch(since: datetime, env: str):
@@ -2023,6 +2432,8 @@ def run_checks(gate_rows, trim_rows, event_rows, approvals, activity, exits, hou
               *check_trim_exit(trim_rows), *check_activity(activity, env, modes),
               check_verdict_vote(activity, env, vote_on),
               check_risk_subcheck_fail(activity, env), check_hwm_guard(activity, env),
+              check_stop_above_market_guard(activity, env,
+                                            (modes or {}).get("stop_above_market_guard")),
               check_fundamentals_changes(activity, env, since, now),
               check_dcf_branch(activity, env, since, now),
               check_feed_health(activity, env, since, now, feed_health_on),
@@ -2050,14 +2461,33 @@ def run_checks(gate_rows, trim_rows, event_rows, approvals, activity, exits, hou
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--since", help="ET 'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM'; default today 05:00 ET")
-    ap.add_argument("--logs-dir", default=os.path.join(ROOT, "logs"))
+    ap.add_argument("--logs-dir", default=None, help="default: <clone>/logs")
     ap.add_argument("--out", help="write the markdown here instead of stdout")
+    ap.add_argument("--clone", default=None,
+                    help="read load tags, logs and db/config from this clone (default: this script's)")
+    ap.add_argument("--register-only", action="store_true",
+                    help="print the first-exercise register alone")
     args = ap.parse_args()
+    clone = os.path.abspath(args.clone) if args.clone else ROOT
+    if clone != ROOT:
+        sys.path.insert(0, clone)
+    log_dir = args.logs_dir or os.path.join(clone, "logs")
     now = datetime.now(timezone.utc)
     since = parse_since(args.since, now)
     from config import TRADING_ENV
+    try:
+        register = register_text(run_register(clone, log_dir, TRADING_ENV), clone, now)
+    except Exception as e:
+        register = f"\n# First-exercise register\n\nNot run: {type(e).__name__}.\n"
+    if args.register_only:
+        if args.out:
+            with open(args.out, "w") as f:
+                f.write(register.lstrip("\n"))
+        else:
+            print(register.lstrip("\n"), end="")
+        sys.exit(0)
     rows = _fetch(since, TRADING_ENV)
-    hours = watcher_runs(_log_lines(args.logs_dir), since)
+    hours = watcher_runs(_log_lines(log_dir), since)
     modes, loser = config_modes()
     checks, unmatched = run_checks(*rows, hours, since, now, TRADING_ENV, modes=modes,
                                    add_loser_mode=loser,
@@ -2074,7 +2504,7 @@ def main() -> None:
                                    scan_funnel_on=scan_tier_funnel_enabled(),
                                    nonfinite_bars=fetch_nonfinite_bars(),
                                    source_staleness=source_staleness_report(now))
-    text = readout(checks, since, TRADING_ENV, _git_head(ROOT), now, unmatched)
+    text = readout(checks, since, TRADING_ENV, _git_head(clone), now, unmatched) + register
     if args.out:
         with open(args.out, "w") as f:
             f.write(text)

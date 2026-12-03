@@ -285,7 +285,7 @@ def test_queued_target_stop_is_floored_after_the_target_price():
          patch("db.set_stop_broker_order_id"):
         tasks._reprotect_after_late_sell("NVDA", {"intent": "PROFIT_TARGET", "stop_price": 92.0,
                                                   "floor": 96.0}, None)
-    mark.assert_called_once_with("NVDA", 92.0)
+    mark.assert_called_once_with("NVDA", 92.0, connect_retry=False)
     assert place.call_args.args[2] == 96.0
 
 

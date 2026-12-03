@@ -296,7 +296,9 @@ def test_the_sources_are_trigger_record_and_the_screen_rows():
     assert 'db.log_signal(ticker, "SCREENED_IN", 0.0,' in crew
     assert '"url": str(event.get("url") or "")[:300] or None,' in crew
     fields = crew.split("def event_item_fields")[1].split("\ndef ")[0]
-    assert "published" not in fields and "timestamp" not in fields
+    # The screen rows carry the feed's published_at only through
+    # crew.published_at_fields (stack 1136 row 3); event_item_fields reads neither key.
+    assert '.get("published' not in fields and '.get("timestamp' not in fields
     db_src = open(os.path.join(na.ROOT, "db.py")).read()
     assert "published_at  TIMESTAMPTZ DEFAULT NOW()" in db_src
     assert '"INSERT INTO news_log (ticker, title, url, image_url) VALUES (%s,%s,%s,%s)",' in db_src

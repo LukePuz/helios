@@ -120,6 +120,31 @@ def exists_in_db(cur, line: dict, window_minutes: int) -> bool | None:
     return cur.fetchone() is not None
 
 
+def trade_booked_other_reason(cur, line: dict, window_minutes: int) -> bool:
+    """A spilled trade whose fill another writer already booked under a
+    different reason: reconcile books an orphan fill with
+    db.TRADE_BOOKED_BY_RECONCILE_NOTE or a late-fill reason, so the
+    reason-keyed natural key misses it. True when a trades row with the same
+    symbol, side, quantity and env sits within the window, whatever its
+    reason. Such a line is reported (booked_other_reason), never replayed:
+    whether it is the same fill is for a person to check."""
+    if kind_of(line) != "trade" or not line.get("at"):
+        return False
+    rec = line.get("record") or {}
+    where = ["symbol IS NOT DISTINCT FROM %s", "side IS NOT DISTINCT FROM %s",
+             "quantity IS NOT DISTINCT FROM %s"]
+    params = [rec.get("symbol"), rec.get("side"), rec.get("quantity")]
+    env = env_of(line)
+    if env:
+        where.append("trading_env = %s")
+        params.append(env)
+    where.append("timestamp BETWEEN %s::timestamptz - make_interval(mins => %s) "
+                 "AND %s::timestamptz + make_interval(mins => %s)")
+    params += [line["at"], window_minutes, line["at"], window_minutes]
+    cur.execute(f"SELECT 1 FROM trades WHERE {' AND '.join(where)} LIMIT 1", params)
+    return cur.fetchone() is not None
+
+
 def _json(v):
     return db.psycopg2.extras.Json(v, dumps=lambda o: json.dumps(o, default=str)) if v is not None else None
 
@@ -172,8 +197,8 @@ def insert_row(cur, line: dict) -> int:
 
 
 def classify(lines, ledger: set[str], cur, window_minutes: int) -> list[dict]:
-    """One status per line: in_ledger, exists, missing, missing_env,
-    report_only, unparsable or unknown_kind."""
+    """One status per line: in_ledger, exists, booked_other_reason, missing,
+    missing_env, report_only, unparsable or unknown_kind."""
     out = []
     for n, line in lines:
         if line is None:
@@ -187,6 +212,8 @@ def classify(lines, ledger: set[str], cur, window_minutes: int) -> list[dict]:
             row["status"] = "unknown_kind"
         elif exists_in_db(cur, line, window_minutes):
             row["status"] = "exists"
+        elif trade_booked_other_reason(cur, line, window_minutes):
+            row["status"] = "booked_other_reason"   # likely booked by reconcile: not replayed
         elif kind not in REPLAYABLE:
             row["status"] = "report_only"
         elif NATURAL_KEYS[kind][3] and not env_of(line):
@@ -238,7 +265,8 @@ def main(argv=None) -> int:
             try:
                 with conn.cursor() as cur:
                     # Re-check inside the write: another run may have written it.
-                    if exists_in_db(cur, r["obj"], args.window_minutes):
+                    if (exists_in_db(cur, r["obj"], args.window_minutes)
+                            or trade_booked_other_reason(cur, r["obj"], args.window_minutes)):
                         conn.rollback()
                         continue
                     new_id = insert_row(cur, r["obj"])

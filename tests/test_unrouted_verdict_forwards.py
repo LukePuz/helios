@@ -248,3 +248,106 @@ def test_record_only():
         inspect.getsource(crew._check_unrouted_verdict_forwards)
     for word in ("threshold", "score", "evaluate(", "route", "approval", "ibkr", "place_"):
         assert word not in src.replace("routed", "")
+
+
+# ── non-finite closes (audit 2026-11-27 18:53 #3) ────────────────────────────
+
+NAN, INF = float("nan"), float("inf")
+
+
+def test_nonfinite_helpers():
+    for v in (NAN, INF, -INF, "NaN"):
+        assert crew._nonfinite_close(v)
+    for v in (None, True, 0, 0.0, 101.5, "x"):
+        assert not crew._nonfinite_close(v)
+    assert crew._nonfinite_side(NAN, 1.0) == "base" and crew._nonfinite_side(NAN, NAN) == "base"
+    assert crew._nonfinite_side(1.0, INF) == "forward" and crew._nonfinite_side(1.0, 2.0) is None
+    assert crew._nonfinite_side(None, 2.0) is None
+
+
+def _keys(rows):
+    return {r["shadow_key"] for r in rows}
+
+
+class TestNonFinite:
+    def _setup(self, state):
+        _rec(state, _verdict("HOLD", conviction=6))         # base 2026-11-20
+        dates = _sessions_from(date(2026, 11, 18), 30)
+        return dates, dates.index("2026-11-20")
+
+    def test_a_nan_forward_close_is_flagged_not_logged_and_a_repaired_bar_logs(self, state):
+        dates, bi = self._setup(state)
+        bad = _bars(dates[:bi + 11])
+        bad[bi + 5]["close"] = NAN
+        n, rows, _ = _check(state, {"NVDA": bad}, date(2026, 12, 10))
+        ev = {r["event"]: r for r in rows}
+        assert set(ev) == {"forward_5", "forward_10"} and n == 2
+        f5 = ev["forward_5"]
+        assert f5["nonfinite"] is True and f5["nonfinite_side"] == "forward" and f5["move_pct"] is None
+        assert f5["shadow_key"].endswith(":forward_5:nonfinite") and "nan" not in f5["msg"].lower()
+        assert "non-finite forward close" in f5["msg"]
+        assert ev["forward_10"]["nonfinite"] is False and ev["forward_10"]["move_pct"] is not None
+        rec = _book(state)["NVDA:2026-11-23"]
+        assert "forward_5" not in rec["logged"] and "forward_10" in rec["logged"]
+        assert rec["nonfinite_seen"] == {"forward_5": "2026-12-10"}
+        done = _keys(rows)
+        n, rows2, _ = _check(state, {"NVDA": bad}, date(2026, 12, 11), done=done)
+        assert n == 0 and rows2 == []                       # the flag row is written once
+        good = _bars(dates[:bi + 11])
+        n, rows3, _ = _check(state, {"NVDA": good}, date(2026, 12, 12), done=done)
+        assert [r["event"] for r in rows3] == ["forward_5"]
+        assert rows3[0]["nonfinite"] is False and rows3[0]["move_pct"] == round(
+            ((100 + bi + 5) / (100 + bi) - 1) * 100, 2)
+        assert rows3[0]["shadow_key"].endswith(":forward_5")
+        assert "forward_5" in _book(state)["NVDA:2026-11-23"]["logged"]
+
+    def test_a_nan_base_is_not_stored_and_every_forward_is_flagged_as_base(self, state):
+        dates, bi = self._setup(state)
+        bad = _bars(dates[:bi + 6])
+        bad[bi]["close"] = NAN
+        n, rows, _ = _check(state, {"NVDA": bad}, date(2026, 12, 3))
+        assert [(r["event"], r["nonfinite_side"]) for r in rows] == [("forward_5", "base")]
+        assert rows[0]["base_bar_date"] == "2026-11-20" and rows[0]["move_pct"] is None
+        rec = _book(state)["NVDA:2026-11-23"]
+        assert "base_bar_date" not in rec and "base_close" not in rec    # re-read next run
+        n, rows2, _ = _check(state, {"NVDA": _bars(dates[:bi + 6])}, date(2026, 12, 4),
+                             done=_keys(rows))
+        assert [r["event"] for r in rows2] == ["forward_5"] and rows2[0]["nonfinite"] is False
+        assert _book(state)["NVDA:2026-11-23"]["base_close"] == 100.0 + bi
+
+    def test_a_nan_base_already_in_the_book_is_re_read(self, state):
+        dates, bi = self._setup(state)
+        book = _book(state)
+        book["NVDA:2026-11-23"].update(base_bar_date="2026-11-20", base_close=NAN, base_bar_matches=True)
+        state[_KEY] = json.dumps(book)                      # as the unguarded code stored it
+        n, rows, _ = _check(state, {"NVDA": _bars(dates[:bi + 6])}, date(2026, 12, 3))
+        assert rows[0]["nonfinite"] is False and rows[0]["move_pct"] == round(
+            ((100 + bi + 5) / (100 + bi) - 1) * 100, 2)
+        assert _book(state)["NVDA:2026-11-23"]["base_close"] == 100.0 + bi
+
+    def test_expiry_names_the_events_that_stayed_non_finite(self, state):
+        dates, bi = self._setup(state)
+        bad = _bars(dates[:bi + 21])
+        bad[bi + 10]["close"] = INF
+        n, rows, _ = _check(state, {"NVDA": bad}, date(2026, 12, 30))
+        ev = {r["event"]: r for r in rows}
+        assert ev["forward_10"]["nonfinite"] is True and ev["forward_5"]["nonfinite"] is False
+        assert ev["expired"]["nonfinite_events"] == ["forward_10"]
+        assert ev["expired"]["nonfinite"] is False and _book(state) == {}
+
+
+def test_a_nonfinite_row_is_not_written_while_the_stage_keys_are_unreadable(state):
+    """get_activity_shadow_keys None (a failed read): no logged mark backs a
+    nonfinite row, so it is skipped; nonfinite_seen is still kept."""
+    _rec(state, _verdict("HOLD", conviction=6))
+    dates = _sessions_from(date(2026, 11, 18), 30)
+    bi = dates.index("2026-11-20")
+    bad = _bars(dates[:bi + 6])
+    bad[bi + 5]["close"] = NAN
+    rows = []
+    with patch("db.get_price_history_bulk", return_value={"NVDA": bad}), \
+         patch("db.get_activity_shadow_keys", return_value=None), \
+         patch("db.log_activity", side_effect=lambda *a: rows.append(a[4]) or True):
+        n = crew._check_unrouted_verdict_forwards(today=date(2026, 12, 3))
+    assert n == 0 and rows == []
+    assert _book(state)["NVDA:2026-11-23"]["nonfinite_seen"] == {"forward_5": "2026-12-03"}

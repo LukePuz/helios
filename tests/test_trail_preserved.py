@@ -134,7 +134,7 @@ def test_conversion_stores_trail_params():
     _SET_TRAIL_PARAMS.reset_mock()
     _, trail = _trail_check(stop_price=112.0, atr=4.0)
     trail.assert_called_once()
-    _SET_TRAIL_PARAMS.assert_called_once_with("NVDA", 7.0, None)
+    _SET_TRAIL_PARAMS.assert_called_once_with("NVDA", 7.0, None, strict=True)
 
 
 def test_stop_reader_survives_missing_trail_columns():

@@ -71,7 +71,7 @@ def test_the_brief_and_the_analyst_inputs_are_the_same_whatever_the_quote_source
     assert "price=165.05" in runs[0]["brief"] and "daily_fallback" not in runs[0]["brief"]
     cands = [{k: v for k, v in r["candidate"].items() if k != "held_as_of"} for r in runs]
     assert cands[0] == cands[1] == cands[2]          # held_as_of is the clock
-    skip = {"brief_price_quote_source", "brief_built_at", "story_dedup"}
+    skip = {"brief_price_quote_source", "brief_price_quote_age_s", "brief_built_at", "story_dedup"}
     strip = [{k: v for k, v in r["trigger"].items() if k not in skip} for r in runs]
     assert strip[0] == strip[1] == strip[2]
 
@@ -93,14 +93,66 @@ def test_other_sources_have_no_quote_source(legs, qsrc):
 
 def test_the_sizing_arrival_record_is_unchanged():
     """The sizing call shares _get_price's info; its arrival record keeps
-    its own keys (the new info key is not copied there)."""
+    its own key names: the info key is not copied there under its own name
+    (the quote's bar source is the arrival's sizing_price_quote_source,
+    tests/test_brief_price_yahoo_shadow.py)."""
     info = {"source": "latest_quote", "as_of": None, "is_stale": True, "as_of_utc": None,
             "quote_price_source": "daily_fallback"}
     rec = crew._arrival_record({"provenance": {}}, 165.05, info)
     assert "quote_price_source" not in rec and "brief_price_quote_source" not in rec
+    assert "brief_price_quote_age_s" not in rec
     assert rec["sizing_price_source"] == "latest_quote" and rec["sizing_price_is_stale"] is True
 
 
 def test_crew_is_not_a_brief_module():
     from agents import analyst
     assert "agents.crew" not in analyst._BRIEF_MODULES and "crew" not in analyst._BRIEF_MODULES
+
+
+# --- brief_price_quote_age_s ---------------------------------------------------
+
+def test_a_daily_fallback_quote_carries_its_age():
+    """The daily bar's date-only time has no zone, so brief_price_as_of and
+    brief_price_age_s stay None; the quote age reads it as 00:00 UTC, as
+    market_data does for is_stale."""
+    t = _deep("daily_fallback")["trigger"]
+    assert t["brief_price_as_of"] is None and t["brief_price_age_s"] is None
+    built = datetime.fromisoformat(t["brief_built_at"])
+    want = round((built - datetime(2026, 11, 21, tzinfo=timezone.utc)).total_seconds(), 1)
+    assert t["brief_price_quote_age_s"] == want
+
+
+def test_quote_age_equals_brief_age_when_the_bar_has_its_offset():
+    built = "2026-11-25T14:47:02+00:00"
+    info = {"source": "latest_quote", "as_of": BAR.replace(tzinfo=None), "as_of_utc": BAR,
+            "is_stale": False, "quote_price_source": "1min"}
+    r = crew._brief_price_record(info, built)
+    assert r["brief_price_quote_age_s"] == r["brief_price_age_s"]
+    assert r["brief_price_quote_age_s"] == round(
+        (datetime.fromisoformat(built) - BAR).total_seconds(), 1)
+
+
+@pytest.mark.parametrize("as_of, want", [
+    (datetime(2026, 11, 24, 15, 59), 81060.0),            # naive label, read as UTC
+    (datetime(2026, 11, 24).date(), 138600.0),             # date object
+    ("2026-11-24", 138600.0),                              # date-only string
+    ("2026-11-24T15:59:00-05:00", 63060.0),                # string with its offset
+])
+def test_quote_age_bar_time_forms(as_of, want):
+    info = {"source": "latest_quote", "as_of": as_of, "as_of_utc": None}
+    assert crew._quote_age_s(info, "2026-11-25T14:30:00+00:00") == want
+
+
+@pytest.mark.parametrize("info, built", [
+    ({"source": "session_quote", "as_of": BAR}, BAR.isoformat()),
+    ({"source": "polygon_snapshot"}, BAR.isoformat()),
+    ({"source": None}, BAR.isoformat()),
+    ({"source": "latest_quote", "as_of": None}, BAR.isoformat()),
+    ({"source": "latest_quote", "as_of": "not a time"}, BAR.isoformat()),
+    ({"source": "latest_quote", "as_of": BAR}, None),
+    ({"source": "latest_quote", "as_of": BAR}, "garbage"),
+    (None, BAR.isoformat()),
+])
+def test_quote_age_none_elsewhere_and_never_raises(info, built):
+    assert crew._quote_age_s(info, built) is None
+    assert crew._brief_price_record(info, built)["brief_price_quote_age_s"] is None

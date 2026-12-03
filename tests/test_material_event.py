@@ -68,7 +68,14 @@ def test_terms_sha_is_the_hash_of_the_terms():
         "\n".join("\t".join(t) for t in me.TERMS).encode()).hexdigest()[:12]
     assert [t[0] for t in me.TERMS] == ["acquire", "to buy", "merger", "buyout", "all-stock",
                                         "definitive agreement", "tender offer", "offering",
-                                        "withdraws guidance"]
+                                        "withdraws guidance", "steps down", "resigns",
+                                        "resignation", "departs", "departure", "appoints",
+                                        "appointed", "names as", "reshuffle", "leadership change",
+                                        "sued", "sues", "lawsuit", "fraud", "accused", "accuses",
+                                        "class action", "restatement", "subpoena", "investigation",
+                                        "whistleblower", "creditwatch", "rating cut",
+                                        "credit warning", "credit negative",
+                                        "outlook to negative"]
 
 
 @pytest.mark.parametrize("form, want", [

@@ -65,6 +65,7 @@ def query_events(
     confidence: str | None = None,
     event_type: str | None = None,
     scope: str | None = None,
+    include_superseded: bool = False,
 ):
     return storage.query_events(
         ticker=ticker,
@@ -74,6 +75,7 @@ def query_events(
         confidence=confidence,
         event_type=event_type,
         scope=scope,
+        include_superseded=include_superseded,
     )
 
 

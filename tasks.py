@@ -1333,6 +1333,31 @@ def _log_events_lost_at_shutdown(sender=None, **_):
         log.warning(f"event running markers not read: {e}")
 
 
+class _ScreenRetry(Exception):
+    """screen_event's own signal to retry after a 7B read timeout
+    (SCREEN_7B_TIMEOUT_RETRY), raised outside the screen so the generic
+    handler below doesn't log it as a failure."""
+
+    def __init__(self, args_: list, countdown: int):
+        super().__init__("7B read timeout")
+        self.args_, self.countdown = args_, countdown
+
+
+def _screen_timeout_retry_ok(task, event: dict) -> bool:
+    """Whether this screen_event attempt may retry on a 7B read timeout:
+    config.SCREEN_7B_TIMEOUT_RETRY on, not already a timeout retry, and the
+    task's retry budget not spent. False (the shipped default) leaves the
+    task as it was."""
+    import config
+    if not getattr(config, "SCREEN_7B_TIMEOUT_RETRY", False):
+        return False
+    from agents.screener import TIMEOUT_RETRIED_KEY
+    if (event or {}).get(TIMEOUT_RETRIED_KEY) is True:
+        return False
+    retries = int(getattr(task.request, "retries", 0) or 0)
+    return retries < int(task.max_retries or 0)
+
+
 @app.task(name="tasks.screen_event", bind=True, max_retries=1, on_failure=_event_task_failed)
 def screen_event(self, event: dict):
     """Fast 7B relevance screen (own queue/worker, CPU-only, higher
@@ -1341,7 +1366,26 @@ def screen_event(self, event: dict):
     news day's rejects from queueing behind slow analyses."""
     try:
         from agents.crew import screen_event_only
-        result = screen_event_only(event)
+        retry_ok = _screen_timeout_retry_ok(self, event)
+        if retry_ok:
+            from agents import screener
+            token = screener._TIMEOUT_RETRY_OK.set(True)
+            try:
+                result = screen_event_only(event)
+            except screener.ScreenTimeoutRetry:
+                # One retry before the keyword fallback (SCREEN_7B_TIMEOUT_RETRY);
+                # the retried attempt carries the key, so it falls back if
+                # the 7B times out again.
+                retry_args = [{**event, screener.TIMEOUT_RETRIED_KEY: True}]
+                result = None
+            finally:
+                screener._TIMEOUT_RETRY_OK.reset(token)
+            if result is None:
+                import config
+                raise _ScreenRetry(retry_args,
+                                   int(getattr(config, "SCREEN_7B_TIMEOUT_RETRY_COUNTDOWN_S", 60)))
+        else:
+            result = screen_event_only(event)
         if not result.get("relevant"):
             return
         ticker = str(event.get("ticker") or "").upper()
@@ -1354,6 +1398,10 @@ def screen_event(self, event: dict):
         deep_analyze_event.apply_async(
             args=[event, result], queue=queue, expires=LLM_EVENT_EXPIRES_SECONDS,
         )
+    except _ScreenRetry as r:
+        log.warning(f"screen_event: 7B read timeout for {event.get('ticker')}; "
+                    f"retrying the screen in {r.countdown} s")
+        raise self.retry(args=r.args_, countdown=r.countdown)
     except Exception as e:
         log.error(f"screen_event failed for {event.get('ticker')}: {e}")
         raise self.retry(exc=e, countdown=60)
@@ -1468,6 +1516,51 @@ def _yf_last_minute(ticker: str, at=None) -> tuple[float | None, str | None]:
     return quote_fallback.last_minute_close(quote_fallback.minute_bars(ticker), at)
 
 
+def publish_bounded(task, args, queue: str = "ops", expires: int | None = 600,
+                    timeout_s: float | None = None, url: str | None = None) -> str:
+    """Publish a record-only task with a bounded broker wait: a fresh write
+    connection whose connect and socket timeouts are timeout_s
+    (config.BROKER_PUBLISH_TIMEOUT_S, 0.5 s) and one attempt
+    (retry_policy max_retries=0). The bound is about the connect timeout
+    plus one command timeout per step (connect, PING, SADD, LPUSH), so at
+    most about 2 s for a slow but answering broker. apply_async(retry=False)
+    took about 6 s to fail on a refused broker and did not return within
+    60 s from one that accepts and never answers (measured 2026-11-25;
+    celery 5.6.3, kombu 5.6.2, redis-py 8.0.1); this took 0.05 s and
+    0.55 s. The connection is released after every call, and the redis
+    transport's epoll poller is closed (release() leaves it open, so each
+    failed publish kept one fd until a cyclic GC). A reply lost after a
+    successful LPUSH reads as an error although the task runs. url: the
+    broker (the app's when None). Returns "ok" or "error:<class>". Never
+    raises."""
+    conn = None
+    try:
+        if timeout_s is None:
+            import config
+            timeout_s = float(getattr(config, "BROKER_PUBLISH_TIMEOUT_S", 0.5))
+        conn = app.connection_for_write(
+            url, connect_timeout=timeout_s,
+            transport_options={"socket_connect_timeout": timeout_s, "socket_timeout": timeout_s})
+        # One attempt relies on kombu copying retry_policy into the
+        # connection's transport_options (kombu messaging.py:188, 5.6.2).
+        task.apply_async(args=list(args), queue=queue, expires=expires, connection=conn,
+                         retry=True, retry_policy={"max_retries": 0})
+        return "ok"
+    except Exception as e:
+        return f"error:{type(e).__name__}"
+    finally:
+        if conn is not None:
+            tr = conn.__dict__.get("_transport")
+            try:
+                conn.release()
+            except Exception:
+                pass
+            try:   # release() does not close the redis transport's epoll fd
+                tr.cycle.poller.close()
+            except Exception:
+                pass
+
+
 @app.task(name="tasks.stale_quote_fallback_shadow", ignore_result=True,
           soft_time_limit=20, time_limit=30)
 def stale_quote_fallback_shadow(ticker: str, approval_id, attempt: int, stale_age_min,
@@ -1527,6 +1620,132 @@ def stale_quote_fallback_shadow(ticker: str, approval_id, attempt: int, stale_ag
                          "checked_at": now.isoformat()})
     except Exception as e:
         log.warning(f"[{ticker}] quote fallback shadow row failed: {e}")
+
+
+def _yahoo_bar_gaps(ticker: str, ref, prices: dict) -> dict:
+    """Yahoo's last 1-minute bar that started at or before ref (one
+    quote_fallback.minute_bars read): status (ok / no_bar / error), source,
+    bar_at (bar start, ISO), bar_age_s (bar start to ref), bar_in_rth, error
+    (exception class), and for each name in prices the % gap of the bar's
+    close to that price as yahoo_vs_<name>_pct (3 dp; None when either is
+    unknown). No price is returned. A read cut by the calling task's soft
+    time limit is error "SoftTimeLimitExceeded". Never raises."""
+    import math
+    import quote_fallback
+    out = {"status": "error", "source": quote_fallback.SOURCE, "bar_at": None,
+           "bar_age_s": None, "bar_in_rth": None, "error": None}
+    out.update({f"yahoo_vs_{k}_pct": None for k in prices})
+    try:
+        q = quote_fallback.get_fallback_quote(ticker, ref, bars=quote_fallback.minute_bars(ticker))
+        if q.get("error"):
+            out["error"] = q["error"]
+            return out
+        yp, age = q.get("price"), q.get("age_min")
+        out.update(status="ok" if yp else "no_bar", bar_at=q.get("bar_at"),
+                   bar_age_s=round(float(age) * 60, 1) if age is not None else None,
+                   bar_in_rth=q.get("in_rth"))
+        for k, v in prices.items():
+            try:
+                bp = float(v or 0)
+                if yp is not None and bp > 0 and math.isfinite(float(yp)) and math.isfinite(bp):
+                    out[f"yahoo_vs_{k}_pct"] = round((float(yp) - bp) / bp * 100, 3)
+            except (TypeError, ValueError):
+                pass
+    except Exception as e:
+        out.update(status="error", error=type(e).__name__)
+    return out
+
+
+@app.task(name="tasks.brief_price_yahoo_shadow", ignore_result=True,
+          soft_time_limit=20, time_limit=30)
+def brief_price_yahoo_shadow(ticker: str, brief_price, brief_built_at: str | None,
+                             queued_at: str | None = None) -> None:
+    """Record only (audit 2026-11-25-2256 / roadmap 04fe; queued by
+    agents/crew.py:_brief_yahoo_queue): an event brief whose price was the
+    latest quote's stale daily-bar fallback in regular hours gets one
+    activity_feed row (stage brief_price_yahoo) with Yahoo's last 1-minute
+    bar that started at or before brief_built_at: its start (bar_at), its
+    age from bar start to brief_built_at in seconds, whether it started in
+    regular hours, and the % gap of its close to the brief price (3 dp; no
+    price is stored). Join key: ticker + brief_built_at, the verdict's
+    provenance.trigger.brief_built_at. A bar Yahoo had not yet published at
+    brief_built_at can still be used when this runs later (queue_delay_s
+    says how much later). Runs on ops, off the verdict path; a read cut by
+    the soft time limit is status "error" (SoftTimeLimitExceeded). Never
+    raises."""
+    from datetime import datetime, timezone
+    import db
+    started = datetime.now(timezone.utc)
+    rec = {"brief_built_at": brief_built_at, "queued_at": queued_at,
+           "started_at": started.isoformat(), "queue_delay_s": None, "status": "error",
+           "source": "yahoo_1m", "bar_at": None, "bar_age_s": None,
+           "bar_in_rth": None, "yahoo_vs_brief_pct": None, "elapsed_s": None, "error": None}
+    try:
+        if queued_at:
+            rec["queue_delay_s"] = round(
+                (started - datetime.fromisoformat(queued_at)).total_seconds(), 1)
+        ref = datetime.fromisoformat(str(brief_built_at).replace("Z", "+00:00"))
+        rec.update(_yahoo_bar_gaps(ticker, ref, {"brief": brief_price}))
+    except Exception as e:
+        rec.update(status="error", error=type(e).__name__)
+    rec["elapsed_s"] = round((datetime.now(timezone.utc) - started).total_seconds(), 3)
+    gap = rec["yahoo_vs_brief_pct"]
+    try:
+        db.log_activity("brief_price_yahoo", ticker,
+                        f"stale daily-bar brief price; Yahoo 1-min bar {rec['status']}, "
+                        f"gap {f'{gap:+.3f}%' if gap is not None else 'n/a'}", "neutral", rec)
+    except Exception as e:
+        log.warning(f"[{ticker}] brief Yahoo shadow row failed: {e}")
+
+
+@app.task(name="tasks.stale_sizing_yahoo_shadow", ignore_result=True,
+          soft_time_limit=20, time_limit=30)
+def stale_sizing_yahoo_shadow(ticker: str, approval_id, seen_at: str | None,
+                              price_at_sizing, fresh_price, fresh_age_min=None,
+                              fresh_source: str | None = None, gap_retry_attempt=None,
+                              price_retry_attempt=None) -> None:
+    """Record only (audit 2026-11-25-2256 / roadmap 04fe; queued by
+    execution._stale_sizing_drift_shadow beside each stale_sizing_drift row):
+    the "fresh" IBKR price that BUY's drift guard used is a delayed 1-minute
+    bar (md_type 3, about 15-20 min old), so one activity_feed row (stage
+    stale_sizing_yahoo) records Yahoo's last 1-minute bar that started at or
+    before seen_at (when execution read that quote): bar_at, bar_age_s,
+    bar_in_rth, and the % gap of its close to the sizing price
+    (yahoo_vs_sizing_pct) and to that fresh price (yahoo_vs_fresh_pct), with
+    the fresh quote's own age and source as execution saw them. No price is
+    stored. Join key: approval_id with gap_retry_attempt and
+    price_retry_attempt (the stale_sizing_drift row of the same execution;
+    one approval can write one per gap re-check), and approval_id alone for
+    the fill's trade_outcomes row. Runs on ops, off the order path; a read cut
+    by the soft time limit is status "error" (SoftTimeLimitExceeded). Never
+    raises."""
+    from datetime import datetime, timezone
+    import db
+    started = datetime.now(timezone.utc)
+    rec = {"approval_id": approval_id, "gap_retry_attempt": gap_retry_attempt,
+           "price_retry_attempt": price_retry_attempt, "seen_at": seen_at,
+           "started_at": started.isoformat(),
+           "queue_delay_s": None, "status": "error", "source": "yahoo_1m", "bar_at": None,
+           "bar_age_s": None, "bar_in_rth": None, "yahoo_vs_sizing_pct": None,
+           "yahoo_vs_fresh_pct": None, "fresh_age_min": fresh_age_min,
+           "fresh_source": fresh_source, "elapsed_s": None, "error": None,
+           "env": getattr(db, "TRADING_ENV", None)}
+    try:
+        ref = datetime.fromisoformat(str(seen_at).replace("Z", "+00:00")) if seen_at else started
+        rec["queue_delay_s"] = round((started - ref).total_seconds(), 1)
+        rec.update(_yahoo_bar_gaps(ticker, ref, {"sizing": price_at_sizing,
+                                                 "fresh": fresh_price}))
+    except Exception as e:
+        rec.update(status="error", error=type(e).__name__)
+    rec["elapsed_s"] = round((datetime.now(timezone.utc) - started).total_seconds(), 3)
+    g = rec["yahoo_vs_sizing_pct"]
+    try:
+        db.log_activity("stale_sizing_yahoo", ticker,
+                        f"stale-sized BUY (approval {approval_id}); Yahoo 1-min bar "
+                        f"{rec['status']}, vs sizing {f'{g:+.3f}%' if g is not None else 'n/a'}",
+                        "neutral", rec)
+    except Exception as e:
+        log.warning(f"[{ticker}] stale sizing Yahoo row failed: {e}")
 
 
 def _quiet_stuck_alert(approval_id) -> None:
@@ -2465,6 +2684,12 @@ def _reconcile_unconfirmed_orders_locked(task):
         # Mark the order first: if that write fails, stop here, or the next
         # cycle would log the same trade again and re-place a BUY stop
         # (professor M51). A failed log_trade after this is spilled.
+        # This write, the orphan marks in _orphan_fill_already_booked and
+        # _book_late_fill's stop records keep the fast connect
+        # retry (connect_retry left True) although a stop is placed after them:
+        # here a failed write skips or defers the stop by a whole reconcile
+        # cycle, and the re-protect reads its level back from the record, so a
+        # one-attempt failure would protect later, not sooner.
         if db.update_order_fill(order["id"], fill_price=total_avg, filled_qty=total_qty,
                                 status="filled" if complete else "partial",
                                 expect_filled_qty=prev_qty, filled_at=fill.get("fill_time"),
@@ -2808,6 +3033,9 @@ def _book_late_fill(order: dict, fill_qty: float, fill_price: float, total_avg: 
             symbol=ticker, side=order["side"], quantity=fill_qty, price=fill_price,
             reason=_late_fill_reason(intent, why),
             price_source="fill", order_row_id=order.get("id"),
+            # One connect attempt: the stop work below waits on it, and a
+            # failed row is spilled (it gates nothing).
+            connect_retry=False,
         )
 
     stop_placed: bool | None = False
@@ -4673,7 +4901,8 @@ def _reprotect_after_late_sell(ticker: str, order: dict | None = None,
     if order.get("intent") == "PROFIT_TARGET" and order.get("stop_price"):
         stop_price = order["stop_price"]
         try:
-            db.mark_profit_target_taken(ticker, float(stop_price))
+            # One connect attempt: the stop is placed after this.
+            db.mark_profit_target_taken(ticker, float(stop_price), connect_retry=False)
         except Exception as e:
             # The stop matters more than the flag: place it, and the
             # caller's own mark (or the next target check) sets the flag.
@@ -5044,6 +5273,11 @@ _GAP_RISK_DEFINITIONS = {
                     "split or stored-step artifact, flagged and kept in every field above",
     "_ex_suspect": "the book replay on the common nights left after removing every night on "
                    "which any replayed name has a suspect gap",
+    "gap_split": "a name's window gaps by the calendar days between the two bars: weeknight = "
+                 "1 day, long_close = more than 1 (weekends, holidays); n, p5, worst and "
+                 "nights_past_stop for each, as above; undated = a gap whose two dates did "
+                 "not both parse or are not in order (in neither kind), so weeknight + "
+                 "long_close + undated = n_gaps",
 }
 
 
@@ -5056,6 +5290,48 @@ def _pctile(sorted_vals: list[float], q: float) -> float | None:
     lo = int(pos)
     hi = min(lo + 1, n - 1)
     return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo)
+
+
+def _gap_span_days(prev_day, day):
+    """Calendar days from one daily bar's date to the next (date, datetime or
+    an ISO string), or None when either does not parse."""
+    from datetime import date as _date, datetime as _dt
+
+    def as_day(v):
+        if isinstance(v, _dt):
+            return v.date()
+        if isinstance(v, _date):
+            return v
+        try:
+            return _date.fromisoformat(str(v).strip()[:10])
+        except (TypeError, ValueError):
+            return None
+    a, b = as_day(prev_day), as_day(day)
+    return (b - a).days if a is not None and b is not None else None
+
+
+def _gap_split(gaps, spans, stop_dist, r) -> dict:
+    """Record only: a name's window gaps split into weeknight (1 calendar day
+    between the bars) and long_close (more than 1: weekends, holidays), each
+    {n, p5_pct, worst_pct, worst_date, nights_past_stop}; undated counts the
+    gaps whose span is unknown or not positive (dates out of order), so the
+    three counts add up to the window's gaps. stop_dist is 1 - stop / close (None without
+    a stop or close). Percentiles as _book_gap_risk's. No threshold beyond
+    the calendar."""
+    out = {"undated": sum(1 for s in spans if s is None or s <= 0)}
+    for kind, keep in (("weeknight", lambda s: s == 1), ("long_close", lambda s: s is not None and s > 1)):
+        part = [(d, g) for (d, g), s in zip(gaps, spans) if keep(s)]
+        rec = {"n": len(part), "p5_pct": None, "worst_pct": None, "worst_date": None,
+               "nights_past_stop": None}
+        if part:
+            vals = sorted(g for _, g in part)
+            worst = min(part, key=lambda x: x[1])
+            rec.update(p5_pct=r(_pctile(vals, 0.05) * 100), worst_pct=r(worst[1] * 100),
+                       worst_date=worst[0])
+            if stop_dist is not None:
+                rec["nights_past_stop"] = sum(1 for _, g in part if g <= -stop_dist)
+        out[kind] = rec
+    return out
 
 
 def _book_gap_risk(positions: dict, pv, stops: dict, bars: dict, window: int = GAP_RISK_WINDOW) -> dict:
@@ -5116,7 +5392,8 @@ def _book_gap_risk(positions: dict, pv, stops: dict, bars: dict, window: int = G
                    "stop_below_snapshot_pct": None, "close_date": None, "n_gaps": 0,
                    "first_gap_date": None, "last_gap_date": None, "gap_p5_pct": None,
                    "gap_p1_pct": None, "gap_worst_pct": None, "gap_worst_date": None,
-                   "nights_past_stop": None, "suspect_gaps": [], "reason": None}
+                   "nights_past_stop": None, "suspect_gaps": [], "reason": None,
+                   "gap_split": None}
             out["n_positions"] += 1
             b = bars.get(t)
             if isinstance(b, Exception):
@@ -5125,7 +5402,10 @@ def _book_gap_risk(positions: dict, pv, stops: dict, bars: dict, window: int = G
             b = [x for x in (b or []) if num(x.get("open")) and num(x.get("close"))
                  and num(x.get("open")) > 0 and num(x.get("close")) > 0]
             gaps = [(b[i]["date"], b[i]["open"] / b[i - 1]["close"] - 1) for i in range(1, len(b))]
-            gaps = gaps[-window:]
+            # Record only (audit 2026-11-26-2053 #4): calendar days spanned by
+            # each gap, for the weeknight / long-close split below.
+            spans = [_gap_span_days(b[i - 1]["date"], b[i]["date"]) for i in range(1, len(b))]
+            gaps, spans = gaps[-window:], spans[-window:]
             close = num(b[-1]["close"]) if b else None
             row["close_date"] = b[-1]["date"] if b else None
             stop = stops.get(str(t).upper())
@@ -5155,6 +5435,11 @@ def _book_gap_risk(positions: dict, pv, stops: dict, bars: dict, window: int = G
                     d = 1 - stop / close
                     row["nights_past_stop"] = sum(1 for _, g in gaps if g <= -d)
                     dist[t] = d
+                try:     # record only: a failure here stays on this row
+                    row["gap_split"] = _gap_split(gaps, spans, dist.get(t) if stop is not None
+                                                  and close else None, r)
+                except Exception as e:
+                    row["gap_split"] = {"error": type(e).__name__}
                 series[t] = dict(gaps)
                 weights[t] = w
             else:
@@ -5575,17 +5860,31 @@ def position_exit_frame():
     except Exception as e:
         broker = None
         log.warning(f"position exit frame: broker positions unreadable ({e})")
+    frames = []
     for stop in stops:
-        ticker = stop.get("ticker") or ""
+        # Frames are all built before any is written, so one stop row that
+        # fails to build (a non-dict row; _exit_frame's first lines sit
+        # outside its own try) is skipped here instead of losing every write.
         try:
-            bars = db.get_price_history(ticker, days=400)
+            ticker = stop.get("ticker") or ""
+            try:
+                bars = db.get_price_history(ticker, days=400)
+            except Exception as e:
+                log.debug(f"[{ticker}] position exit frame: bars unreadable ({type(e).__name__})")
+                bars = []
+            frame = _exit_frame(stop, bars)
+            frame["bars_read"] = len(bars or [])        # 0: no frame could be computed
+            frame["close_is_today"] = frame.get("close_date") == today
+            frame["broker_held"] = (ticker in broker) if broker is not None else None
+            frame.update(_exit_frame_plan_keys(ticker, bars, today))   # record only; never raises
+            frame.update(_near_stop_record(_frame_last_close(bars), stop.get("stop_price"),
+                                           bars, "frame_close"))       # record only; never raises
         except Exception as e:
-            log.debug(f"[{ticker}] position exit frame: bars unreadable ({type(e).__name__})")
-            bars = []
-        frame = _exit_frame(stop, bars)
-        frame["bars_read"] = len(bars or [])        # 0: no frame could be computed
-        frame["close_is_today"] = frame.get("close_date") == today
-        frame["broker_held"] = (ticker in broker) if broker is not None else None
+            log.warning(f"position exit frame: a stop row was skipped ({type(e).__name__})")
+            continue
+        frames.append((ticker, stop, bars, frame))
+    _add_open_risk_to_stop(frames)                   # record only; never raises
+    for ticker, _stop, _bars, frame in frames:
         try:
             db.log_activity_direct(
                 "position_exit_frame", ticker,
@@ -5603,6 +5902,417 @@ def position_exit_frame():
         book_deployment_record(today)
     except Exception as e:
         log.warning(f"book deployment record failed: {type(e).__name__}")
+
+
+_OPEN_RISK_SNAPSHOT_MAX_AGE_MIN = 15   # book_heat's and book_gap_risk's freshness
+
+
+def _frame_last_close(bars: list[dict]) -> float | None:
+    """The close _exit_frame calls the last one: the newest dated bar with a
+    finite close. None when there is none. Never raises."""
+    import math
+    try:
+        closes = []
+        for b in bars or []:
+            try:
+                c = float(b.get("close"))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(c):
+                closes.append((str(b.get("time") or b.get("date") or "")[:10], c))
+        return sorted(closes)[-1][1] if closes else None
+    except Exception:
+        return None
+
+
+# The rows RiskManager.get_atr's price_history path reads (_cached_bars_for_atr:
+# get_atr's default days, 14, + 5). The near_stop ATR uses the same formula
+# and window as get_atr's price_history path; it is not the ATR the stop was
+# set from (the live stop's ATR came from IBKR bars at entry). Record only.
+NEAR_STOP_ATR_ROWS = 19
+
+
+def _near_stop_atr(bars) -> tuple:
+    """(atr, atr_window_bars, atr_window_last, atr_read) over the newest
+    NEAR_STOP_ATR_ROWS daily bars of `bars` (oldest first, price_history
+    rows), by risk_manager._compute_atr. atr_window_bars is the number of true
+    ranges averaged (rows - 1); atr_window_last the newest row's date.
+    atr_read: "ok", "no_bars", "too_few_bars" (fewer than 2 rows),
+    "nonfinite" (a NaN or infinite high, low or close anywhere in the window,
+    checked before _compute_atr, or a non-finite mean), "zero", or
+    "error:<class>". Never raises."""
+    import math
+    try:
+        from risk_manager import _compute_atr
+        rows = list(bars or [])[-NEAR_STOP_ATR_ROWS:]
+        if not rows:
+            return None, 0, None, "no_bars"
+        hlc = [{"h": float(b["high"]), "l": float(b["low"]), "c": float(b["close"])} for b in rows]
+        last = str(rows[-1].get("date") or rows[-1].get("time") or "")[:10] or None
+        n = len(hlc) - 1
+        if n < 1:
+            return None, n, last, "too_few_bars"
+        # _compute_atr's max() can pass over a NaN previous close, so every
+        # value in the window is checked here first.
+        if not all(math.isfinite(v) for b in hlc for v in b.values()):
+            return None, n, last, "nonfinite"
+        atr = _compute_atr(hlc)
+        if atr is None or not math.isfinite(atr):
+            return None, n, last, "nonfinite"
+        if atr <= 0:
+            return None, n, last, "zero"
+        return atr, n, last, "ok"
+    except Exception as e:
+        return None, None, None, f"error:{type(e).__name__}"
+
+
+def _near_stop_record(price, stop_px, bars, price_basis: str) -> dict:
+    """Record only (audit 2026-11-26-2253 #3; config NEAR_STOP_RECORD_ENABLED;
+    off: {}): how far a held name's price sits above its stop, in percent and
+    in ATRs, on the position_exit_frame rows only. {"near_stop": {...},
+    "near_stop_error": None}; when the record itself fails, {"near_stop":
+    None, "near_stop_error": "<class>"}.
+    near_stop: price and price_basis ("frame_close": the exit frame's last
+    close), stop_price, stop_drop_pct ((price - stop) / price x 100, the drop
+    from the price to the stop in percent of the price: positive above the
+    stop, negative below; 2 dp; not above_stop_pct or pct_vs_stop, which are
+    price / stop - 1, in percent of the stop), stop_dist_atr ((price - stop)
+    / atr, 2 dp), atr (4 dp) with atr_source "price_history",
+    atr_window_bars, atr_window_last and atr_read (_near_stop_atr; same
+    formula and window as get_atr's price_history path, not the ATR the stop
+    was set from). None where an input is missing or the stop is not
+    positive. No threshold and no flag; nothing reads it, and no route,
+    review, alert or prompt changes. Never raises."""
+    try:
+        import math
+        import config
+        if not getattr(config, "NEAR_STOP_RECORD_ENABLED", False):
+            return {}
+
+        def num(v):
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                return None
+            return f if math.isfinite(f) else None
+        p, s = num(price), num(stop_px)
+        atr, n, last, read = _near_stop_atr(bars)
+        diff = p - s if p is not None and p > 0 and s is not None and s > 0 else None
+        rec = {"price": p, "price_basis": price_basis, "stop_price": s,
+               "stop_drop_pct": round(diff / p * 100, 2) if diff is not None else None,
+               "stop_dist_atr": round(diff / atr, 2) if diff is not None and atr else None,
+               "atr": round(atr, 4) if atr else None, "atr_source": "price_history",
+               "atr_window_bars": n, "atr_window_last": last, "atr_read": read}
+        return {"near_stop": rec, "near_stop_error": None}
+    except Exception as e:
+        return {"near_stop": None, "near_stop_error": type(e).__name__}
+
+
+def _exit_frame_plan_keys(ticker: str, bars: list[dict], today: str) -> dict:
+    """Record only (config PLAN_KEYS_RECORD_ENABLED; off, {}): the ticker's
+    active trade plan on its exit frame row (audit 2256 #3). plan_read "ok",
+    "no_plan" or "error:<class>" (db.get_active_plan, strict); plan_id,
+    plan_revision, plan_source; invalidation_vs_close_pct, target_vs_close_pct
+    and t1_vs_close_pct, the level over the frame's close (_frame_last_close)
+    less 1, in percent (negative: below the close); horizon_days_left,
+    horizon_end less today (ET); catalyst_date_past, the catalyst date before
+    today. next_print_days, the next earnings_calendar date less today, with
+    next_print_read "ok", "no_row" or "error:<class>". None where an input is
+    missing. Never raises."""
+    try:
+        from datetime import date as _date
+        import config
+        import db
+        if not getattr(config, "PLAN_KEYS_RECORD_ENABLED", False):
+            return {}
+        day = _date.fromisoformat(today)
+        keys = ("plan_id", "plan_revision", "plan_source", "invalidation_vs_close_pct",
+                "target_vs_close_pct", "t1_vs_close_pct", "horizon_days_left",
+                "catalyst_date_past", "next_print_days")
+        out = dict.fromkeys(keys)
+        try:
+            plan = db.get_active_plan(ticker, strict=True)
+            out["plan_read"] = "ok" if plan else "no_plan"
+        except Exception as e:
+            plan, out["plan_read"] = None, f"error:{type(e).__name__}"
+        if plan:
+            close = _frame_last_close(bars)
+
+            def vs(level):
+                try:
+                    lv = float(level)
+                except (TypeError, ValueError):
+                    return None
+                return round((lv / close - 1) * 100, 2) if close and lv > 0 else None
+
+            end, cdate = plan.get("horizon_end"), plan.get("catalyst_date")
+            out.update(plan_id=plan.get("id"), plan_revision=plan.get("revision"),
+                       plan_source=plan.get("source"),
+                       invalidation_vs_close_pct=vs(plan.get("invalidation_price")),
+                       target_vs_close_pct=vs(plan.get("target_price")),
+                       t1_vs_close_pct=vs(plan.get("t1")),
+                       horizon_days_left=(end - day).days if end else None,
+                       catalyst_date_past=(cdate < day) if cdate else None)
+        try:
+            nxt = db.get_next_earnings(ticker, strict=True)
+            out["next_print_read"] = "ok" if nxt else "no_row"
+            out["next_print_days"] = (nxt - day).days if nxt else None
+        except Exception as e:
+            out["next_print_read"] = f"error:{type(e).__name__}"
+        return out
+    except Exception as e:
+        return {"plan_read": f"error:{type(e).__name__}"}
+
+
+def _open_risk_snapshot() -> dict:
+    """{"read", "positions", "pv", "age_min"} from the newest portfolio
+    snapshot of this env (crew._book_heat_inputs: a DB read under a 3 s
+    statement timeout, no broker call). read is "ok", "stale_snapshot"
+    (older than _OPEN_RISK_SNAPSHOT_MAX_AGE_MIN; still used), "no_snapshot"
+    or "error: <class>". Never raises."""
+    try:
+        from agents.crew import _book_heat_inputs
+        inp = _book_heat_inputs()
+    except Exception as e:
+        return {"read": f"error: {type(e).__name__}", "positions": None, "pv": None, "age_min": None}
+    if inp is None:
+        return {"read": "no_snapshot", "positions": None, "pv": None, "age_min": None}
+    age = inp.get("age_min")
+    stale = not isinstance(age, (int, float)) or age > _OPEN_RISK_SNAPSHOT_MAX_AGE_MIN
+    return {"read": "stale_snapshot" if stale else "ok",
+            "positions": inp.get("positions") if isinstance(inp.get("positions"), dict) else {},
+            "pv": inp.get("pv"), "age_min": round(age, 1) if isinstance(age, (int, float)) else None}
+
+
+def _open_risk_to_stop(stop_px, close, position, pv) -> tuple[float | None, str, bool | None]:
+    """Pure: (frac, read, stop_at_or_above_price) for one position:
+    max(close - stop, 0) x qty / pv, rounded to 6 places, as book_heat
+    counts it (0 for a stop at or above the price). read: "ok", "no_stop"
+    (no usable stop price), "no_price" (no close), "not_in_snapshot" (the
+    snapshot holds no long qty), "no_portfolio_value" (pv missing or not
+    positive) or "error: <class>". Never raises."""
+    import math
+
+    def num(x):
+        try:
+            x = float(x)
+        except (TypeError, ValueError):
+            return None
+        return x if math.isfinite(x) else None
+    try:
+        pv, stop_px, close = num(pv), num(stop_px), num(close)
+        if not pv or pv <= 0:
+            return None, "no_portfolio_value", None
+        if stop_px is None or stop_px <= 0:
+            return None, "no_stop", None
+        if close is None or close <= 0:
+            return None, "no_price", None
+        qty = num((position or {}).get("qty")) if isinstance(position, dict) else None
+        if not qty or qty <= 0:
+            return None, "not_in_snapshot", None
+        above = stop_px >= close
+        return round(max(close - stop_px, 0.0) * qty / pv, 6), "ok", above
+    except Exception as e:
+        return None, f"error: {type(e).__name__}", None
+
+
+def _name_gap_tail(ticker: str, bars: list[dict]) -> dict:
+    """One name's overnight-gap tail as book_gap_risk defines it: the
+    position row _book_gap_risk builds from these bars (its gap, window,
+    percentile and suspect-gap definitions, unchanged). {"read", "gap_p5_pct",
+    "gap_p1_pct", "n_gaps", "n_suspect_gaps", "last_gap_date"}; read is "ok",
+    "no_gaps" or "error: <class>". The weight inputs are placeholders: only
+    the per-name gap fields are taken. Never raises."""
+    out = {"read": None, "gap_p5_pct": None, "gap_p1_pct": None, "n_gaps": 0,
+           "n_suspect_gaps": 0, "last_gap_date": None}
+    try:
+        t = str(ticker).upper()
+        b = [{"date": x.get("date"), "open": x.get("open"), "close": x.get("close")}
+             for x in (bars or []) if isinstance(x, dict)]
+        rows = _book_gap_risk({t: {"qty": 1.0, "market_value": 1.0}}, 1.0, {}, {t: b})["positions"]
+        row = rows[0] if rows else {}
+        out.update(gap_p5_pct=row.get("gap_p5_pct"), gap_p1_pct=row.get("gap_p1_pct"),
+                   n_gaps=row.get("n_gaps") or 0, n_suspect_gaps=len(row.get("suspect_gaps") or []),
+                   last_gap_date=row.get("last_gap_date"))
+        out["read"] = "ok" if out["gap_p5_pct"] is not None else "no_gaps"
+    except Exception as e:
+        out["read"] = f"error: {type(e).__name__}"
+    return out
+
+
+def _gap_adjusted_open_risk(stop_px, close, position, pv, gap_pct) -> float | None:
+    """Pure: max(close - stop, -gap x close, 0) x qty / pv, rounded to 6
+    places: the loss if the stop-market order fills at an opening gap of
+    gap_pct (percent, signed; a gap above the stop distance fills below the
+    stop), else at the stop. None when an input is missing (the same inputs
+    _open_risk_to_stop needs, plus the gap). Never raises."""
+    import math
+    try:
+        vals = [float(x) for x in (stop_px, close, pv, gap_pct)]
+        qty = float((position or {}).get("qty")) if isinstance(position, dict) else None
+        if qty is None or not all(math.isfinite(v) for v in vals + [qty]):
+            return None
+        stop_px, close, pv, gap = vals[0], vals[1], vals[2], vals[3] / 100.0
+        if pv <= 0 or stop_px <= 0 or close <= 0 or qty <= 0:
+            return None
+        return round(max(close - stop_px, -gap * close, 0.0) * qty / pv, 6)
+    except (TypeError, ValueError):
+        return None
+    except Exception:
+        return None
+
+
+def _held_long(position) -> bool:
+    """Pure: a snapshot position dict with a finite qty above 0. Never raises."""
+    import math
+    try:
+        q = float((position or {}).get("qty") or 0) if isinstance(position, dict) else 0.0
+        return math.isfinite(q) and q > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _uncapped_weight(position, pv) -> float | None:
+    """Pure: snapshot market_value / pv for a held long (book_heat's
+    unprotected_value and book_gap_risk's unprotected_weight measure, as a
+    fraction, 6 places). None when not a long with a positive market value, or
+    pv is not positive. Never raises."""
+    import math
+    try:
+        if not isinstance(position, dict):
+            return None
+        qty, mv, pv = float(position.get("qty") or 0), float(position.get("market_value")), float(pv)
+        if not all(math.isfinite(v) for v in (qty, mv, pv)) or qty <= 0 or mv <= 0 or pv <= 0:
+            return None
+        return round(mv / pv, 6)
+    except (TypeError, ValueError):
+        return None
+    except Exception:
+        return None
+
+
+def _add_open_risk_to_stop(frames: list) -> None:
+    """Record only (config OPEN_RISK_TO_STOP_RECORD_ENABLED): adds to each
+    position_exit_frame row (frames: [(ticker, stop row, bars, frame)])
+    open_risk_to_stop_frac and open_risk_to_stop {read, stop_source,
+    price_source, stop_at_or_above_price}, and to every row the same
+    open_risk_book: the sum of the per-row fracs (None when no row has one),
+    the counts by read, the
+    snapshot names with a long qty and no stop row (n_held_without_stop_row),
+    and the snapshot's read and age. One snapshot read; the close is the
+    frame's own. Audit 2256 #5 adds, as separate terms: per row
+    open_risk_gap_adjusted (the same risk at the name's book_gap_risk p5 and
+    p1 opening gaps, from the frame's bars), uncapped_weight_frac on a held
+    row without a usable stop price, and on the book the uncapped weight
+    (held longs with no stop row or no stop price, snapshot weight) and the
+    gap-adjusted sums. Stop coverage is not recorded: this task reads no
+    open orders, and no broker call is added. Fractions and counts only.
+    Off: nothing added. Never
+    raises: a failure leaves the rows as _exit_frame made them, with
+    open_risk_book {"read": "error: <class>"} where it can."""
+    try:
+        import config
+        if not getattr(config, "OPEN_RISK_TO_STOP_RECORD_ENABLED", False):
+            return
+        snap = _open_risk_snapshot()
+        positions = {str(t).upper(): p for t, p in (snap.get("positions") or {}).items()}
+        ok = snap["read"] in ("ok", "stale_snapshot")
+        total, reads, n_above, tickers = 0.0, {}, 0, set()
+        gap_tot = {"p5": 0.0, "p1": 0.0}
+        gap_n = {"p5": 0, "p1": 0}
+        unc = {"no_stop_row": 0.0, "no_stop_price": 0.0}
+        unc_tickers = {"no_stop_row": [], "no_stop_price": []}
+        n_unc_unpriced = 0
+        for ticker, stop, bars, frame in frames:
+            tickers.add(str(ticker).upper())
+            position = positions.get(str(ticker).upper())
+            stop_px, close = (stop or {}).get("stop_price"), _frame_last_close(bars)
+            if ok:
+                frac, read, above = _open_risk_to_stop(stop_px, close, position, snap.get("pv"))
+            else:
+                frac, read, above = None, snap["read"], None
+            frame["open_risk_to_stop_frac"] = frac
+            frame["open_risk_to_stop"] = {"read": read, "stop_source": "position_stops",
+                                          "price_source": "price_history_close",
+                                          "stop_at_or_above_price": above}
+            reads[read] = reads.get(read, 0) + 1
+            n_above += bool(above)
+            if frac is not None:
+                total += frac
+            # Gap-adjusted variant (audit 2256 #5): the same row at the name's
+            # book_gap_risk p5 and p1 opening gaps; only where the base is ok.
+            tail = _name_gap_tail(ticker, bars)
+            g = {"read": read if read != "ok" else tail["read"], "gap_p5_pct": tail["gap_p5_pct"],
+                 "gap_p1_pct": tail["gap_p1_pct"], "n_gaps": tail["n_gaps"],
+                 "n_suspect_gaps": tail["n_suspect_gaps"], "last_gap_date": tail["last_gap_date"],
+                 "gap_p5_frac": None, "gap_p1_frac": None}
+            if read == "ok":
+                for q in ("p5", "p1"):
+                    v = _gap_adjusted_open_risk(stop_px, close, position, snap.get("pv"),
+                                                tail[f"gap_{q}_pct"])
+                    g[f"gap_{q}_frac"] = v
+                    if v is not None:
+                        gap_tot[q] += v
+                        gap_n[q] += 1
+            frame["open_risk_gap_adjusted"] = g
+            # A stop row without a usable stop price: a held long's weight is
+            # uncapped ("no_stop" is read before the qty, so check the hold).
+            if read == "no_stop" and ok and _held_long(position):
+                w = _uncapped_weight(position, snap.get("pv"))
+                frame["uncapped_weight_frac"] = w
+                if w is not None:
+                    unc["no_stop_price"] += w
+                    unc_tickers["no_stop_price"].append(str(ticker).upper())
+                else:
+                    n_unc_unpriced += 1
+        held_no_stop = 0
+        for t, p in sorted(positions.items()):
+            if t in tickers or not _held_long(p):
+                continue
+            held_no_stop += 1
+            w = _uncapped_weight(p, snap.get("pv"))
+            if w is None:
+                n_unc_unpriced += 1
+            else:
+                unc["no_stop_row"] += w
+                unc_tickers["no_stop_row"].append(t)
+        # The uncapped terms need a positive NAV (a unit position's weight is None otherwise).
+        pv_ok = ok and _uncapped_weight({"qty": 1, "market_value": 1}, snap.get("pv")) is not None
+        # None unless at least one row has a frac: an all-missing book is unknown, not 0.
+        book = {"book_open_risk_to_stop_frac": round(total, 6) if reads.get("ok") else None,
+                "n_rows": len(frames), "n_by_read": reads, "n_stop_at_or_above_price": n_above,
+                "n_held_without_stop_row": held_no_stop if ok else None,
+                "snapshot_read": snap["read"], "snapshot_age_min": snap.get("age_min"),
+                "stop_source": "position_stops", "price_source": "price_history_close",
+                "definition": "max(close - stop, 0) x snapshot qty / snapshot total_value",
+                # Separate terms, never folded into the capped total above.
+                "book_uncapped_weight_frac": round(sum(unc.values()), 6) if pv_ok else None,
+                "uncapped_weight_frac_by_cause": {k: round(v, 6) for k, v in unc.items()} if pv_ok else None,
+                "uncapped_tickers_by_cause": unc_tickers if pv_ok else None,
+                "n_uncapped_unpriced": n_unc_unpriced if pv_ok else None,
+                "uncapped_definition": "snapshot market_value / snapshot total_value for each held "
+                                       "long with no position_stops row (no_stop_row) or a row "
+                                       "without a usable stop price (no_stop_price)",
+                "book_open_risk_gap_p5_frac": round(gap_tot["p5"], 6) if gap_n["p5"] else None,
+                "book_open_risk_gap_p1_frac": round(gap_tot["p1"], 6) if gap_n["p1"] else None,
+                "n_gap_adjusted": dict(gap_n),
+                "gap_adjusted_definition": "per row max(close - stop, -gap x close, 0) x snapshot "
+                                           "qty / snapshot total_value, gap = the name's "
+                                           "book_gap_risk gap_p5_pct or gap_p1_pct from the "
+                                           "frame's bars (signed; suspect gaps kept, counted); "
+                                           "the book figure sums per-name tails, not a joint "
+                                           "percentile (book_gap_risk's replay is the joint one)",
+                "stop_coverage": "not_read: position_exit_frame reads no open orders, and "
+                                 "stop coverage needs a broker open-order read"}
+        for _t, _s, _b, frame in frames:
+            frame["open_risk_book"] = book
+    except Exception as e:
+        log.warning(f"open risk to stop record failed: {type(e).__name__}")
+        for _t, _s, _b, frame in frames:
+            try:
+                frame.setdefault("open_risk_book", {"read": f"error: {type(e).__name__}"})
+            except Exception:
+                pass
 
 
 def _stop_coverage(positions: dict | None, open_orders: list[dict] | None) -> dict:
@@ -7862,7 +8572,12 @@ def cache_live_vix():
     """Log-only input: fetch live ^VIX (get_intraday_vix) on this task's own
     thread and keep it in Redis (agents.analyst.VIX_LIVE_KEY, 15 min expiry)
     as {"vix", "at", "error"}; a non-finite or non-positive value is stored
-    as None with error non_finite. Never raises."""
+    as None with error non_finite. A failed fetch (any error) does not write
+    over a good value under 900 s old: that value is kept with its own "at",
+    plus "error" and "fetch_failed_at" (this failure's time), so one failed
+    fetch no longer blanks it (roadmap 04em #5). With no such value the
+    record is {"vix": None, ...} as before; the next good fetch writes a
+    clean record. Never raises."""
     import json
     import math
     from datetime import datetime, timezone
@@ -7880,15 +8595,26 @@ def cache_live_vix():
                 err = "none"
         except Exception as e:
             err = type(e).__name__
-        rec = {"vix": vix, "at": datetime.now(timezone.utc).isoformat(), "error": err}
+        now = datetime.now(timezone.utc)
+        rec = {"vix": vix, "at": now.isoformat(), "error": err}
         try:
             from ingestion import source_health
             source_health.note("yfinance_vix", source_health.ERROR if err else source_health.OK)
         except Exception:
             pass
-        redis.Redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0"),
-                             socket_timeout=2, socket_connect_timeout=2
-                             ).set(VIX_LIVE_KEY, json.dumps(rec), ex=900)
+        client = redis.Redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0"),
+                                      socket_timeout=2, socket_connect_timeout=2)
+        keep_s = 900
+        if err:
+            try:
+                prev = json.loads(client.get(VIX_LIVE_KEY))
+                pv = float(prev["vix"]) if prev.get("vix") is not None else None
+                age = (now - datetime.fromisoformat(prev["at"])).total_seconds()
+                if pv is not None and math.isfinite(pv) and pv > 0 and 0 <= age < keep_s:
+                    rec = {"vix": pv, "at": prev["at"], "error": err, "fetch_failed_at": rec["at"]}
+            except Exception:
+                pass                     # no key, or not a usable record: write this one
+        client.set(VIX_LIVE_KEY, json.dumps(rec), ex=keep_s)
         return rec
     except Exception as e:
         log.warning(f"cache_live_vix failed: {e}")
@@ -8561,9 +9287,18 @@ def _check_c6_bar_outcomes(today=None) -> int:
     verdict with horizons missing, missing_bars (some bars cached after the
     verdict, too few) or expired (none). One row per key (shadow_key
     <verdict key>:r<N> / :status, plus a Redis NX marker). The first failed
-    write stops the run. Reads the DB cache, plus yfinance corporate actions
+    write stops the run. A horizon whose bar close is NaN or infinite writes
+    one kind outcome row with status "nonfinite" (nonfinite true, close and
+    returns None) under <verdict key>:r<N>:nonfinite, and the :r<N> key stays
+    unspent, so a repaired bar logs the real row on a later run; at expiry
+    with such horizons the outcome_status is "nonfinite" (nonfinite_horizons
+    names them). A non-finite verdict-day close or raw (split-adjusted)
+    close is left None and listed in the row's nonfinite_fields; a
+    non-finite entry_ref_price counts as no_ref. No bar is dropped or
+    changed. Reads the DB cache, plus yfinance corporate actions
     (cached a day) for the rows it writes. Never raises."""
     try:
+        import math
         from datetime import datetime
         from zoneinfo import ZoneInfo
         import db
@@ -8621,15 +9356,19 @@ def _check_c6_bar_outcomes(today=None) -> int:
                     ref = 0.0
                 writes = []
                 have = []
+                nf_horizons = []
                 status = None
                 after = []
-                if ref <= 0:
+                if ref <= 0 or not math.isfinite(ref):
                     status = "no_ref"
                 else:
                     series = bars.get(ticker) or []
                     after = [b for b in series if b["date"] > et_date]
                     day0 = next((b for b in series if b["date"] == et_date), None)
                     c0 = float(day0["close"]) if day0 else None
+                    c0_nf = c0 is not None and not math.isfinite(c0)
+                    if c0_nf:
+                        c0 = None              # flagged on each row (nonfinite_fields)
                     by_date = {b["date"]: b for b in after}
                     sessions = _c6_sessions_after(et_date, max(_C6_OUTCOME_HORIZONS))
                     for n in _C6_OUTCOME_HORIZONS:
@@ -8638,12 +9377,34 @@ def _check_c6_bar_outcomes(today=None) -> int:
                             continue
                         missing = sum(1 for d in sessions[:n] if d not in by_date)
                         close = float(bar["close"])
+                        if not math.isfinite(close):
+                            if done is not None and f"{v['shadow_key']}:r{n}" in done:
+                                have.append(n)     # the real row is already written
+                                continue
+                            # Its own key, once; :r<N> stays unspent for a repaired bar.
+                            nf_horizons.append(n)
+                            writes.append((f"{v['shadow_key']}:r{n}:nonfinite",
+                                           f"c6 {v.get('action')} {n}-day return: non-finite close "
+                                           f"({bar['date']}; verdict {et_date})",
+                                           {**base, "kind": "outcome", "horizon_days": n,
+                                            "status": "nonfinite", "nonfinite": True,
+                                            "entry_ref_price": ref, "close": None,
+                                            "close_date": bar["date"], "return_pct": None,
+                                            "missing_sessions": missing, "bars_gap": missing > 0}))
+                            continue
                         ca = acts = None
                         if done is None or f"{v['shadow_key']}:r{n}" not in done:
                             ca = _c6_corporate_actions(ticker, r, actions_cache)
                         if ca is not None:
                             acts = [a for a in ca.get("events") or [] if et_date < a["date"] <= today]
                         split_adj = (ca or {}).get("raw_close", {}).get(bar["date"])
+                        nf_fields = ["verdict_day_close"] if c0_nf else []
+                        try:
+                            if split_adj is not None and not math.isfinite(float(split_adj)):
+                                split_adj = None
+                                nf_fields.append("close_split_adj")
+                        except (TypeError, ValueError):
+                            pass
                         unadj = None
                         if split_adj:
                             # Un-split: yfinance's Close divides by every split
@@ -8683,17 +9444,20 @@ def _check_c6_bar_outcomes(today=None) -> int:
                                         "close_unadjusted": (round(unadj, 6) if unadj else None),
                                         "return_pct_unadjusted": (round((unadj / ref - 1) * 100, 4)
                                                                   if unadj else None),
-                                        "corp_actions_fetched_at": (ca or {}).get("fetched_at")}))
+                                        "corp_actions_fetched_at": (ca or {}).get("fetched_at"),
+                                        "nonfinite": False,
+                                        **({"nonfinite_fields": nf_fields} if nf_fields else {})}))
                         have.append(n)
                     if len(have) == len(_C6_OUTCOME_HORIZONS):
                         status = "complete"
                     elif _c6_trading_days_after(et_date, today) >= _C6_OUTCOME_EXPIRE_DAYS:
-                        status = "missing_bars" if after else "expired"
+                        status = ("nonfinite" if nf_horizons else
+                                  "missing_bars" if after else "expired")
                 if status:
                     writes.append((f"{v['shadow_key']}:status",
                                    f"c6 {v.get('action')} outcome: {status} (verdict {et_date})",
                                    {**base, "kind": "outcome_status", "status": status,
-                                    "horizons_logged": have,
+                                    "horizons_logged": have, "nonfinite_horizons": nf_horizons,
                                     "bars_after_verdict": len(after) if ref > 0 else None}))
                 for key, msg, extra in writes:
                     res = write(key, ticker, msg, extra)
@@ -9633,8 +10397,8 @@ def _plan_compiled_hit_record(plan: dict, price, today, r, held: dict, now=None)
     the plan was made. A level's first-crossed time is kept in Redis
     (_PLAN_COMPILED_FIRST_KEY, PLAN_COMPILED_HIT_FIRST_TTL_S) and set only
     after the row is written, so a failed write is retried next tick. Only
-    plans with compiled levels (levels_source set; NULL for held_seed plans
-    and before 11-04). The row: env, plan_id, plan_source, levels_source,
+    plans with compiled levels (levels_source set; NULL before 11-04 and for
+    held_seed plans seeded before the 1135 load). The row: env, plan_id, plan_source, levels_source,
     held, price_source ("snapshot" for a held name, else None), newly_crossed
     and per level crossed / direction / first_crossed_at / pct_vs_level /
     reason; no price. Queues nothing, touches no PLAN_LEVEL_HIT field.
@@ -9711,7 +10475,7 @@ def watch_plan_levels():
         import market_data
         import stop_lock
         from agents.analyst import shadow_versions
-        from agents.plans import level_hits
+        from agents.plans import level_hits, plan_born_past_catalyst
         if not market_data.is_market_hours():
             return 0
         today = datetime.now(ZoneInfo("America/New_York")).date()
@@ -9757,6 +10521,9 @@ def watch_plan_levels():
                               + ("review queued" if queued else "would re-review"),
                               provenance={"plan_id": plan["id"], "kind": kind, "level": level,
                                           "price": price, "plan_source": plan.get("source"),
+                                          # Log-only (audit 2026-11-26 08:53 #4): the plan
+                                          # was written with its catalyst date already past.
+                                          "born_past_catalyst": plan_born_past_catalyst(plan),
                                           "review_queued": queued,
                                           "exited_since_plan": _plan_exited(plan, held),
                                           # From exit-basis: date kinds once per plan.
@@ -11319,6 +12086,28 @@ def _account_flat_gate() -> tuple[bool, str]:
 PARTIAL_STOP_SLIPPAGE_STAGE = "stop_slippage_partial"
 
 
+def _outside_rth_calendar(et) -> bool | None:
+    """Record only: the stop_slippage rows' outside_rth_calendar. True when
+    the ET time is outside NYSE regular hours by market_calendar: a weekend,
+    a full-day holiday, or 13:00 or later on an early close (else 09:30 to
+    16:00). outside_rth beside it is unchanged (weekday 09:30-16:00 only);
+    which one a reader uses is not chosen here. None when the time can't be
+    read or its year is past market_calendar.CALENDAR_LAST_YEAR (no holidays
+    are listed then). A table lookup, no I/O. Never raises."""
+    try:
+        from market_calendar import (CALENDAR_LAST_YEAR, EARLY_CLOSE, NYSE_EARLY_CLOSES,
+                                     NYSE_HOLIDAYS, RTH_CLOSE, RTH_OPEN)
+        day, t = et.date(), et.time()
+        if day.year > CALENDAR_LAST_YEAR:
+            return None
+        if et.weekday() >= 5 or day in NYSE_HOLIDAYS:
+            return True
+        close = EARLY_CLOSE if day in NYSE_EARLY_CLOSES else RTH_CLOSE
+        return not (RTH_OPEN <= t < close)
+    except Exception:
+        return None
+
+
 def _log_stop_slippage(ticker: str, stop_price, fill: dict | None, source: str,
                        stop_order_id=None, prev_close=None, trailing_active=None,
                        stop_method=None, stage: str = "stop_slippage", ident=None,
@@ -11387,11 +12176,13 @@ def _log_stop_slippage(ticker: str, stop_price, fill: dict | None, source: str,
         _ny = ZoneInfo("America/New_York")
         fill_time = fill.get("fill_time")
         outside_rth = at_open = None
+        outside_rth_calendar = None
         if isinstance(fill_time, datetime) and fill_time.tzinfo is not None:
             et = fill_time.astimezone(_ny)
             t = et.time()
             outside_rth = et.weekday() >= 5 or not (_time(9, 30) <= t < _time(16, 0))
             at_open = et.weekday() < 5 and _time(9, 30) <= t < _time(9, 35)
+            outside_rth_calendar = _outside_rth_calendar(et)
         else:
             fill_time = None
         if ident is None:
@@ -11486,6 +12277,9 @@ def _log_stop_slippage(ticker: str, stop_price, fill: dict | None, source: str,
              "shares": float(shares) if shares is not None else None,
              "fill_time": fill_time.isoformat() if fill_time else None,
              "outside_rth": outside_rth, "at_open": at_open,
+             # market_calendar's holidays and 13:00 early closes (outside_rth
+             # above is weekday 09:30-16:00 only); a record, read by no one yet.
+             "outside_rth_calendar": outside_rth_calendar,
              "prev_close": pc, "source": source,
              "fill_match": fill_match,
              "fill_order_ids": order_ids, "fill_is_stop_order": fill_is_stop,

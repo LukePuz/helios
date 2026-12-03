@@ -853,7 +853,7 @@ class TestReconcileUnconfirmedOrders:
         from unittest.mock import MagicMock
         _, place, _ = self._run_sell([MagicMock(symbol="CRWD", qty=20)],
                                      intent="PROFIT_TARGET", stop_price=181.0)
-        self.extra["taken"].assert_called_once_with("CRWD", 181.0)
+        self.extra["taken"].assert_called_once_with("CRWD", 181.0, connect_retry=False)
         # working-sell read (no cover check), then the no-loosen floor read before the cancel,
         # and the look after it (other clients' stops are netted, as on the queued path)
         assert self.extra["open_orders"].call_count == 3

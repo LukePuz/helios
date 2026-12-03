@@ -36,12 +36,14 @@ class FakeOrders:
         self.mocks: dict = {}                # mocks of the last _run_exit / _reconcile
         self.stops: dict = {}
         self.outcomes: dict = {}
+        self.stamps: list = []               # deferred stamps written: (order_id, complete)
         self._next = 1
 
     def log_order(self, ticker, side, order_type, qty, broker_order_id=None, limit_price=None,
                   stop_price=None, decision_price=None, approval_id=None, parent_order_id=None,
                   status="submitted", intent=None, perm_id=None, submitted_at=None,
-                  submit_price=None, reconcile_note=None, held_before_qty=None, written=None):
+                  submit_price=None, reconcile_note=None, held_before_qty=None, written=None,
+                  connect_retry=True):
         if written is not None:
             written["held_before_qty"] = False
         if self.fail_early_write and reconcile_note == AWAIT and not self.early_write_lands_anyway:
@@ -74,30 +76,47 @@ class FakeOrders:
 
     def update_order_fill(self, order_id, fill_price, filled_qty, status,
                           expect_filled_qty=None, filled_at=None, filled_at_source=None,
-                          fill_time_complete=None):
+                          fill_time_complete=None, connect_retry=True, stamp_out=None):
         r = self.rows[order_id]
         if expect_filled_qty is not None and (
                 r["status"] not in ("unconfirmed", "partial")
                 or abs((r["filled_qty"] or 0) - expect_filled_qty) >= 1e-4):
             return False
         r.update(fill_price=fill_price, filled_qty=filled_qty, status=status)
-        r["fill_time_complete"] = fill_time_complete   # db._stamp_order_fill_complete
+        if stamp_out is None:
+            r["fill_time_complete"] = fill_time_complete   # db._stamp_order_fill_complete
+        elif fill_time_complete is not None or expect_filled_qty is not None:
+            # db._write_order_fill with stamp_out: handed back, written later
+            stamp_out.update(order_id=order_id, complete=fill_time_complete,
+                             reset=expect_filled_qty is not None, filled_qty=filled_qty)
         self.events.append(f"order:{status}")
         if r["reconcile_note"] == AWAIT:
             r["reconcile_note"] = None
         return True
 
     def mark_submitted_order_fill(self, order_id, fill_price, filled_qty, status, filled_at=None,
-                                  filled_at_source=None, fill_time_complete=None):
+                                  filled_at_source=None, fill_time_complete=None,
+                                  connect_retry=True, stamp_out=None):
         """Same as the SQL: only while 'submitted'; rows updated."""
         r = self.rows[order_id]
         if r["status"] != "submitted":
             return 0
         if not self.update_order_fill(order_id, fill_price, filled_qty, status, filled_at=filled_at,
-                                      fill_time_complete=fill_time_complete):
+                                      fill_time_complete=fill_time_complete, stamp_out=stamp_out):
             return None
         r["reconcile_note"] = db.TRADE_PENDING_NOTE      # same write as the fill
         return 1
+
+    def write_deferred_fill_stamp(self, order_id, complete, filled_qty, reset=False):
+        """db.write_deferred_fill_stamp: a deferred stamp, the same write,
+        only while the row still records filled_qty (as the SQL guard)."""
+        if complete is None and not reset:
+            return
+        r = self.rows[order_id]
+        if abs((r["filled_qty"] or 0) - filled_qty) >= 1e-4:
+            return
+        r["fill_time_complete"] = complete
+        self.stamps.append((order_id, complete))
 
     def claim_trade_pending(self, order_id, note, expect_note=db.TRADE_PENDING_NOTE):
         r = self.rows.get(order_id)
@@ -109,7 +128,7 @@ class FakeOrders:
 
     def claim_and_log_trade(self, order_id, note, symbol, side, quantity, price, reason,
                             price_source=None, expect_note=db.TRADE_PENDING_NOTE,
-                            order_row_id=None):
+                            order_row_id=None, connect_retry=True):
         """The one transaction: claim (note must still be expect_note), then
         the trade row; all or nothing."""
         r = self.rows.get(order_id)
@@ -133,7 +152,8 @@ class FakeOrders:
 
     # position_stops and trade_outcomes, as far as these paths use them
     def upsert_position_stop(self, ticker, entry_price, stop_price, stop_method, bucket,
-                             conviction, trail_distance_pct=None, entry_price_source=None):
+                             conviction, trail_distance_pct=None, entry_price_source=None,
+                             connect_retry=True):
         self.events.append("stop_record")
         self.stops[ticker] = {"entry_price": float(entry_price), "stop_price": float(stop_price),
                               "entry_price_source": entry_price_source,
@@ -170,7 +190,7 @@ class FakeOrders:
             return True
         return False
 
-    def log_trade(self, **kw):
+    def log_trade(self, connect_retry=True, **kw):
         self.events.append("trade")
         self.trades.append({**kw, "timestamp": datetime.now(timezone.utc)})
         return True
@@ -238,7 +258,7 @@ class FakeOrders:
                  "find_awaiting_order_row",
                  "claim_trade_pending", "claim_and_log_trade", "order_reconcile_note",
                  "upsert_position_stop", "get_position_stop", "position_stop_written",
-                 "log_trade_outcome",
+                 "log_trade_outcome", "write_deferred_fill_stamp",
                  "get_stale_trade_pending_orders")
         return [patch(f"db.{n}", getattr(self, n)) for n in names]
 

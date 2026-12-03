@@ -192,33 +192,95 @@ def _option_page_skip(feed: str, ticker: str, title: str) -> bool:
 # poll ran, and a fetch failure is a debug line returning [], so a feed that
 # fails for every ticker looked like a quiet one. Per feed: tickers polled,
 # raw items read, items returned (unseen, in window, named), and failures
-# with the first error seen.
+# with the first error seen and a count by exception type.
 _FEED_STATS: dict[str, dict] = {}
 
 
 def _note_feed(feed: str, ticker: str, raw: int = 0, returned: int = 0, error=None) -> None:
     st = _FEED_STATS.setdefault(feed, {"tickers": 0, "raw": 0, "returned": 0,
-                                       "failed": 0, "first_error": None})
+                                       "failed": 0, "first_error": None, "by_type": {}})
     st["tickers"] += 1
     st["raw"] += raw
     st["returned"] += returned
     if error is not None:
         st["failed"] += 1
+        kind = type(error).__name__
+        st["by_type"][kind] = st["by_type"].get(kind, 0) + 1
         if st["first_error"] is None:
             st["first_error"] = f"{ticker}: {type(error).__name__}: {str(error)[:120]}"
+
+
+# Log-only, per poll (audit 2026-11-26 10:53 #4): wall time per feed (the
+# fetch call, from its start to its return, failures included) and its
+# slowest ticker, and the poll's slowest ticker over both feeds and the
+# sleeps between them, so a slow feed shows apart from feed-side lateness.
+# The fetches stay sequential; nothing reads these but the INFO line.
+_FEED_TIMES: dict[str, dict] = {}
+_POLL_TIMES: dict = {}
+_feed_clock = time.monotonic
+
+
+def _timed_fetch(feed: str, ticker: str, fetch, *args) -> list[dict]:
+    """fetch(*args), its wall time added to _FEED_TIMES[feed] (total, and
+    the slowest ticker). The timing never raises; the fetch's own result
+    and exceptions pass through unchanged."""
+    t0 = _feed_clock()
+    try:
+        return fetch(*args)
+    finally:
+        try:
+            dt = _feed_clock() - t0
+            ft = _FEED_TIMES.setdefault(feed, {"wall_s": 0.0, "max_s": None, "max_ticker": None})
+            ft["wall_s"] += dt
+            if ft["max_s"] is None or dt > ft["max_s"]:
+                ft["max_s"], ft["max_ticker"] = dt, ticker
+        except Exception as e:
+            log.debug(f"news feed timing failed: {e}")
+
+
+def _feed_timing(feed: str) -> str:
+    """The timing detail for a feed's part of the INFO line, or "" when
+    the feed has no timing this poll."""
+    ft = _FEED_TIMES.get(feed)
+    if not ft or ft.get("max_s") is None:
+        return ""
+    return f" wall {ft['wall_s']:.1f}s max {ft['max_s']:.1f}s {ft['max_ticker']}"
+
+
+def _poll_timing() -> str:
+    """The poll's part of the INFO line: the loop's wall time and its
+    slowest ticker (both feeds and the sleeps), or "" when not timed."""
+    pt = _POLL_TIMES
+    if pt.get("max_ticker_s") is None or pt.get("wall_s") is None:
+        return ""
+    return (f"; poll loop wall {pt['wall_s']:.1f}s, slowest ticker {pt['max_ticker']} "
+            f"{pt['max_ticker_s']:.1f}s")
+
+
+def _feed_failures(st: dict) -> str:
+    """The failure detail for a feed's part of the INFO line: the count by
+    exception type (most first) and the first error, or "" with none."""
+    if not st.get("failed"):
+        return ""
+    kinds = sorted((st.get("by_type") or {}).items(), key=lambda kv: (-kv[1], kv[0]))
+    return (f" (by type: {', '.join(f'{k} {n}' for k, n in kinds)}; "
+            f"first: {st.get('first_error')})")
 
 
 def _log_feed_stats() -> None:
     """One INFO line per poll with each feed's counts, and a WARNING when a
     feed failed for every ticker it polled, or read no items for any of them
     (yfinance answers a block with an empty list, not an error: professor
-    63v). Never raises."""
+    63v). A feed with any failure also shows its failures by exception type
+    and the first error on the INFO line (the per-ticker reasons are DEBUG).
+    Never raises."""
     try:
         if not _FEED_STATS:
             return
         parts = [f"{f} tickers {st['tickers']} raw {st['raw']} returned {st['returned']} "
-                 f"failed {st['failed']}" for f, st in sorted(_FEED_STATS.items())]
-        log.info(f"News feeds this poll (log-only): {'; '.join(parts)}")
+                 f"failed {st['failed']}{_feed_failures(st)}{_feed_timing(f)}"
+                 for f, st in sorted(_FEED_STATS.items())]
+        log.info(f"News feeds this poll (log-only): {'; '.join(parts)}{_poll_timing()}")
         for f, st in sorted(_FEED_STATS.items()):
             down = False
             if st["tickers"] and st["failed"] == st["tickers"]:
@@ -429,11 +491,22 @@ def poll_once() -> list[dict]:
     _CAP_HITS.clear()
     _AGED_OUT.clear()
     _FEED_STATS.clear()
+    _FEED_TIMES.clear()
+    _POLL_TIMES.clear()
+    loop_t0 = _feed_clock()
     for ticker in get_all_tickers():
-        fetched = _yfinance_news(ticker)
+        tick_t0 = _feed_clock()
+        fetched = _timed_fetch("yfinance", ticker, _yfinance_news, ticker)
         time.sleep(0.1)
-        fetched += _google_news_rss(ticker, companies.get(ticker, ""))
+        fetched += _timed_fetch("google_news", ticker, _google_news_rss, ticker,
+                                companies.get(ticker, ""))
         time.sleep(0.3)  # be polite to Google's unofficial RSS endpoint
+        try:
+            tick_s = _feed_clock() - tick_t0
+            if _POLL_TIMES.get("max_ticker_s") is None or tick_s > _POLL_TIMES["max_ticker_s"]:
+                _POLL_TIMES["max_ticker_s"], _POLL_TIMES["max_ticker"] = tick_s, ticker
+        except Exception as e:
+            log.debug(f"news poll timing failed: {e}")
         # Items are only marked seen after dispatch, so the same headline from
         # both feeds used to pass in one poll (TSLA analysed 3x on 10-26).
         for it in fetched:
@@ -461,6 +534,10 @@ def poll_once() -> list[dict]:
         log.info(f"News feed cap ({_FEED_CAP}) hit with every item unseen and in window, so more may "
                  f"have been cut (log-only, a lower bound): "
                  f"{dict(sorted((k, sorted(v)) for k, v in _CAP_HITS.items()))}")
+    try:
+        _POLL_TIMES["wall_s"] = _feed_clock() - loop_t0
+    except Exception as e:
+        log.debug(f"news poll timing failed: {e}")
     if _AGED_OUT:
         log.info(f"News age filter dropped {sum(_AGED_OUT.values())} unseen item(s) older than the "
                  f"window (log-only): {dict(sorted(_AGED_OUT.items()))}")

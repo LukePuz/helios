@@ -166,7 +166,8 @@ def test_decision_inputs_record_regime_row_and_implied_growth():
     assert rec["regime_used"] == {"label": "Risk-Off", "score": 36.0, "source": "gics_sector:XLK",
                                   "timestamp": "2026-10-29 13:31:18", "last_bar_date": "2026-10-29",
                                   "vix_regime": None, "vix_live": None, "vix_live_at": rec["regime_used"]["vix_live_at"],
-                                  "vix_gap": None, "vix_live_status": "no_cache"}
+                                  "vix_gap": None, "vix_live_status": "no_cache",
+                                  "regime_missing_inputs": "absent", "vix_gap_reason": "both_missing"}
     assert rec["implied_growth"]["implied_growth_rate"] == 0.18
     assert rec["implied_growth"]["as_of"] == "2026-10-28 22:00"
 

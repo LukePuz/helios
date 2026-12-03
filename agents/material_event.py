@@ -1,6 +1,6 @@
-"""Record only: deal, offering and guidance-withdrawal terms in a screened
-item's title, and a per-ticker deal record built from them and from the
-EDGAR filing's own form.
+"""Record only: deal, offering, guidance-withdrawal, management-change, legal
+and credit-rating terms in a screened item's title, and a per-ticker deal
+record built from the deal terms and from the EDGAR filing's own form.
 
 The own_ticker record (agents/own_ticker.py) flags a reject only when the
 screener's reason cites the watchlist, so a takeover headline rejected as
@@ -25,7 +25,38 @@ import re
 log = logging.getLogger(__name__)
 
 # (term, group, pattern), case-insensitive, matched against the title only.
-# group: "deal", "offering" or "guidance". "acquire" includes "acquisition".
+# group: "deal", "offering", "guidance", "management", "legal" or
+# "credit_rating". "acquire" includes "acquisition". Only the "deal" group
+# feeds the deal record (deal_item).
+# management (roadmap 04f8): words for an executive change. Bare role words
+# (CEO, CFO, COO, "chief ... officer") are left out: of the 638 11-09..11-25
+# screened titles the wider list matched, 558 matched a bare CEO, mostly a
+# mention, not a change. "CFO steps down" still matches through "steps
+# down". "names ... as" needs a role after the "as" ("names Jane Doe as
+# CFO"), so "brand names" and "names to watch as" don't match. "resigned
+# to" and "a departure from" match like any other use of the word.
+# legal (roadmap 04f9): a lawsuit, fraud claim, restatement, subpoena or
+# investigation. "alleged" and "allegation" are left out: of the 30
+# 11-09..11-25 screened titles only they matched, 27 were not a legal claim
+# against a company (an "alleged spy", affair or short-seller "allegations"). A
+# law-firm "investigation" notice matches like a regulator's.
+# credit_rating (audit 2026-11-26-0853 #5): a rating agency's CreditWatch,
+# rating cut or downgrade, credit warning, "credit negative" call, or outlook
+# moved to negative. The agency is S&P (not the S&P 500 or another index: no
+# digit after it), Standard & Poor's, Moody's or Fitch (not "Abercrombie &
+# Fitch"). "rating cut" needs a "rating(s)" word as well as the agency and the
+# cut, so "Futures Edge Lower ... S&P, Nasdaq" and "S&P Global lowers its
+# outlook" (the company's own guidance) don't match. Of the 13,682 distinct
+# screened titles from 11-09 to 11-26 09:08 ET, 6 match, all rating-agency
+# actions or warnings. A raised rating ("S&P Just Raised Its Credit Rating")
+# doesn't match.
+_RATING_AGENCY = (r"\b(?:S&P(?!\s*\d)|Standard\s*(?:&|and)\s*Poor['’]?s|Moody['’]?s|"
+                  r"(?<!&\s)(?<!&)(?<!\band\s)Fitch\b)")
+_RATING_ACT = r"(?:cut|cuts|cutting|downgrad(?:e|es|ed|ing)|lower(?:s|ed|ing)?|slash(?:es|ed|ing)?)"
+_ROLE_AFTER_AS = (r"(?:(?:its|the|a|an|new|interim|acting|permanent|incoming|next)\s+)*"
+                  r"(?:CEO|CFO|COO|CTO|president|chair(?:man|woman|person)?|chief|head|"
+                  r"officer|director|treasurer|controller|general\s+counsel|"
+                  r"(?:executive\s+|senior\s+)?vice\s+president|[ES]?VP)\b")
 TERMS = (
     ("acquire", "deal", r"\bacquir(?:e|es|ed|ing)\b|\bacquisitions?\b"),
     ("to buy", "deal", r"\bto\s+buy\b"),
@@ -37,6 +68,33 @@ TERMS = (
     ("offering", "offering", r"\bofferings?\b"),
     ("withdraws guidance", "guidance",
      r"\bwithdr(?:aw|aws|awn|awing|ew)\b(?:\s+\S+){0,3}?\s+guidance\b"),
+    ("steps down", "management", r"\bst(?:ep|eps|epped|epping)\s+down\b"),
+    ("resigns", "management", r"\bresign(?:s|ed|ing)?\b"),
+    ("resignation", "management", r"\bresignations?\b"),
+    ("departs", "management", r"\bdepart(?:s|ed|ing)?\b"),
+    ("departure", "management", r"\bdepartures?\b"),
+    ("appoints", "management", r"\bappoint(?:s|ing)?\b"),
+    ("appointed", "management", r"\bappointed\b"),
+    ("names as", "management", r"\bnam(?:es|ed)\s+(?:\S+\s+){1,4}?as\s+" + _ROLE_AFTER_AS),
+    ("reshuffle", "management", r"\bre-?shuffl(?:e|es|ed|ing)\b"),
+    ("leadership change", "management", r"\bleadership\s+changes?\b"),
+    ("sued", "legal", r"\bsued\b"),
+    ("sues", "legal", r"\bsu(?:es|ing)\b"),
+    ("lawsuit", "legal", r"\blaw-?suits?\b"),
+    ("fraud", "legal", r"\bfraud(?:s|ulent)?\b"),
+    ("accused", "legal", r"\baccused\b"),
+    ("accuses", "legal", r"\baccus(?:es|ing)\b"),
+    ("class action", "legal", r"\bclass[- ]actions?\b"),
+    ("restatement", "legal", r"\brestat(?:e|es|ed|ing|ement|ements)\b"),
+    ("subpoena", "legal", r"\bsubpoena(?:s|ed)?\b"),
+    ("investigation", "legal", r"\binvestigations?\b"),
+    ("whistleblower", "legal", r"\bwhistle-?blowers?\b"),
+    ("creditwatch", "credit_rating", r"\bcredit\s*watch\b"),
+    ("rating cut", "credit_rating",
+     r"(?=.*" + _RATING_AGENCY + r")(?=.*\bratings?\b)(?=.*\b" + _RATING_ACT + r"\b)"),
+    ("credit warning", "credit_rating", r"(?=.*" + _RATING_AGENCY + r")(?=.*\bcredit\s+warnings?\b)"),
+    ("credit negative", "credit_rating", r"(?=.*" + _RATING_AGENCY + r")(?=.*\bcredit[- ]negative\b)"),
+    ("outlook to negative", "credit_rating", r"\boutlook\b(?:\s+\S+){0,3}?\s+to\s+negative\b"),
 )
 TERMS_SHA = hashlib.sha256("\n".join("\t".join(t) for t in TERMS).encode()).hexdigest()[:12]
 _TERM_RES = tuple((name, group, re.compile(p, re.I)) for name, group, p in TERMS)

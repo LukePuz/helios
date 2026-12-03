@@ -181,7 +181,7 @@ def test_breakeven_restore_at_a_resting_trail_raises_the_record():
     ok, place, update, _, _, _ = _breakeven([[_stp(103.0)], []],
                                             [RuntimeError("down"), {"order_id": 6}])
     assert place.call_args_list[-1] == call("NVDA", 2.0, 103.0, market_price=110.0)
-    update.assert_called_once_with("NVDA", 103.0, 120.0, native_trail=False)
+    update.assert_called_once_with("NVDA", 103.0, 120.0, native_trail=False, strict=True)
 
 
 def test_breakeven_restore_at_the_record_leaves_the_record_alone():
@@ -231,7 +231,7 @@ def test_pt_restore_places_nothing_when_coverage_is_unreadable():
 def test_pt_restore_at_a_resting_trail_raises_the_record():
     place, update, _, _ = _pt_failed_sale([[_stp(103.0)], []])
     place.assert_called_once_with("NVDA", 100.0, 103.0, market_price=120.0)
-    update.assert_called_once_with("NVDA", 103.0, 125.0, native_trail=False)
+    update.assert_called_once_with("NVDA", 103.0, 125.0, native_trail=False, strict=True)
 
 
 def test_pt_restore_with_a_failing_write_is_not_unprotected():
@@ -548,7 +548,7 @@ def test_failed_ratchet_restore_at_a_higher_resting_stop_raises_the_record():
     broker, _, _, _, _, update = _ratchet([RuntimeError("rejected"), {"order_id": 5}],
                                           [[_stp(93.0, order_type="STP")], []], record=91.0)
     assert broker.place.call_args_list[-1] == call("NVDA", 7.0, 93.0, market_price=100.0)
-    update.assert_called_once_with("NVDA", 93.0, 100.0, native_trail=False)
+    update.assert_called_once_with("NVDA", 93.0, 100.0, native_trail=False, strict=True)
 
 
 def test_failed_ratchet_with_the_new_stop_resting_places_no_restore():

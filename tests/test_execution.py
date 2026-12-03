@@ -1544,7 +1544,7 @@ class TestStopRestoredAfterFailedSell:
              patch("alerts._send") as send:
             execution._restore_stop_after_failed_sell("NVDA")
         place.assert_called_once_with("NVDA", 3.0, 90.0)
-        set_id.assert_called_once_with("NVDA", 5)
+        set_id.assert_called_once_with("NVDA", 5, strict=True)
         send.assert_not_called()
 
     def test_alert_when_restore_fails(self):
@@ -2076,7 +2076,7 @@ def test_manual_orders_get_an_orders_row():
     r, log_order, fill = run({"order_id": 78, "fill_price": 100.0, "filled_qty": 2})
     assert r["success"] and log_order.call_args.kwargs["status"] == "submitted"
     fill.assert_called_once_with(5, 100.0, 2.0, "partial", filled_at=None, filled_at_source=None,
-                                 fill_time_complete=None)
+                                 fill_time_complete=None, connect_retry=False)
 
 
 def test_manual_buy_intent_says_open_when_nothing_held():
@@ -2210,7 +2210,7 @@ def test_manual_fill_without_a_price_still_marks_the_order_filled():
         rm_cls.return_value.calculate_stop.return_value = (92.0, "ATR")
         execution.execute_manual("ZZZ", "BUY", 2, "test")
     fill.assert_called_once_with(5, None, 2.0, "filled", filled_at=None, filled_at_source=None,
-                                 fill_time_complete=None)
+                                 fill_time_complete=None, connect_retry=False)
 
 
 def test_portfolio_updates_are_dropped_from_the_ib_async_log_but_order_status_is_kept():

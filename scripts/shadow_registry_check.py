@@ -33,7 +33,10 @@ Known ways a conditional stage reads "silent" when nothing is wrong:
     carries no risk_json key (it ships as "shadow");
   - a trigger row seconds old when this runs, before its record is written;
   - same_day_consensus counts approvals only, though it is also written on
-    the routing row: approvals are a lower bound for its trigger.
+    the routing row: approvals are a lower bound for its trigger;
+  - broker_sell_seen when reconcile booked the sell under its order id
+    before the watch saw it (the watch then skips it; batch_verify's
+    broker_sell_seen note lists such exits).
 
 "Records" is mechanical: a True bool, or a mode other than "off". A switch
 config lacks is "absent" (this clone predates the card), not recording; so
@@ -108,6 +111,22 @@ TRIGGERS_KEY = "__triggers__"   # fetch's {stage: [trigger row times]}
 _BUY_APPROVALS = (_APR, "action IN ('OPEN', 'ADD')")
 _ADD_APPROVALS = (_APR, "action = 'ADD'")
 _ADD_FILLS = (_ORD, "side = 'BUY' AND intent = 'ADD' AND status IN ('filled', 'partial')")
+# A BUY fill reconcile booked late (tasks._book_late_fill's trade row,
+# _late_fill_reason). A trade_pending row whose stop work was already done
+# ("the trade row failed") is booked without _book_late_fill, so it is left out.
+_LATE_BUY_FILLS_COND = ("side = 'BUY' AND reason LIKE '%%Late-fill reconciled (%%' "
+                        "AND reason NOT LIKE '%%(filled within the wait, the trade row failed)'")
+_LATE_BUY_FILLS = (_TRD, _LATE_BUY_FILLS_COND)
+# Of those, an OPEN's with a stored held count (tasks._late_fill_held_decide
+# writes no row when orders.held_before_qty is NULL).
+_LATE_OPEN_HELD_FILLS = (_TRD, _LATE_BUY_FILLS_COND + " AND order_row_id IN (SELECT id FROM orders "
+                               "WHERE intent = 'OPEN' AND held_before_qty IS NOT NULL)")
+# A SELL the bot did not place, booked by reconcile (tasks.py's untracked
+# exit and partial-exit trade rows). Stops aren't in recorded_sell_order_ids,
+# so a stop fill is one: the broker sell watch records it before this row.
+_UNPLACED_SELLS = (_TRD, "side = 'SELL' AND (reason LIKE 'Reconciled exit — position closed at the "
+                         "broker with no bot-initiated sell%%' OR reason LIKE 'Partial exit: a SELL "
+                         "the bot did not place%%')")
 
 
 def _stage(cond: str) -> tuple[str, str]:
@@ -116,6 +135,23 @@ def _stage(cond: str) -> tuple[str, str]:
 
 def _risk(key: str) -> tuple[str, str]:
     return (_APR, f"risk_json ? '{key}'")
+
+
+def _et_session_sql(ts: str) -> str:
+    """SQL that is true when ts (an ET timestamp expression) falls in an NYSE
+    session as market_data.is_market_hours reads market_calendar: a weekday
+    that is not a full-day holiday, 09:30 to 16:00, or to 13:00 on an early
+    close, both ends included. Past CALENDAR_LAST_YEAR no holiday is listed."""
+    from market_calendar import NYSE_EARLY_CLOSES, NYSE_HOLIDAYS
+    hol = ", ".join(f"'{d.isoformat()}'" for d in sorted(NYSE_HOLIDAYS))
+    early = ", ".join(f"'{d.isoformat()}'" for d in sorted(NYSE_EARLY_CLOSES))
+    return (f"extract(isodow from {ts}) < 6 AND ({ts})::date NOT IN ({hol}) "
+            f"AND ({ts})::time BETWEEN '09:30' AND "
+            f"(CASE WHEN ({ts})::date IN ({early}) THEN '13:00' ELSE '16:00' END)::time")
+
+
+_BRIEF_BUILT_ET = ("(provenance->'trigger'->>'brief_built_at')::timestamptz "
+                   "AT TIME ZONE 'America/New_York'")
 
 
 # One entry per record named on a registry card, in the registry's order.
@@ -157,15 +193,19 @@ STAGES = (
     {"stage": "add_lot_r", "card": "per-lot R at an ADD's stop",
      "switch": "ADD_LOT_R_SHADOW_ENABLED", "expect_rows": "conditional",
      "trigger": _ADD_FILLS, "sources": (_stage("add_lot_r"),)},
+    # Written only when a stop level is at or above the market price or no
+    # price is usable (risk_manager._stop_guard_row): its writer runs on
+    # every stop placement, so a placement trigger would read every normal
+    # one as silent. An alarm, as in batch_verify.ALARM_STAGES.
     {"stage": "stop_above_market_guard", "card": "above-market stop guard",
-     "switch": "STOP_GUARD_MODE", "expect_rows": "conditional",
+     "switch": "STOP_GUARD_MODE", "expect_rows": "alarm",
      "sources": (_stage("stop_above_market_guard"),)},
     {"stage": "late_fill_expect", "card": "late BUY fill: wait for the cache",
      "switch": "LATE_FILL_EXPECT_MODE", "expect_rows": "conditional",
-     "sources": (_stage("late_fill_expect"),)},
+     "trigger": _LATE_BUY_FILLS, "sources": (_stage("late_fill_expect"),)},
     {"stage": "late_fill_held_before", "card": "late fill of an OPEN on a held ticker",
      "switch": "LATE_FILL_HELD_BEFORE_MODE", "expect_rows": "conditional",
-     "sources": (_stage("late_fill_held_before"),)},
+     "trigger": _LATE_OPEN_HELD_FILLS, "sources": (_stage("late_fill_held_before"),)},
     {"stage": "entry_basis", "card": "ADD entry basis vs the bot's fills",
      "switch": "ENTRY_BASIS_RECORD_ENABLED", "expect_rows": "conditional",
      "trigger": _ADD_FILLS, "sources": (_stage("entry_basis"),)},
@@ -178,12 +218,61 @@ STAGES = (
     {"stage": "book_deployment", "card": "book deployment vs the cash target",
      "switch": "BOOK_DEPLOYMENT_RECORD_ENABLED", "expect_rows": "conditional",
      "trigger": _stage("position_exit_frame"), "sources": (_stage("book_deployment"),)},
+    # On every position_exit_frame row (tasks._add_open_risk_to_stop); the
+    # trigger is those rows, so silent means frame rows without the key.
+    {"stage": "open_risk_to_stop", "card": "open risk to the stop on the exit frame",
+     "switch": "OPEN_RISK_TO_STOP_RECORD_ENABLED", "expect_rows": "conditional",
+     "trigger": _stage("position_exit_frame"),
+     "sources": ((_ACT, "stage = 'position_exit_frame' AND extra_json ? 'open_risk_book'"),)},
+    # On every position_exit_frame row (tasks._exit_frame_plan_keys); the
+    # trigger is those rows, so silent means frame rows without the key.
+    {"stage": "exit_frame_plan", "card": "plan keys: the active plan on the exit frame, and REVISE fills",
+     "switch": "PLAN_KEYS_RECORD_ENABLED", "expect_rows": "conditional",
+     "trigger": _stage("position_exit_frame"),
+     "sources": ((_ACT, "stage = 'position_exit_frame' AND extra_json ? 'plan_read'"),)},
+    # On every position_exit_frame row (tasks._near_stop_record); the
+    # trigger is those rows, so silent means frame rows without the record
+    # (a failed record stores near_stop null, which doesn't count).
+    {"stage": "near_stop", "card": "price distance above the stop in percent and ATRs",
+     "switch": "NEAR_STOP_RECORD_ENABLED", "expect_rows": "conditional",
+     "trigger": _stage("position_exit_frame"),
+     "sources": ((_ACT, "stage = 'position_exit_frame' AND jsonb_typeof(extra_json->'near_stop') = 'object'"),)},
+    # On every routed OPEN/ADD approval's correlation_cut
+    # (crew._correlation_pairs_keys; pairs_basis is there on every path).
+    {"stage": "correlation_pairs", "card": "correlation pairs checked and skipped",
+     "switch": "CORRELATION_PAIRS_RECORD_ENABLED", "expect_rows": "conditional",
+     "trigger": _BUY_APPROVALS,
+     "sources": ((_APR, "risk_json->'correlation_cut' ? 'pairs_basis'"),)},
+    # agents/plans.py's rung-edge record, three places. compile_plan's
+    # output on every routed OPEN/ADD approval's plan_compiled (crew
+    # _compiled_plan; rung_count is there on every compiled path).
+    {"stage": "plan_edge_compiled", "card": "plan rung edges: compiled plan",
+     "switch": "PLAN_EDGE_RECORD_ENABLED", "expect_rows": "conditional",
+     "trigger": _BUY_APPROVALS,
+     "sources": ((_APR, "risk_json->'plan_compiled' ? 'rung_count'"),)},
+    # On the plan observation of an OPEN/ADD judged against an active plan;
+    # the trigger is the sibling key classify writes on those verdicts.
+    {"stage": "plan_add_trigger_now", "card": "plan rung edges: add trigger at the verdict's price",
+     "switch": "PLAN_EDGE_RECORD_ENABLED", "expect_rows": "conditional",
+     "trigger": (_SIG, "provenance->'plan' ? 'price_vs_add_trigger_pct'"),
+     "sources": ((_SIG, "provenance->'plan' ? 'add_trigger_now_status'"),)},
+    # On the plan observation of a verdict that writes a plan.
+    {"stage": "plan_ladder_snapshot", "card": "plan rung edges: ladder snapshot",
+     "switch": "PLAN_EDGE_RECORD_ENABLED", "expect_rows": "conditional",
+     "trigger": (_SIG, "provenance->'plan'->>'relation' IN ('NEW_PLAN', 'SEEDED', 'REVISE')"),
+     "sources": ((_SIG, "provenance->'plan' ? 'ladder_snapshot_status'"),)},
+    # A held name's non-buy verdict that would have revised its plan.
+    {"stage": "plan_amendment", "card": "plan amendment a non-OPEN/ADD verdict would make",
+     "switch": "PLAN_AMENDMENT_RECORD_ENABLED", "expect_rows": "conditional",
+     "trigger": (_SIG, "provenance->'plan'->>'would_revise' = 'true' "
+                       "AND provenance->'plan'->>'verdict_dir' <> 'buy'"),
+     "sources": ((_SIG, "provenance->'plan' ? 'amendment'"),)},
     {"stage": "feed_health", "card": "ingestion feed health",
      "switch": "FEED_HEALTH_ENABLED", "expect_rows": "always",
      "sources": (_stage("feed_health"),)},
     {"stage": "broker_sell_seen", "card": "broker sells the bot did not place",
      "switch": "BROKER_SELL_WATCH_ENABLED", "expect_rows": "conditional",
-     "sources": (_stage("broker_sell_seen"),)},
+     "trigger": _UNPLACED_SELLS, "sources": (_stage("broker_sell_seen"),)},
     {"stage": "hwm_guard", "card": "unusable high-water mark",
      "switch": "HWM_GUARD_MODE", "expect_rows": "alarm", "sources": (_stage("hwm_guard"),)},
     {"stage": "risk_subcheck_fail", "card": "concentration sub-check failures",
@@ -231,12 +320,27 @@ STAGES = (
      "switch": None, "writer": ("agents/analyst.py", '"source_mix"'),
      "expect_rows": "conditional", "trigger": (_SIG, "decision ? 'model_output'"),
      "sources": ((_SIG, "decision ? 'source_mix'"),)},
-    # Written by a side thread after each event/scan verdict, so a verdict
-    # seconds old reads silent until its row lands.
+    # On every verdict's regime_used (agents/analyst.py _regime_inputs_record);
+    # the trigger is the rows with regime_used, so silent means rows without it.
+    {"stage": "regime_inputs", "card": "regime inputs unavailable and the vix_gap reason",
+     "switch": None, "writer": ("agents/analyst.py", '"vix_gap_reason"'),
+     "expect_rows": "conditional", "trigger": (_SIG, "provenance ? 'regime_used'"),
+     "sources": ((_SIG, "provenance->'regime_used' ? 'vix_gap_reason'"),)},
+    # On a held name's analyst verdict (agents/analyst.py _held_udr_record),
+    # written in the same block as tighten_sizing_shadow; the trigger is
+    # those verdicts, so silent means held verdicts without the key.
+    {"stage": "held_udr", "card": "held verdict: UDR at entry vs now",
+     "switch": None, "writer": ("agents/analyst.py", '"held_udr"'),
+     "expect_rows": "conditional", "trigger": (_SIG, "provenance ? 'tighten_sizing_shadow'"),
+     "sources": ((_SIG, "provenance ? 'held_udr'"),)},
+    # Written by a side thread after each verdict on config.NEWS_TIMELINE_PATHS
+    # (event, scan and the three held-review paths), so a verdict seconds old
+    # reads silent until its row lands.
     {"stage": "news_timeline", "card": "ticker news timeline (last 7 days)",
      "switch": "NEWS_TIMELINE_RECORD_ENABLED", "expect_rows": "conditional",
      "trigger": (_SIG, "decision ? 'model_output' "
-                       "AND provenance->'trigger'->>'path' IN ('event', 'daily_scan')"),
+                       "AND provenance->'trigger'->>'path' IN ('event', 'daily_scan', "
+                       "'scheduled_review', 'earnings_review', 'plan_level_review')"),
      "sources": (_stage("news_timeline"),)},
     # On the plan observation (signals provenance.plan) of a verdict that
     # writes a NEW_PLAN or SEEDED plan; the trigger is those verdicts.
@@ -244,6 +348,21 @@ STAGES = (
      "switch": "PLAN_RESEED_RECORD_ENABLED", "expect_rows": "conditional",
      "trigger": (_SIG, "provenance->'plan'->>'relation' IN ('NEW_PLAN', 'SEEDED')"),
      "sources": ((_SIG, "provenance->'plan' ? 'reseed'"),)},
+    # On the plan observation of a REVISE verdict (agents/plans.py
+    # _revise_execution_record); the trigger is those verdicts.
+    {"stage": "plan_revise_fill", "card": "plan keys: the active plan on the exit frame, and REVISE fills",
+     "switch": "PLAN_KEYS_RECORD_ENABLED", "expect_rows": "conditional",
+     "trigger": (_SIG, "provenance->'plan'->>'relation' = 'REVISE'"),
+     "sources": ((_SIG, "provenance->'plan' ? 'revise_fill_check'"),)},
+    # On the plan observation of a held event verdict (agents/analyst.py, from
+    # agents/adverse_vs_plan.py); the trigger is those verdicts, so silent
+    # means held event verdicts without the key.
+    {"stage": "adverse_vs_plan", "card": "held event verdict beside the plan's primary risk (resolution-catalyst flag)",
+     "switch": None, "writer": ("agents/analyst.py", '"adverse_vs_plan"'),
+     "expect_rows": "conditional",
+     "trigger": (_SIG, "provenance->'trigger'->>'path' = 'event' "
+                       "AND provenance->'plan'->>'held' = 'true'"),
+     "sources": ((_SIG, "provenance->'plan' ? 'adverse_vs_plan'"),)},
     # On the provenance of every SCREENED_OUT row that has one (crew.py, from
     # agents/own_ticker.py); the trigger is those rows.
     {"stage": "own_ticker_rejected", "card": "own-ticker new fact screened out on other names",
@@ -254,16 +373,48 @@ STAGES = (
     # On the provenance of every SCREENED_OUT row that has one (crew.py, from
     # agents/material_event.py); the trigger is those rows. The deal record
     # it feeds is a system_state key (deal_state_<env>), not counted here.
-    {"stage": "material_event_terms", "card": "deal / offering / guidance terms in a screened-out title",
+    {"stage": "material_event_terms", "card": "deal / offering / guidance / management / legal / credit-rating terms in a screened-out title",
      "switch": None, "writer": ("agents/material_event.py", '"material_event_terms"'),
      "expect_rows": "conditional",
      "trigger": (_SIG, "signal = 'SCREENED_OUT' AND provenance IS NOT NULL"),
      "sources": ((_SIG, "provenance ? 'material_event_terms'"),)},
+    # Beside fallback_reason on a SCREENED_OUT row the keyword fallback
+    # judged (agents/screener.py); the trigger is those rows. A screened-in
+    # fallback item carries it as trigger.screener_fallback_cause instead.
+    {"stage": "screen_fallback_cause", "card": "why a screen fell back to keywords (7B timeout, refused, bad reply)",
+     "switch": None, "writer": ("agents/screener.py", '"fallback_cause"'),
+     "expect_rows": "conditional",
+     "trigger": (_SIG, "signal = 'SCREENED_OUT' AND provenance ? 'fallback_reason'"),
+     "sources": ((_SIG, "provenance ? 'fallback_cause'"),)},
+    # On the provenance of every screen with one (agents/screener.py, from
+    # agents/filing_lag.py): SCREENED_IN and SCREENED_OUT rows, tagged
+    # false on most.
+    {"stage": "filing_lag_tag", "card": "13F / holdings / insider-trade title beside new_fact",
+     "switch": None, "writer": ("agents/screener.py", '"filing_lag_tag"'),
+     "expect_rows": "always",
+     "sources": ((_SIG, "provenance ? 'filing_lag_tag'"),)},
+    # On the decision of every SCREENED_IN and SCREENED_OUT row (agents/crew.py:
+    # published_at_fields): the feed's published_at as given, with its status
+    # ("absent" on sources that don't set it).
+    {"stage": "screen_published_at", "card": "the item's feed published_at on each screen row",
+     "switch": None, "writer": ("agents/crew.py", '"published_at_status"'),
+     "expect_rows": "always",
+     "sources": ((_SIG, "decision ? 'published_at_status'"),)},
+    # On the trigger of every event verdict (agents/crew.py:
+    # _price_predates_event_record, beside row 9's derived stale flag; the
+    # hours are None when either time is unknown), as story_dedup is.
+    {"stage": "price_predates_event", "card": "brief price time vs the item's time (hours)",
+     "switch": None, "writer": ("agents/crew.py", '"price_predates_event_h"'),
+     "expect_rows": "always",
+     "sources": ((_SIG, "provenance->'trigger' ? 'price_predates_event_h'"),)},
     # Only events whose ticker has a held related symbol write a row, so no
     # trigger is named: 0 rows reads "no trigger yet".
     {"stage": "target_anchor", "card": "bull target vs the brief's targets",
      "switch": "TARGET_ANCHOR_RECORD_ENABLED", "expect_rows": "always",
      "sources": ((_SIG, "decision ? 'target_anchor'"),)},
+    {"stage": "downside_anchor", "card": "downside vs the brief's support / stop / 52-week low",
+     "switch": "DOWNSIDE_ANCHOR_RECORD_ENABLED", "expect_rows": "always",
+     "sources": ((_SIG, "decision ? 'downside_anchor'"),)},
     {"stage": "read_through", "card": "read-through to held names",
      "switch": "READ_THROUGH_RECORD_ENABLED", "expect_rows": "conditional",
      "sources": (_stage("read_through"),)},
@@ -284,6 +435,10 @@ STAGES = (
     {"stage": "story_dedup_event_cluster", "card": "event cluster of event verdicts",
      "switch": "STORY_DEDUP_SHADOW_ENABLED", "expect_rows": "always",
      "sources": ((_SIG, "provenance->'trigger'->'story_dedup' ? 'event_cluster'"),)},
+    # Beside it in the same record on every event verdict (its own version).
+    {"stage": "story_dedup_overlap_cluster", "card": "overlap cluster of event verdicts",
+     "switch": "STORY_DEDUP_SHADOW_ENABLED", "expect_rows": "always",
+     "sources": ((_SIG, "provenance->'trigger'->'story_dedup' ? 'overlap_cluster'"),)},
     # One row per daily scan pass (09:35 ET, Mon-Fri), after its enqueue.
     {"stage": "scan_tier_funnel", "card": "daily scan funnel by watchlist tier",
      "switch": "SCAN_TIER_FUNNEL_RECORD_ENABLED", "expect_rows": "always",
@@ -329,6 +484,65 @@ STAGES = (
                        "OR (signal = 'SCREENED_OUT' AND "
                        "provenance->'would_pass_held_negative'->>'override_skipped' = 'cooldown')"),
      "sources": ((_SIG, "jsonb_typeof(provenance->'held_override_ticker') = 'object'"),)},
+    # On every 72B verdict row (signals decision) while the switch is on,
+    # whatever the action (agents/crew.py:_gate_route_record).
+    {"stage": "gate_route", "card": "would the live buy gates block this name (gate-aware routing)",
+     "switch": "GATE_ROUTE_SHADOW_ENABLED", "expect_rows": "always",
+     "sources": ((_SIG, "jsonb_typeof(decision->'gate_route') = 'object'"),)},
+    # On a held name's SCREENED_OUT row that the override didn't fire on
+    # (agents/screener.py:_wider_tone_record); null on every other screener
+    # row. The trigger is those rows. The live tone lists it widens
+    # (title_tone, TONE_SHA) route the held-negative override, so a change to
+    # them changes which held items reach the analyst: sample-affecting.
+    {"stage": "tone_wider", "card": "held-override with wider tone words (record only; the live "
+                                    "tone lists, TONE_SHA, are sample-affecting)",
+     "switch": "TONE_WIDER_SHADOW_ENABLED", "expect_rows": "conditional",
+     "trigger": (_SIG, "signal = 'SCREENED_OUT' AND provenance->>'held' = 'true'"),
+     "sources": ((_SIG, "jsonb_typeof(provenance->'would_override_wider_tone') = 'object'"),)},
+    # On a held name's 72B verdict row (agents/stale_catalyst.py); a held
+    # review (decision.held_review) always is one, so those rows trigger it.
+    {"stage": "stale_catalyst_streak", "card": "held position's run of stale-catalyst verdicts",
+     "switch": "STALE_CATALYST_STREAK_ENABLED", "expect_rows": "conditional",
+     "trigger": (_SIG, "decision ? 'model_output' AND decision->>'held_review' = 'true'"),
+     "sources": ((_SIG, "jsonb_typeof(decision->'stale_catalyst_streak') = 'object'"),)},
+    # On every screener row with a title while the switch is on
+    # (agents/title_xticker.py); screens run every session.
+    {"stage": "title_xticker", "card": "same title screened for another ticker (record only)",
+     "switch": "TITLE_XTICKER_SHADOW_ENABLED", "expect_rows": "always",
+     "sources": ((_SIG, "jsonb_typeof(provenance->'title_xticker') = 'object'"),)},
+    # One activity row per event verdict whose brief price was the latest
+    # quote's stale daily-bar fallback in regular hours (queued by
+    # agents/crew.py:_brief_yahoo_queue, written by tasks.
+    # brief_price_yahoo_shadow on ops). The trigger is those verdicts, by the
+    # brief build time in ET, in an NYSE session as the writer's
+    # is_market_hours reads it (market_calendar: no holidays; 13:00 on an
+    # early close), so a holiday or early-afternoon brief is not a trigger.
+    {"stage": "brief_price_yahoo", "card": "Yahoo 1-minute bar beside a stale brief price",
+     "switch": "BRIEF_PRICE_YAHOO_SHADOW_ENABLED", "expect_rows": "conditional",
+     "trigger": (_SIG, "provenance->'trigger'->>'brief_price_quote_source' = 'daily_fallback' "
+                       "AND provenance->'trigger'->>'brief_price_is_stale' = 'true' "
+                       "AND " + _et_session_sql(_BRIEF_BUILT_ET)),
+     "sources": (_stage("brief_price_yahoo"),)},
+    # At execute_approved's drift step (execution.py:_stale_sizing_drift_shadow),
+    # a BUY sized on a stale, daily-bar or unknown-source price that passed the
+    # guard. No trigger named: most such approvals stop earlier (the stale-quote
+    # re-checks, a drift abort), so an approval with no row is not "silent".
+    {"stage": "stale_sizing_drift", "card": "buy sized on a stale price that passed the drift guard",
+     "switch": "STALE_SIZING_DRIFT_SHADOW_ENABLED", "expect_rows": "conditional",
+     "sources": (_stage("stale_sizing_drift"),)},
+    # One row per stale_sizing_drift row (published by execute_approved's
+    # finally after the order, written by tasks.stale_sizing_yahoo_shadow on
+    # ops), so those rows are its trigger. A task not started within its
+    # 10 min expiry, or cut by its time limit before the write, leaves a
+    # trigger with no row.
+    {"stage": "stale_sizing_yahoo", "card": "Yahoo 1-minute bar beside a stale-sized buy",
+     "switch": "STALE_SIZING_DRIFT_SHADOW_ENABLED", "expect_rows": "conditional",
+     "trigger": _stage("stale_sizing_drift"), "sources": (_stage("stale_sizing_yahoo"),)},
+    # One row per earnings calendar refresh (tasks.refresh_earnings_calendar,
+    # weekdays 08:00 ET; ingestion/earnings_calendar.py:_record_earnings_checks).
+    {"stage": "earnings_calendar_check", "card": "earnings calendar: checked per ticker, and the result",
+     "switch": "EARNINGS_CHECK_RECORD_ENABLED", "expect_rows": "always",
+     "sources": (_stage("earnings_calendar_check"),)},
 )
 
 

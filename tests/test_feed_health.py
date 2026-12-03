@@ -250,14 +250,15 @@ def test_brief_price_record_ages_from_the_source_time():
                                  (BAR + timedelta(minutes=3, seconds=4)).isoformat())
     assert r == {"brief_price_source": "latest_quote", "brief_price_as_of": BAR.isoformat(),
                  "brief_price_age_s": 184.0, "brief_price_is_stale": True,
-                 "brief_price_quote_source": None}
+                 "brief_price_quote_source": None, "brief_price_quote_age_s": 184.0}
     # A naive session_quote time is ET, as market_data reads that source's bars.
     naive = crew._brief_price_record({"source": "session_quote",
                                       "as_of": datetime(2026, 11, 20, 8, 0)}, BAR.isoformat())
     assert naive["brief_price_as_of"] == BAR.isoformat() and naive["brief_price_age_s"] == 0.0
     assert crew._brief_price_record(None, None) == {
         "brief_price_source": None, "brief_price_as_of": None, "brief_price_age_s": None,
-        "brief_price_is_stale": None, "brief_price_quote_source": None}
+        "brief_price_is_stale": None, "brief_price_quote_source": None,
+        "brief_price_quote_age_s": None}
     assert crew._brief_price_record({"as_of": "not a time"}, "x")["brief_price_age_s"] is None
 
 

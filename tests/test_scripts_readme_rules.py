@@ -19,6 +19,12 @@ AGENTS_IMPORT_EXEMPT = {
     # batch-1129 (branch predates this guard): imports agents.story_dedup only,
     # whose module imports are stdlib (agents/__init__.py is empty).
     "story_cluster_readout.py",
+    # Stack 1130-1136 (built before this guard, live from 2026-12-03):
+    # stale_catalyst_readout and screen_new_fact_readout import pure-stdlib
+    # agents modules; stale_earnings_readout imports agents.screener inside a
+    # function (that module calls load_dotenv), so it runs, like every db
+    # readout, from the live clone with env -C.
+    "screen_new_fact_readout.py", "stale_catalyst_readout.py", "stale_earnings_readout.py",
 }
 # DB readouts with no pooler-port (6543) check. Existing, not yet reworked.
 PORT_CHECK_EXEMPT: set[str] = set()   # shadow_readout.py fixed 2026-11-30

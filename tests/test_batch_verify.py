@@ -264,11 +264,12 @@ def test_run_checks_and_readout_cover_every_record():
                      "book_heat", "recheck_contradiction", "same_day_consensus", "add_loser_gate", "held_trend", "held_exit_candidates", "add_lot_r",
                      "broker_sell_seen", "entry_gate_split_fail_open", "price_cache_rescale",
                      "price_cache_scale_gap", "price_cache_rescale_failed", "add_stop_qty",
-                     "add_stale_record", "stop_above_market_guard", "add_loser_gate_shadow",
+                     "add_stale_record", "add_loser_gate_shadow",
                      "plan_compiled_hit", "pt_stop_qty", "late_fill_expect",
                      "late_fill_held_before", "entry_basis", "entry_ref_age",
                      "stop_slippage_partial", "book_gap_risk", "book_deployment", "order_quote", "verdict_vote_shadow",
-                     "risk_subcheck_fail", "hwm_guard", "fundamentals_changes", "dcf_branch", "feed_health",
+                     "risk_subcheck_fail", "hwm_guard", "stop_above_market_guard",
+                     "fundamentals_changes", "dcf_branch", "feed_health",
                      "scan_tier_funnel", "source_yield",
                      "earnings_event_record", "read_through", "earnings_claim", "catalyst_kind",
                      "target_anchor", "news_timeline", "plan_ledger_record", "own_ticker_rejected",
@@ -303,8 +304,6 @@ _NEW_ROWS = {
     "add_stop_qty": dict(source="broker", broker_read="ok", used_qty=2.0, undersize_flags=[]),
     "add_stale_record": dict(record="rewritten_at_new_stop", new_stop_vs_prior_stop_pct=-1.2,
                              reclassified_open=False),
-    "stop_above_market_guard": dict(mode="shadow", path="add_merge",
-                                    outcome="would_placed_below_market", resting_read="ok"),
     "add_loser_gate_shadow": dict(add_loser_gate={"mode": "shadow", "avg_cost_read": "ok",
                                                   "would_block": False, "blocked": False},
                                   path="deferred_retry", approval_id=7),
@@ -363,7 +362,6 @@ def test_added_activity_stages_ok_and_warn_when_absent():
     for st in _NEW_ROWS:
         assert checks[st]["status"] == "OK" and checks[st]["rows"] == 1, st
     assert checks["late_fill_expect"]["reads"]["would_defer"] == {"true": 1}
-    assert checks["stop_above_market_guard"]["reads"]["mode"] == {"shadow": 1}
     empty = _by(bv.check_activity([], "live", _MODES))
     assert all(empty[st]["status"] == "WARN" for st in _NEW_ROWS)
     assert "lands with" in " ".join(empty["pt_stop_qty"]["notes"])
@@ -378,7 +376,7 @@ def test_added_activity_stage_missing_key_fails(stage):
     assert c["status"] == "FAIL" and c["missing"] == [1]
 
 
-@pytest.mark.parametrize("stage", list(bv.MODED_STAGES))
+@pytest.mark.parametrize("stage", [s for s in bv.MODED_STAGES if s in bv.ACTIVITY_STAGES])
 def test_row_in_another_mode_than_config_fails(stage):
     row = _act(1, stage, **{**_NEW_ROWS[stage], "mode": "enforce"})
     c = _by(bv.check_activity([row], "live", _MODES))[stage]
@@ -484,6 +482,48 @@ def test_config_modes(monkeypatch):
     assert modes["stop_above_market_guard"] == "shadow"
     assert modes["late_fill_held_before"] is None            # not in this clone: not checked
     assert loser == "shadow"                                  # crew reads a typo as shadow
+
+
+_GUARD_ROW = dict(mode="shadow", path="add_merge", outcome="would_placed_below_market",
+                  resting_read="ok")
+
+
+def test_stop_guard_is_an_alarm_ok_when_absent_and_warn_on_any_row():
+    ok = bv.check_stop_above_market_guard([{"id": 1, "stage": "add_lot_r", "extra": {}}],
+                                          "live", "shadow")
+    assert ok["status"] == "OK" and ok["rows"] == 0
+    rows = [_act(2, "stop_above_market_guard", **_GUARD_ROW),
+            _act(3, "stop_above_market_guard", **{**_GUARD_ROW, "outcome": "would_price_unread",
+                                                    "path": "trim_replace"}),
+            _act(4, "stop_above_market_guard", **{**_GUARD_ROW, "env": "paper"})]   # other env
+    chk = bv.check_stop_above_market_guard(rows, "live", "shadow")
+    assert chk["status"] == "WARN" and chk["rows"] == 2
+    assert "would_placed_below_market" in chk["why"] and "would_price_unread" in chk["why"]
+    assert chk["reads"]["mode"] == {"shadow": 2}
+    assert chk["reads"]["path"] == {"add_merge": 1, "trim_replace": 1}
+    assert "stop_above_market_guard" in bv.ALARM_STAGES
+    assert "stop_above_market_guard" not in bv.ACTIVITY_STAGES
+    assert "stop_above_market_guard" not in bv._ACTIVITY_SPECS
+
+
+@pytest.mark.parametrize("key", bv.STOP_GUARD_REQUIRED)
+def test_stop_guard_row_missing_a_key_fails(key):
+    row = _act(1, "stop_above_market_guard", **{k: v for k, v in _GUARD_ROW.items() if k != key})
+    chk = bv.check_stop_above_market_guard([row], "live", "shadow")
+    assert chk["status"] == "FAIL" and chk["missing"] == [1]
+
+
+def test_stop_guard_row_in_another_mode_fails_unless_unchecked():
+    row = _act(1, "stop_above_market_guard", **{**_GUARD_ROW, "mode": "enforce"})
+    chk = bv.check_stop_above_market_guard([row], "live", "shadow")
+    assert chk["status"] == "FAIL" and "config STOP_GUARD_MODE is shadow" in chk["why"]
+    assert bv.check_stop_above_market_guard([row], "live")["status"] == "WARN"
+
+
+def test_run_checks_hands_the_guard_its_config_mode():
+    src = inspect.getsource(bv.run_checks)
+    assert ('check_stop_above_market_guard(activity, env,\n'
+            '                                            (modes or {}).get("stop_above_market_guard"))') in src
 
 
 def test_risk_subcheck_fail_is_ok_when_absent_and_warn_on_any_row():

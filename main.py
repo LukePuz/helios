@@ -148,6 +148,7 @@ def _adopt_position(client, rm, symbol, qty, manage_stop_place, resting_sell_sto
             stop_method=f"AUTO-ADOPTED ({stop_method}) — verify bucket/stop manually",
             bucket="Accelerator", conviction=5, trail_distance_pct=None,
             entry_price_source="broker_avg",
+            connect_retry=False,   # one attempt: the stop is placed after this
         ) is not False
     except Exception as e:
         logging.error(f"[{symbol}] adopted stop record write failed: {type(e).__name__}: {e}")

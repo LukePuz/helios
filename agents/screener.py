@@ -12,10 +12,13 @@ Falls back to keyword heuristics during development (before new build arrives).
 Speed target: < 5 seconds per event.
 """
 
+import contextvars
 import json
 import logging
 import os
 import re
+import threading
+import time
 from pathlib import Path
 
 import requests
@@ -122,6 +125,48 @@ def parse_new_fact(value) -> bool | None:
     return None
 
 
+# Record only (audit 2026-11-26-1253 #3): how this thread's last
+# _call_ollama ended: cause (None when a reply came back), the host that gave
+# that outcome, the exception's type name and the call's wall time. screen()
+# copies it to provenance.fallback_cause / fallback_host / fallback_error /
+# fallback_elapsed_s beside the unchanged fallback_reason. Thread-local, so
+# concurrent screens in one process can't read each other's.
+_CALL_RECORD = threading.local()
+
+# Set by tasks.screen_event only when config.SCREEN_7B_TIMEOUT_RETRY is on
+# and the task still has a retry: screen() then raises ScreenTimeoutRetry on
+# a 7B read timeout instead of running the keyword fallback. Default False,
+# so every other caller of screen() keeps the fallback.
+_TIMEOUT_RETRY_OK = contextvars.ContextVar("screen_timeout_retry_ok", default=False)
+
+# The event key tasks.screen_event sets on the retried attempt; on it screen()
+# records provenance.fallback_after_retry.
+TIMEOUT_RETRIED_KEY = "_screen_timeout_retried"
+
+
+class ScreenTimeoutRetry(Exception):
+    """The 7B read timed out and the task may retry (SCREEN_7B_TIMEOUT_RETRY):
+    raised by screen() before the keyword fallback; tasks.screen_event turns
+    it into one Celery retry. Carries the call record."""
+
+    def __init__(self, call: dict | None):
+        super().__init__(f"7B read timeout ({(call or {}).get('host')})")
+        self.call = call or {}
+
+
+def _call_failure_cause(exc: Exception) -> str:
+    """fallback_cause for an exception that ended _call_ollama on one host."""
+    if isinstance(exc, requests.exceptions.ReadTimeout):
+        return "read_timeout"
+    if isinstance(exc, requests.exceptions.Timeout):
+        return "timeout"
+    if isinstance(exc, requests.exceptions.HTTPError):
+        return "http_error"
+    if isinstance(exc, ValueError):
+        return "bad_response"      # the reply body wasn't JSON
+    return "other_error"
+
+
 def _call_ollama(prompt: str) -> str | None:
     """Calls the local Ollama 7B model. Returns raw text or None if unavailable.
 
@@ -129,16 +174,52 @@ def _call_ollama(prompt: str) -> str | None:
     when the CPU one isn't running at all (connection refused), which is the
     pre-2026-10-25 behavior. A timeout or error does NOT fall back, so a slow
     CPU server can never double the latency or push load onto the 72B's
-    server."""
+    server. How the call ended is kept in _CALL_RECORD (record only)."""
+    t0 = time.monotonic()
+    _CALL_RECORD.last = None
+
+    def _note(cause, host, error=None):
+        _CALL_RECORD.last = {"cause": cause, "host": host, "error": error,
+                             "elapsed_s": round(time.monotonic() - t0, 1)}
+
     for host in (OLLAMA_CPU_HOST, OLLAMA_HOST):
         try:
-            return _post_generate(host, prompt)
+            out = _post_generate(host, prompt)
+            _note(None, host)
+            return out
         except requests.exceptions.ConnectionError:
             continue  # this server isn't running; try the next
         except Exception as e:
             log.warning(f"Ollama 7B call failed ({host}): {e}")
+            _note(_call_failure_cause(e), host, type(e).__name__)
             return None
+    _note("connection_refused_all", None)
     return None  # no Ollama running yet
+
+
+def _take_call_record() -> dict | None:
+    """This thread's last _call_ollama record, cleared as it is read. None
+    when _call_ollama left none (e.g. a test replaced it)."""
+    rec = getattr(_CALL_RECORD, "last", None)
+    _CALL_RECORD.last = None
+    return rec
+
+
+def _fallback_cause_record(fallback_reason: str, call: dict | None) -> dict:
+    """provenance keys beside fallback_reason (record only). fallback_cause:
+    for ollama_unavailable, how the 7B call ended (read_timeout, timeout,
+    connection_refused_all, http_error, bad_response, other_error; unrecorded
+    without a call record); for no_json and invalid_json, the reason itself,
+    since the 7B did reply. fallback_host: the host that gave that outcome
+    (None when every host refused). fallback_error: the exception's type name.
+    fallback_elapsed_s: the 7B call's wall time in seconds."""
+    call = call or {}
+    if fallback_reason == "ollama_unavailable":
+        cause = call.get("cause") or "unrecorded"
+    else:
+        cause = fallback_reason
+    return {"fallback_cause": cause, "fallback_host": call.get("host"),
+            "fallback_error": call.get("error"), "fallback_elapsed_s": call.get("elapsed_s")}
 
 
 def _post_generate(host: str, prompt: str) -> str:
@@ -313,9 +394,13 @@ def _screener_digest() -> str | None:
         _DIGEST_CACHE["d"] = digest[:12] if digest else None
     return _DIGEST_CACHE["d"]
 
-# Crude keyword tone of a headline, log-only (audit A1853-1): the screener
-# passed price-target raises 93/171 and cuts 3/105, so its pass rate is
-# tracked by tone. It never feeds the screener prompt or any gate.
+# Crude keyword tone of a headline (audit A1853-1): the screener passed
+# price-target raises 93/171 and cuts 3/105, so its pass rate is tracked by
+# tone. It never feeds the screener prompt, but it does route held names:
+# _held_negative_override sends a screened-out held headline to the analyst
+# only when its tone is neg or mixed. These word lists therefore decide which
+# held items reach the 72B, so a change to them (TONE_SHA) changes the sample
+# (audit 2026-11-26 18:53 #2).
 _TONE_POS = re.compile(
     r"\b(beats?|soars?|surges?|jumps?|rall(?:y|ies)|raises?|upgrades?|tops|climbs?|"
     r"gains?|record high|outperforms?|boosts?|wins?)\b", re.I)
@@ -507,6 +592,20 @@ def _title_names_ticker(ticker: str, title: str) -> bool | None:
         return None
 
 
+def _cooldown_slot_age(r, key: str) -> str:
+    """Log only (roadmap 04f9): how long ago the held-override cooldown slot
+    at key was taken, as "1h05m", from its TTL against the 4 h cooldown.
+    "unknown" when the TTL can't be read or the key has none. Never raises."""
+    try:
+        ttl = r.ttl(key)
+        if ttl is None or int(ttl) < 0:
+            return "unknown"
+        age = max(0, _HELD_OVERRIDE_COOLDOWN_S - int(ttl))
+        return f"{age // 3600}h{age % 3600 // 60:02d}m"
+    except Exception:
+        return "unknown"
+
+
 def _held_negative_override(result: dict, ticker: str, source: str, title: str, held: bool) -> None:
     """Held stock + analyst rating change or bad-news headline: send it to the
     analyst even if the 7B said no (Luke D7, 10-29). The screener passed PT
@@ -522,9 +621,13 @@ def _held_negative_override(result: dict, ticker: str, source: str, title: str, 
     try:
         import stop_lock
         kind = "rating" if source == "analyst_ratings" else "headline"
-        if not stop_lock._redis().set(f"helios:held_override:{ticker}:{kind}", "1",
-                                      nx=True, ex=_HELD_OVERRIDE_COOLDOWN_S):
+        r = stop_lock._redis()
+        key = f"helios:held_override:{ticker}:{kind}"
+        if not r.set(key, "1", nx=True, ex=_HELD_OVERRIDE_COOLDOWN_S):
             result["override_skipped"] = "cooldown"
+            # Log only (roadmap 04f9): the skip was in provenance alone.
+            log.warning(f"[{ticker}] held override skipped for the cooldown: {kind}, "
+                        f"slot age {_cooldown_slot_age(r, key)}, {source}, tone={tone}")
             return
     except Exception as e:
         log.warning(f"[{ticker}] held-override cooldown unavailable, not overriding: {e}")
@@ -606,6 +709,79 @@ def _would_pass_held_negative(result: dict, event: dict, source: str, title: str
         return {"error": str(e)[:120]}
 
 
+WIDER_TONE_VERSION = 1
+_WIDER_TONE_CACHE: dict = {}
+
+
+def _wider_tone_pattern(words) -> tuple:
+    """(compiled whole-word pattern, 12-hex sha) of the candidate list, cached
+    per list. A space in a phrase matches any whitespace."""
+    words = tuple(str(w) for w in (words or ()))
+    if words not in _WIDER_TONE_CACHE:
+        import hashlib
+        alts = [re.escape(w).replace(r"\ ", r"\s+") for w in words if w.strip()]
+        pat = re.compile(r"\b(" + "|".join(alts) + r")\b", re.I) if alts else None
+        sha = hashlib.sha256(json.dumps(list(words)).encode()).hexdigest()[:12]
+        _WIDER_TONE_CACHE[words] = (pat, sha)
+    return _WIDER_TONE_CACHE[words]
+
+
+def _wider_tone_record(result: dict, ticker: str, source: str, title: str,
+                       held: bool) -> dict | None:
+    """Record only (roadmap 04eg, audit 2026-11-24-1256 #6): for a held
+    name's item that is still screened out after _held_negative_override
+    (the override didn't fire), whether the override would have fired with
+    the record-only candidate words (config.TONE_NEG_WIDER_CANDIDATES) added
+    to _TONE_NEG. Keys:
+      title_tone: title_tone(title), as the override read it;
+      matched: candidate words in the title (lower case, first-seen order);
+      wider_tone: the tone with the candidates added to the negative list;
+      would_override_wider_tone: a headline (not analyst_ratings: a rating
+        overrides on any tone) whose title_tone is neither neg nor mixed and
+        whose wider_tone is;
+      cooldown_active: for a would-override, whether the headline cooldown
+        key (helios:held_override:<ticker>:headline) existed at the screen, so
+        the live override would still have been skipped (a read, never a
+        set; None when Redis can't be read, or not a would-override);
+      override_skipped: the override's own cooldown skip, if any;
+      candidates_sha: a hash of the candidate list.
+    None unless the switch is on, the name is held and the item stayed
+    screened out. Nothing reads it: _TONE_NEG, title_tone, the override and
+    its cooldown keys are unchanged. Never raises."""
+    try:
+        import config
+        if not getattr(config, "TONE_WIDER_SHADOW_ENABLED", False):
+            return None
+        if not held or result.get("relevant"):
+            return None
+        pat, sha = _wider_tone_pattern(getattr(config, "TONE_NEG_WIDER_CANDIDATES", ()))
+        tone = title_tone(title)
+        matched = []
+        for m in (pat.finditer(title or "") if pat else ()):
+            w = re.sub(r"\s+", " ", m.group(1).lower())
+            if w not in matched:
+                matched.append(w)
+        pos = bool(_TONE_POS.search(title or ""))
+        neg = bool(_TONE_NEG.search(title or "")) or bool(matched)
+        wider = "mixed" if pos and neg else "pos" if pos else "neg" if neg else "neutral"
+        would = (source != "analyst_ratings" and tone not in ("neg", "mixed")
+                 and wider in ("neg", "mixed"))
+        cooldown = None
+        if would:
+            try:
+                import stop_lock
+                cooldown = bool(stop_lock._redis().exists(f"helios:held_override:{ticker}:headline"))
+            except Exception:
+                cooldown = None
+        return {"version": WIDER_TONE_VERSION, "title_tone": tone, "matched": matched,
+                "wider_tone": wider, "would_override_wider_tone": would,
+                "cooldown_active": cooldown, "override_skipped": result.get("override_skipped"),
+                "source": source, "candidates_sha": sha}
+    except Exception as e:
+        log.debug(f"[{ticker}] wider tone record failed: {e}")
+        return {"error": type(e).__name__}
+
+
 _EARNINGS_TITLE = re.compile(
     r"\b(earnings|results|Q[1-4]|guidance|outlook|beats?|miss(?:es)?|EPS|revenues?)\b", re.I)
 _ITEM_202 = re.compile(r"Item\s+2\.02|8-K items:[^\n]*\b2\.02\b", re.I)
@@ -634,6 +810,119 @@ def _next_trading_day(day):
     while d.weekday() >= 5 or d in NYSE_HOLIDAYS:
         d += timedelta(days=1)
     return d
+
+
+_STALE_EARNINGS_READ_TIMEOUT_MS = 500
+_STALE_EARNINGS_SOURCES = ("earnings_calendar", "earnings_calendar_history")
+
+
+def _stale_earnings_fact_record(event: dict, ticker: str, source: str, title: str,
+                                now=None) -> dict | None:
+    """Record only (roadmap 04eg): for an earnings-like item (_earnings_like),
+    the ticker's last report date on or before the item's ET day, the NYSE
+    sessions after it up to and including that day, and stale_earnings_fact
+    (more than config.STALE_EARNINGS_FACT_SESSIONS). A results headline weeks
+    after the print can read as a new fact (MSFT on 11-24, reported 10-28).
+
+    The last report date is the latest earnings_calendar date on or before
+    the ET day (a moved date's old row is removed only while it is in the
+    future, so past rows are the dates kept); earnings_calendar_history only
+    when the calendar has none. next_report_date: the first later date in
+    either. One bounded read-only query (db.get_earnings_claim_dates), made
+    only for an earnings-like item and only after the 7B reply. None, with no
+    read, for every other item and when STALE_EARNINGS_FACT_SHADOW_ENABLED is
+    off. Nothing reads the record: the screen, routing and the prompt are
+    unchanged. Never raises."""
+    try:
+        import config
+        if not getattr(config, "STALE_EARNINGS_FACT_SHADOW_ENABLED", False):
+            return None
+        kind = _earnings_like(event, source, title)
+        if kind is None:
+            return None
+        import time as _time
+        from datetime import date, datetime, timedelta, timezone
+        from zoneinfo import ZoneInfo
+        from market_calendar import NYSE_HOLIDAYS
+        limit = int(config.STALE_EARNINGS_FACT_SESSIONS)
+        now = now or datetime.now(timezone.utc)
+        day = now.astimezone(ZoneInfo("America/New_York")).date()
+        rec = {"earnings_like": kind, "et_date": day.isoformat(), "last_report_date": None,
+               "last_report_source": None, "next_report_date": None,
+               "sessions_since_report": None, "stale_earnings_fact": None,
+               "stale_after_sessions": limit, "read_ms": None, "error": None}
+        tk = str(ticker or "").strip().upper()
+        if not tk or tk == "?":
+            rec["error"] = "no_ticker"
+            return rec
+        import db
+        t0 = _time.monotonic()
+        try:
+            dates = db.get_earnings_claim_dates(tk, now, _STALE_EARNINGS_READ_TIMEOUT_MS)
+        except Exception as e:
+            rec["error"] = f"read: {type(e).__name__}"
+            return rec
+        finally:
+            rec["read_ms"] = round((_time.monotonic() - t0) * 1000, 1)
+
+        def _day(v):
+            if isinstance(v, datetime):
+                return v.date()
+            return v if isinstance(v, date) else date.fromisoformat(str(v)[:10])
+
+        by_src = {s: sorted({_day(v) for v in (dates or {}).get(s) or [] if v is not None})
+                  for s in _STALE_EARNINGS_SOURCES}
+        for s in _STALE_EARNINGS_SOURCES:
+            past = [d for d in by_src[s] if d <= day]
+            if past:
+                rec["last_report_date"], rec["last_report_source"] = past[-1].isoformat(), s
+                break
+        later = [d for s in _STALE_EARNINGS_SOURCES for d in by_src[s] if d > day]
+        rec["next_report_date"] = min(later).isoformat() if later else None
+        if rec["last_report_date"] is not None:
+            d, n = date.fromisoformat(rec["last_report_date"]), 0
+            while d < day:
+                d += timedelta(days=1)
+                n += d.weekday() < 5 and d not in NYSE_HOLIDAYS
+            rec["sessions_since_report"] = n
+            rec["stale_earnings_fact"] = n > limit
+        return rec
+    except Exception as e:
+        log.debug(f"[{ticker}] stale_earnings_fact record failed: {e}")
+        return {"error": type(e).__name__}
+
+
+def _title_kind_record(result: dict, ticker: str, title: str, names_ticker) -> dict | None:
+    """Record only (roadmap 04eh): a rating-action or "why it's moving" title
+    (agents/title_kind.classify) with what the screen did with it, so pass
+    rates can be counted per kind and direction. Keys: title_kind,
+    direction, kinds, why_pattern; names_ticker (the provenance's
+    title_names_ticker: own-ticker items are True); screener_relevant (the
+    screen's own relevance, before the held-negative override, which fires
+    only on an item screened out), relevant (after it), override,
+    new_fact, urgency, model ("keyword_fallback" when the 7B didn't judge
+    it), title_tone, patterns_sha, version. None for every other title and
+    when TITLE_KIND_SHADOW_ENABLED is off. No I/O; nothing reads it (the
+    screen, the prompt and routing are unchanged). Never raises."""
+    try:
+        import config
+        if not getattr(config, "TITLE_KIND_SHADOW_ENABLED", False):
+            return None
+        from agents import title_kind
+        tk = title_kind.classify(title)
+        if tk is None:
+            return None
+        overridden = result.get("override") == "held_negative_or_rating"
+        return {**tk, "names_ticker": names_ticker,
+                "screener_relevant": False if overridden else result.get("relevant"),
+                "relevant": result.get("relevant"), "override": result.get("override"),
+                "new_fact": result.get("new_fact"), "urgency": result.get("urgency"),
+                "model": result.get("model_used") or "keyword_fallback",
+                "title_tone": title_tone(title), "patterns_sha": title_kind.patterns_sha(),
+                "version": title_kind.TITLE_KIND_VERSION}
+    except Exception as e:
+        log.debug(f"[{ticker}] title_kind record failed: {e}")
+        return {"error": type(e).__name__}
 
 
 def _log_would_bypass_post_print(result: dict, event: dict, ticker: str, source: str,
@@ -828,11 +1117,18 @@ def screen(event: dict) -> dict:
         content=(event.get("text") or "")[:SCREENER_CONTENT_CAP],
     )
 
+    _CALL_RECORD.last = None
     raw = _call_ollama(prompt)
+    call = _take_call_record()
 
     fallback_reason = None
     urgency_missing = False
     reply_keys = None   # the 7B reply's own keys, before any defaults (professor m569)
+    if raw is None and (call or {}).get("cause") == "read_timeout" and _TIMEOUT_RETRY_OK.get():
+        # SCREEN_7B_TIMEOUT_RETRY: the task retries the screen once instead
+        # of the keyword fallback. Not counted as a fallback.
+        log.warning(f"[{ticker}] 7B read timeout — the screen will be retried.")
+        raise ScreenTimeoutRetry(call)
     if raw is None:
         log.warning("Ollama unavailable — using keyword fallback for screening.")
         result = _keyword_fallback(event, tier=tier)
@@ -881,6 +1177,7 @@ def screen(event: dict) -> dict:
 
     _held_negative_override(result, ticker, source, title, held)
     held_negative_shadow = _would_pass_held_negative(result, event, source, title, held)
+    wider_tone_shadow = _wider_tone_record(result, ticker, source, title, held)   # record only
     _log_would_bypass_post_print(result, event, ticker, source, title, held)   # log-only
     # Log-only: would a deterministic opinion-headline check have dropped
     # what the screener passed? Changes nothing in result.
@@ -928,6 +1225,10 @@ def screen(event: dict) -> dict:
             # about the ticker? None for every other item.
             "held_override_ticker": _held_override_ticker_record(result, ticker, source, title),
             "would_pass_held_negative": held_negative_shadow,
+            # Record only: would the override have fired with the candidate
+            # tone words added (config.TONE_NEG_WIDER_CANDIDATES)? None
+            # unless held and still screened out.
+            "would_override_wider_tone": wider_tone_shadow,
             "opinion_shadow": opinion_shadow,
             "catalyst_shadow": catalyst_shadow,
             # How much of the event text the 7B saw (audit 2026-11-05-0725 #10;
@@ -942,9 +1243,41 @@ def screen(event: dict) -> dict:
         }
         if fallback_reason:
             result["provenance"]["fallback_reason"] = fallback_reason
+            # Record only (audit 2026-11-26-1253 #3): how the 7B call ended.
+            result["provenance"].update(_fallback_cause_record(fallback_reason, call))
+        if event.get(TIMEOUT_RETRIED_KEY) is True:
+            # Only on a screen retried after a 7B read timeout
+            # (SCREEN_7B_TIMEOUT_RETRY): whether it still fell back.
+            result["provenance"]["fallback_after_retry"] = bool(fallback_reason)
         # Record only: the keyword fallback's substring and whole-token
         # ticker lists (None when the 7B judged the item).
         result["provenance"]["fallback_wordmatch"] = fallback_wordmatch
+        # Record only: an earnings-like item's last report date and the
+        # sessions since it (None for every other item; read after the 7B).
+        result["provenance"]["stale_earnings_fact"] = _stale_earnings_fact_record(
+            event, ticker, source, title)
+        # Record only: a rating-action or "why it's moving" title and what
+        # the screen did with it (None for every other title; no I/O).
+        result["provenance"]["title_kind"] = _title_kind_record(
+            result, ticker, title, result["provenance"].get("title_names_ticker"))
+        # Record only (agents/filing_lag.py; audit 2026-11-26-1453 #3): a
+        # 13F / holdings / insider-trade title, with the screen's new_fact
+        # beside it (tagged False for every other title; no I/O).
+        try:
+            from agents.filing_lag import filing_lag_record
+            result["provenance"]["filing_lag_tag"] = filing_lag_record(title, result.get("new_fact"))
+        except Exception as e:
+            result["provenance"]["filing_lag_tag"] = {"error": type(e).__name__}
+        # Record only: the same title screened for another ticker in the last
+        # TITLE_XTICKER_WINDOW_MIN minutes, and whether the outcomes disagree
+        # (agents/title_xticker.py; one Redis round trip, after the 7B reply).
+        try:
+            from agents.title_xticker import title_xticker_record
+            result["provenance"]["title_xticker"] = title_xticker_record(
+                ticker, title, event.get("url"), result.get("relevant"), result.get("new_fact"),
+                result.get("urgency"), result["provenance"].get("title_names_ticker"))
+        except Exception as e:
+            result["provenance"]["title_xticker"] = {"error": type(e).__name__}
         if urgency_missing:
             result["provenance"]["urgency_missing"] = True
         if relevant_invalid:

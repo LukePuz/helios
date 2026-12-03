@@ -93,12 +93,17 @@ def _analyze(shadow=None):
     return result, log_signal.call_args.kwargs["decision"], ladder.call_count
 
 
+# The latency ledger's per-run durations (LATENCY_RECORD_ENABLED); by name,
+# so other *_ms keys (read_timeout_ms, elapsed_ms, read_ms) stay compared.
+_LATENCY_KEYS = ("pre_call_ms", "call_ms", "post_reply_ms", "latency_error")
+
+
 def _without_clock(d):
     """Drop *_at times (provenance.brief_exposure.read_at, process.code_read_at
     are whole-second reads, so two runs across a second boundary differ; the
     suite-order flake of 11-07/11-08)."""
     if isinstance(d, dict):
-        return {k: _without_clock(v) for k, v in d.items() if not k.endswith("_at")}
+        return {k: _without_clock(v) for k, v in d.items() if not k.endswith("_at") and k not in _LATENCY_KEYS}
     return d
 
 

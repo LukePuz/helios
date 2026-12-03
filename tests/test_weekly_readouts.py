@@ -108,6 +108,29 @@ def fixtures(monkeypatch):
         return {**_EMPTY_SO, "bars": bars,
                 "dips": [("AMD", _ts(DATES[20], 15), True)]}
     monkeypatch.setattr(wr._load("shadow_outcomes"), "_fetch", so_fetch)
+
+    def cp_fetch(since, env):
+        calls.append(("compile_plan", since, env))
+        return [], [], {}, [], {}
+    monkeypatch.setattr(wr._load("compile_plan_readout"), "_fetch", cp_fetch)
+
+    vf = wr._load("verdict_flip_readout")
+
+    def vf_fetch(since, until, env, ticker):
+        calls.append(("verdict_flips", since, until, env, ticker))
+        d = DATES[30]
+        trig = {"path": "event", "url": "https://example.com/a"}
+        return [vf.verdict({"id": 1, "symbol": "AMD", "timestamp": _ts(d, 14), "signal": "HOLD",
+                            "confidence": 0.6, "decision": {"final_conviction": 6}, "trigger": trig}),
+                vf.verdict({"id": 2, "symbol": "AMD", "timestamp": _ts(d, 15), "signal": "WATCH",
+                            "confidence": 0.6, "decision": {"final_conviction": 6},
+                            "trigger": {"path": "scheduled_review"}})]
+    monkeypatch.setattr(vf, "_fetch", vf_fetch)
+
+    def pf_fetch(since, env):
+        calls.append(("plan_forward", since, env))
+        return [], {}
+    monkeypatch.setattr(wr._load("plan_forward_readout"), "_fetch", pf_fetch)
     return {"calls": calls, "fl": fl, "mp": monkeypatch}
 
 
@@ -137,6 +160,15 @@ def test_build_runs_every_section_over_eight_weeks(fixtures):
     assert [c[0] for c in fixtures["calls"]].count("entry_funnel") == 1
     assert ("shadow_outcomes", SINCE, "live") in fixtures["calls"]
     assert "### Drop watch by would_review" in text and "DIP_WATCH_SHADOW would_review true" in text
+    assert ("compile_plan", SINCE, "live") in fixtures["calls"]
+    assert "### Compiled plan vs placed stop (live, closed lots with entry since 2026-10-02)" in text
+    assert ("verdict_flips", SINCE, NOW.date(), "live", None) in fixtures["calls"]
+    assert "### Analyst verdict flips (live, 2026-10-02 to 2026-11-27 New York days)" in text
+    assert "Total: 2 verdicts, 1 flips" in text
+    assert "### 4. By trigger path" in text and "| all | event | scheduled_review | 1 |" in text
+    assert "### 3. Each flip" not in text                                  # --no-detail
+    assert ("plan_forward", date(2026, 10, 28), "live") in fixtures["calls"]   # its default, not 8 weeks
+    assert "### Plan forward readout (live, plans since 2026-10-28)" in text
     assert "section failed" not in text
 
 
@@ -167,7 +199,7 @@ def test_run_writes_one_file_prunes_and_logs_one_row(fixtures, tmp_path, monkeyp
     assert len(out["removed"]) == 3
     assert len(rows) == 1
     stage, ticker, msg, sent, extra = rows[0]
-    assert stage == "weekly_readouts" and sent == "neutral" and "8 of 8 sections ok" in msg
+    assert stage == "weekly_readouts" and sent == "neutral" and "11 of 11 sections ok" in msg
     assert extra["sections"] == out["sections"] and extra["weeks"] == 8
     assert extra["path"].endswith("weekly-2026-11-27.md")
 
@@ -215,7 +247,8 @@ def test_reads_only_and_sends_nothing():
     sections = "".join(inspect.getsource(fn) for _, _, fn in wr.SECTIONS)
     assert "subprocess" not in sections and "_fetch(" in sections
     for name in ("forward_readout", "vol_shadow_readout", "fill_lag_readout", "plan_level_readout",
-                 "entry_funnel", "shadow_outcomes"):
+                 "entry_funnel", "shadow_outcomes", "compile_plan_readout", "verdict_flip_readout",
+                 "plan_forward_readout"):
         fetch = inspect.getsource(wr._load(name)._fetch)
         assert "SET TRANSACTION READ ONLY" in fetch and "rollback()" in fetch
 
@@ -246,5 +279,13 @@ def test_empty_window_still_writes_every_section(monkeypatch):
     monkeypatch.setattr(wr._load("plan_level_readout"), "_fetch", lambda since, env: ([], [], {}))
     monkeypatch.setattr(wr._load("entry_funnel"), "_fetch", lambda sessions, env: ([], [], [], [], []))
     monkeypatch.setattr(wr._load("shadow_outcomes"), "_fetch", lambda since, env: dict(_EMPTY_SO))
+    monkeypatch.setattr(wr._load("compile_plan_readout"), "_fetch", lambda since, env: ([], [], {}, [], {}))
+    monkeypatch.setattr(wr._load("verdict_flip_readout"), "_fetch", lambda since, until, env, ticker: [])
+    monkeypatch.setattr(wr._load("plan_forward_readout"), "_fetch", lambda since, env: ([], {}))
     text, statuses = wr.build(NOW, "live", "abc1234")
     assert statuses == {k: "ok" for k, _, _ in wr.SECTIONS}, statuses
+
+
+def test_plan_forward_since_is_the_scripts_own_default():
+    src = inspect.getsource(wr._load("plan_forward_readout").main)
+    assert f'"--since", default="{wr.PLAN_FORWARD_SINCE.isoformat()}"' in src

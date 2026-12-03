@@ -42,6 +42,14 @@ stores the result on the verdict's provenance.trigger.story_dedup:
   the earliest such verdict (first_*), and would_cluster. The score is
   stored, so another threshold can be applied later.
 
+- overlap_cluster (its own version, OVERLAP_CLUSTER_VERSION; the record's
+  version and event_cluster are unchanged): the same comparison by overlap
+  coefficient, counted at STORY_EVENT_CLUSTER_OVERLAP with at least
+  STORY_EVENT_CLUSTER_OVERLAP_MIN_SHARED shared tokens, with the best
+  overlap and shared count, and both again with the watchlist company
+  name's words dropped (best_*_without_company), stored so another
+  threshold or token rule can be applied later.
+
 - story_cluster (its own version, STORY_CLUSTER_VERSION; the record's
   version is unchanged; config.STORY_CLUSTER_SHADOW_ENABLED): which story
   cluster the item joins. It joins the cluster of the earlier event verdict
@@ -281,6 +289,100 @@ def event_cluster(trigger: dict, prior: list[dict], decided_at: datetime,
     return out
 
 
+# Overlap-cluster label (record only; audit 2026-11-26 10:53 #2): beside the
+# Jaccard label, which a long title against a short one rarely reaches. Its
+# own version; event_cluster and the record's version are unchanged.
+OVERLAP_CLUSTER_VERSION = 1
+
+
+def company_tokens(ticker: str | None) -> frozenset | None:
+    """title_tokens of the ticker's watchlist company name (knowledge_loader.
+    load_watchlist, cached), every word of it; empty when the ticker has no
+    watchlist row, None when the read failed. Never raises."""
+    try:
+        from knowledge_loader import load_watchlist
+        name = (load_watchlist().get(str(ticker or "").upper()) or {}).get("company")
+        return title_tokens(name) if name else frozenset()
+    except Exception as e:
+        log.debug(f"[{ticker}] company tokens failed: {e}")
+        return None
+
+
+def overlap_cluster(trigger: dict, prior: list[dict], decided_at: datetime,
+                    window_hours: float, threshold: float, min_shared: int,
+                    ticker: str | None = None, company: frozenset | None = None) -> dict:
+    """The overlap-cluster label for one analysis, over the same earlier
+    event verdicts and title tokens as event_cluster. A verdict counts when
+    its overlap coefficient (token_overlap) is at least threshold and the
+    two titles share at least min_shared tokens; n_at_or_above counts them,
+    first_* is the earliest, would_cluster is n_at_or_above > 0 (None when
+    this title has no tokens).
+
+    best_*: the highest overlap over every compared verdict (ties: more
+    shared tokens, then the most recent), counted or not, with its shared
+    token count. best_overlap_without_company / best_shared_without_company:
+    the same with the company name's words (company, from company_tokens)
+    also dropped from both titles; None when company is None (not read) or
+    no compared pair keeps tokens on both sides. Both are stored so another
+    threshold or token rule can be applied later; a best pair is the pair
+    with the highest overlap, so a later min-shared applied to it is a
+    reading of that pair only. Pure."""
+    t = trigger or {}
+    toks = title_tokens(t.get("title"), t.get("url"), ticker)
+    out = {"version": OVERLAP_CLUSTER_VERSION, "method": "title_token_overlap",
+           "threshold": threshold, "min_shared": min_shared, "tokens": len(toks),
+           "compared": 0, "best_overlap": None, "best_shared": None,
+           "best_signal_id": None, "best_hours_before": None,
+           "best_overlap_without_company": None, "best_shared_without_company": None,
+           "company_tokens": len(company) if company is not None else None,
+           "n_at_or_above": 0, "first_signal_id": None, "first_hours_before": None,
+           "would_cluster": None}
+    if not toks:
+        return out
+    mine_wc = toks - company if company is not None else None
+    best, best_wc, first = None, None, None
+    for p in prior or []:
+        ts = parse_time(p.get("timestamp"))
+        if ts is None or ts >= decided_at:
+            continue
+        hours_before = (decided_at - ts).total_seconds() / 3600.0
+        if hours_before > window_hours:
+            continue
+        other = title_tokens(p.get("title"), p.get("url"), ticker)
+        ov = token_overlap(toks, other)
+        if ov is None:
+            continue
+        out["compared"] += 1
+        shared = len(toks & other)
+        key = (ov, shared, -hours_before)
+        if best is None or key > best[0]:
+            best = (key, hours_before, p.get("signal_id"))
+        if mine_wc is not None:
+            other_wc = other - company
+            ov_wc = token_overlap(mine_wc, other_wc)
+            if ov_wc is not None:
+                key_wc = (ov_wc, len(mine_wc & other_wc), -hours_before)
+                if best_wc is None or key_wc > best_wc:
+                    best_wc = key_wc
+        if ov >= threshold and shared >= min_shared:
+            out["n_at_or_above"] += 1
+            if first is None or hours_before > first[0]:
+                first = (hours_before, p.get("signal_id"))
+    if best is not None:
+        out["best_overlap"] = round(best[0][0], 3)
+        out["best_shared"] = best[0][1]
+        out["best_hours_before"] = round(best[1], 2)
+        out["best_signal_id"] = best[2]
+    if best_wc is not None:
+        out["best_overlap_without_company"] = round(best_wc[0], 3)
+        out["best_shared_without_company"] = best_wc[1]
+    if first is not None:
+        out["first_hours_before"] = round(first[0], 2)
+        out["first_signal_id"] = first[1]
+    out["would_cluster"] = out["n_at_or_above"] > 0
+    return out
+
+
 STORY_CLUSTER_VERSION = 1
 STORY_CLUSTER_METHOD = "minilm_cosine_title"
 _EMBED_CACHE: dict = {}          # signal_id -> unit vector (this process)
@@ -446,11 +548,14 @@ def story_cluster(ticker: str, trigger: dict, prior: list[dict], decided_at: dat
 
 def classify(trigger: dict, prior: list[dict], decided_at: datetime,
              window_hours: float, stale_cutoff_hours: float,
-             cluster_threshold: float | None = None, ticker: str | None = None) -> dict:
+             cluster_threshold: float | None = None, ticker: str | None = None,
+             overlap_threshold: float | None = None, overlap_min_shared: int = 3,
+             company: frozenset | None = None) -> dict:
     """The record for one analysis from its trigger and the earlier event
     verdicts on the ticker (each {signal_id, timestamp, title, url, source}).
     Pure; the backfill calls it on stored rows. prior rows outside the window
-    or not before decided_at are ignored."""
+    or not before decided_at are ignored. overlap_cluster is added only when
+    overlap_threshold is given (the live record), never by the backfill."""
     t = trigger or {}
     source = t.get("source")
     key = story_key(t.get("title"), t.get("url"), source)
@@ -519,6 +624,12 @@ def classify(trigger: dict, prior: list[dict], decided_at: datetime,
         if exempt:
             ec["would_cluster"] = False
         out["event_cluster"] = ec
+    if overlap_threshold is not None:
+        oc = overlap_cluster(t, prior, decided_at, window_hours, float(overlap_threshold),
+                             int(overlap_min_shared), ticker, company)
+        if exempt:
+            oc["would_cluster"] = False
+        out["overlap_cluster"] = oc
     return out
 
 
@@ -541,8 +652,12 @@ def story_dedup_record(ticker: str, trigger: dict | None) -> dict | None:
             prior = db.recent_event_verdicts(ticker, int(window * 60), strict=True)
         except Exception as e:
             prior, read = [], f"error: {type(e).__name__}"
+        overlap = getattr(config, "STORY_EVENT_CLUSTER_OVERLAP", None)
         rec = classify(trigger or {}, prior, decided_at, window, cutoff,
-                       cluster_threshold=cluster, ticker=ticker)
+                       cluster_threshold=cluster, ticker=ticker,
+                       overlap_threshold=float(overlap) if overlap is not None else None,
+                       overlap_min_shared=int(getattr(config, "STORY_EVENT_CLUSTER_OVERLAP_MIN_SHARED", 3)),
+                       company=company_tokens(ticker) if overlap is not None else None)
         rec["read"] = read
         if getattr(config, "STORY_CLUSTER_SHADOW_ENABLED", False):
             try:
@@ -579,6 +694,11 @@ def story_dedup_record(ticker: str, trigger: dict | None) -> dict | None:
                 ec["compared"] = ec["n_at_or_above"] = None
                 if not rec["exempt"]:
                     ec["would_cluster"] = None
+            oc = rec.get("overlap_cluster")
+            if isinstance(oc, dict):
+                oc["compared"] = oc["n_at_or_above"] = None
+                if not rec["exempt"]:
+                    oc["would_cluster"] = None
         return rec
     except Exception as e:
         log.debug(f"[{ticker}] story dedup shadow failed: {e}")

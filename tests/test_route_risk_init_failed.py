@@ -75,6 +75,8 @@ def test_risk_init_failure_writes_one_row_and_one_alert():
         assert isinstance(decision.pop("recheck_contradiction"), dict)
     if config.SAME_DAY_CONSENSUS_RECORD_ENABLED:    # the shipped same-day record adds its key
         assert isinstance(decision.pop("same_day_consensus"), dict)
+    if config.PRICE_SOURCE_BUY_SHADOW_ENABLED:      # the shipped price-source record adds its key
+        assert isinstance(decision.pop("price_source_buy"), dict)
     assert decision == {"route_exit": "ROUTE_RISK_INIT_FAILED", "verdict_action": "OPEN",
                               "verdict_conviction": 7, "error_class": "ConnectionError",
                               "would_retry": True}

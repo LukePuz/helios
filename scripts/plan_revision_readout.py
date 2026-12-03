@@ -61,8 +61,10 @@ cutoff the chosen rung sat. It is computed only where entry_price is the
 price compile_plan used: source "analyst" with levels_source "ladder"
 (plans._observe passes one brief_price to plan_from_verdict, whose
 entry_price it is, and to _with_levels). Other plans are "basis unknown"
-(a held_seed plan's entry is the position's stop-record entry, and it has
-no compiled levels). On a same-build t1 flip, the replaced t1's distance
+(a held_seed plan's entry is the position's stop-record entry; before the
+2026-12-03 load it had no compiled levels, and from then on its levels are
+compiled at the verdict's price while entry_price stays the stop-record
+entry, so its basis stays unknown). On a same-build t1 flip, the replaced t1's distance
 above the new entry in ATRs is given too (below 1: that rung fell inside the
 cutoff). Flips are a description, not a revise rule.
 

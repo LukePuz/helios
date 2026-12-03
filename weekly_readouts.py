@@ -22,7 +22,19 @@ date), with these sections, each over the last READOUT_WEEKS weeks:
                  story de-dup per trigger source, book heat at each buy,
                  recheck / add-to-loser would_block, the above-market stop
                  guard by path, setup-gate qualifiers, the drop watch by
-                 would_review), with forward_readout's windows.
+                 would_review), with forward_readout's windows;
+  - compile_plan: scripts/compile_plan_readout.py (closed lots with entry
+                 in the window: the compile_plan record's structural stop
+                 vs the placed stop, and which level the lot reached first);
+  - verdict_flips: scripts/verdict_flip_readout.py --no-detail --by-path
+                 (consecutive analyst verdicts of one ticker on one New
+                 York day whose signal differs, per day, per ticker-day and
+                 per trigger path), New York days from the window's start
+                 through the run date;
+  - plan_forward: scripts/plan_forward_readout.py with its default
+                 arguments (every trade_plans row since
+                 PLAN_FORWARD_SINCE, not the 8 weeks: which level each
+                 plan's price reached first within its horizon).
 The scripts' own functions run in-process (no subprocess). Each section has
 its own try: a failing one writes "section failed: <class>" and the rest
 still run. Every read is the scripts' own: one transaction opened READ ONLY,
@@ -50,6 +62,8 @@ OUT_DIR = os.path.join(ROOT, "logs", "readouts")
 NY = ZoneInfo("America/New_York")
 READOUT_WEEKS = 8
 KEEP_FILES = 12
+# plan_forward_readout's own --since default (its section runs with default args).
+PLAN_FORWARD_SINCE = date(2026, 10, 28)
 SHADOW_KINDS = ("STOPOUT_REENTRY_SHADOW", "ENTRY_QUALITY_SHADOW", "TRIM_EXIT_RULE")
 _FILE_RE = re.compile(r"^weekly-\d{4}-\d{2}-\d{2}\.md$")
 
@@ -141,6 +155,24 @@ def _shadow_outcomes(since: date, env: str, head: str) -> str:
     return so.build(so._fetch(since, env), since, env, head)
 
 
+def _compile_plan(since: date, env: str, head: str) -> str:
+    cp = _load("compile_plan_readout")
+    return cp.build(*cp._fetch(since, env), since, env, head, datetime.now(timezone.utc))
+
+
+def _verdict_flips(since: date, env: str, head: str) -> str:
+    vf = _load("verdict_flip_readout")
+    until = since + timedelta(weeks=READOUT_WEEKS)                       # the run's ET date
+    return vf.readout(vf._fetch(since, until, env, None), since, until, env, head,
+                      datetime.now(timezone.utc), detail=False, by_path_section=True)
+
+
+def _plan_forward(since: date, env: str, head: str) -> str:
+    pf = _load("plan_forward_readout")
+    return pf.build(*pf._fetch(PLAN_FORWARD_SINCE, env), PLAN_FORWARD_SINCE, env, head,
+                    datetime.now(timezone.utc))
+
+
 SECTIONS = (
     ("gate", "Forward returns by entry gate", _gate),
     ("conviction", "Forward returns by conviction", _conviction),
@@ -150,6 +182,9 @@ SECTIONS = (
     ("plan_levels", "Compiled plan levels", _plan_levels),
     ("entry_funnel", "Entry funnel, last 5 sessions", _entry_funnel),
     ("shadow_outcomes", "Shadow outcomes", _shadow_outcomes),
+    ("compile_plan", "Compiled plan vs placed stop", _compile_plan),
+    ("verdict_flips", "Analyst verdict flips", _verdict_flips),
+    ("plan_forward", "Plan forward readout", _plan_forward),
 )
 
 

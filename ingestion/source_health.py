@@ -54,6 +54,19 @@ Staleness (roadmap 04bd / 04e9; engineering health, not a study metric):
 - A hash written before not_ok_since / first_poll_at existed gets them at
   its next poll, so the first readings after a deploy are lower bounds.
 
+Late polls (record only; audit 2026-11-27 18:53 #2): daily_record runs at
+the weekday 16:15 digest and drops every earlier day's day fields, so polls
+after a day's record (16:15-19:00) and on days with no record (weekends)
+were never written anywhere. Before it drops them, the row carries
+late_polls: per source and earlier day, the day's final counts as the hash
+holds them, the counts that day's last record saw (the book's "counted",
+written with the book), and late = final - at_record. status: "late" (a
+snapshot for that day), "no_snapshot" (none: the day had no record run, the
+book was unreadable that run, or the book predates "counted"; late is None,
+and every final poll is unrecorded only when the day had no record run) or
+"book_unreadable" (this run). Nothing judges, names or alerts on it; dead,
+stale and the streak book are computed exactly as before.
+
 Nothing here retries, falls back, or changes what a poller returns. No data
 values are stored: outcomes, counts and times only.
 """
@@ -388,7 +401,37 @@ def _judge(book_entry: dict, h: dict, day: str) -> dict:
             "_book": {"last_session": day if judged else prev.get("last_session"),
                       "dead_base": base if judged else prev.get("dead_base", base),
                       "dead_sessions": dead_sessions, "last_success_at": last_ok,
-                      "last_poll_at": h.get("last_poll_at") or prev.get("last_poll_at")}}
+                      "last_poll_at": h.get("last_poll_at") or prev.get("last_poll_at"),
+                      # the counts this record saw, for the next run's late_polls
+                      "counted": {"day": day, **counts}}}
+
+
+def _late_polls(h: dict, prev, day: str, book_ok: bool) -> dict:
+    """Record only (see the module note): {earlier day: {"final", "at_record",
+    "late", "status"}} for the day fields in h older than day, which
+    daily_record is about to drop. {} when there are none. Counts only;
+    never raises (a surprise gives {"error": <type>})."""
+    try:
+        days = sorted({f.split(":")[1] for f in h
+                       if f.startswith("day:") and f.count(":") == 2
+                       and not f.startswith(f"day:{day}:")})
+        counted = prev.get("counted") if isinstance(prev, dict) else None
+        out = {}
+        for d in days:
+            final = {o: _int(h.get(_DAY_FIELD.format(day=d, outcome=o))) for o in OUTCOMES}
+            rec = {"final": final, "at_record": None, "late": None}
+            if not book_ok:
+                rec["status"] = "book_unreadable"
+            elif isinstance(counted, dict) and counted.get("day") == d:
+                at = {o: _int(counted.get(o)) for o in OUTCOMES}
+                rec.update(at_record=at, late={o: final[o] - at[o] for o in OUTCOMES},
+                           status="late")
+            else:
+                rec["status"] = "no_snapshot"
+            out[d] = rec
+        return out
+    except Exception as e:
+        return {"error": type(e).__name__}
 
 
 def daily_record(now: datetime | None = None, stale_out: dict | None = None) -> list[str]:
@@ -423,8 +466,13 @@ def daily_record(now: datetime | None = None, stale_out: dict | None = None) -> 
                 book = {}
         except Exception:
             book = None   # unreadable: judge from a blank book, don't overwrite it
-        sources, new_book = {}, dict(book or {})
+        sources, new_book, late_polls = {}, dict(book or {}), {}
         for name in sorted(set(hashes) | set(book or {})):
+            # before the hdel below drops them (record only)
+            late = _late_polls(hashes.get(name, {}), (book or {}).get(name), day,
+                               book is not None)
+            if late:
+                late_polls[name] = late
             entry = _judge((book or {}).get(name), hashes.get(name, {}), day)
             new_book[name] = entry.pop("_book")
             entry.update(staleness(name, hashes.get(name, {}), now, entry["last_success_at"]))
@@ -450,7 +498,8 @@ def daily_record(now: datetime | None = None, stale_out: dict | None = None) -> 
                         + (f" ({', '.join(dead)})" if dead else "")),
             "negative" if dead else "neutral",
             {"day": day, "env": env, "read": "ok" if book is not None else "book_unreadable",
-             "threshold": threshold, "dead": dead, "stale": stale, "sources": sources})
+             "threshold": threshold, "dead": dead, "stale": stale, "sources": sources,
+             "late_polls": late_polls})
         return dead
     except Exception as e:
         log.warning(f"source health daily record failed: {type(e).__name__}: {e}")

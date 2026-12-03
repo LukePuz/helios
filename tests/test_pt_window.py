@@ -170,7 +170,7 @@ def test_queued_profit_target_retry_places_new_stop_for_the_then_current_count()
          patch("db.update_trailing_stop"), patch("alerts._send"):
         tasks._retry_pending_reprotects()
     assert placed == [("NVDA", 70.0, 100.0)]
-    marked.assert_called_once_with("NVDA", 100.0)
+    marked.assert_called_once_with("NVDA", 100.0, connect_retry=False)
     assert json.loads(state["reprotect_pending"]) == {}
 
 

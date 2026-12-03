@@ -224,9 +224,14 @@ _FIELDS = ("earnings_claim_unmatched", "matches_sector_cluster_date", "calendar_
            "catalyst_matched_event_type", "catalyst_kind_detail")
 
 
+# The latency ledger's per-run durations (LATENCY_RECORD_ENABLED); by name,
+# so other *_ms keys (read_timeout_ms, elapsed_ms, read_ms) stay compared.
+_LATENCY_KEYS = ("pre_call_ms", "call_ms", "post_reply_ms", "latency_error")
+
+
 def _without_clock(d):
     if isinstance(d, dict):
-        return {k: _without_clock(v) for k, v in d.items() if not k.endswith("_at")}
+        return {k: _without_clock(v) for k, v in d.items() if not k.endswith("_at") and k not in _LATENCY_KEYS}
     return d
 
 

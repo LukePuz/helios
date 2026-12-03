@@ -243,14 +243,16 @@ def _finish_dead_sell_row(ticker: str, order_row_id: int, order_result: dict) ->
               f"reconcile adopts it")
 
 
-def _early_order_row(**row):
+def _early_order_row(connect_retry: bool = True, **row):
     """An on_submitted callback for ibkr.place_market_order, and the state it
     fills. The callback writes the orders row (status 'submitted',
     AWAITING_FILL_NOTE) as soon as the broker has the order, before the fill
     wait, so a worker killed during the wait leaves a row that reconcile
     adopts (db.adopt_orphaned_submitted_orders). state["id"] is the row id,
     or None when the write failed: the caller then writes the row after the
-    wait as before. Never raises."""
+    wait as before. Never raises. connect_retry=False: one connect attempt,
+    for an order whose stop is placed after the fill (the callback runs
+    before the fill-wait clock starts, so its time delays that stop)."""
     import db
     state = {"id": None, "perm_id": None, "attempted": False}
 
@@ -261,6 +263,7 @@ def _early_order_row(**row):
         try:
             oid = db.log_order(**row, broker_order_id=order_id, perm_id=perm_id,
                                status="submitted", reconcile_note=db.AWAITING_FILL_NOTE,
+                               connect_retry=connect_retry,
                                **({"written": written} if "held_before_qty" in row else {}))
             if written.get("held_before_qty") and (oid or -1) > 0:
                 state["held_stored"] = True   # roadmap 04ah: the count went in with the row
@@ -349,7 +352,7 @@ def _recover_early_row(ticker: str, side: str, early: dict, order_result: dict) 
 
 
 def _mark_early_row_filled(ticker: str, early: dict, order_result: dict,
-                           filled_qty: float, qty: float) -> bool:
+                           filled_qty: float, qty: float, stamp_out: dict | None = None) -> bool:
     """Record a fill seen within the wait on the row written before it:
     'partial' when part filled (reconcile books the rest, professor M53),
     else 'filled'; a fill without a price is recorded with none. Runs BEFORE
@@ -364,15 +367,19 @@ def _mark_early_row_filled(ticker: str, early: dict, order_result: dict,
     worker stalled past the adoption delay) and may have booked the fill:
     returns False, after a critical alert, and the caller must not write the
     trade row or touch stops. True otherwise, including when the write fails
-    (the caller goes on as before). Never raises."""
+    (the caller goes on as before). stamp_out: passed to the fill write (its
+    fill_time_complete stamp is handed back, not written; see
+    _flush_fill_stamp). Never raises."""
     import db
     order_row_id = early["id"]
     try:
+        # One connect attempt: a stop may be placed after this (connect_retry).
         n = db.mark_submitted_order_fill(order_row_id, order_result.get("fill_price"), filled_qty,
                                          "partial" if filled_qty < float(qty) - 1e-6 else "filled",
                                          filled_at=order_result.get("fill_time"),
                                          filled_at_source=order_result.get("fill_time_source"),
-                                         fill_time_complete=order_result.get("fill_time_complete"))
+                                         fill_time_complete=order_result.get("fill_time_complete"),
+                                         connect_retry=False, **_stamp_kw(stamp_out))
     except Exception as e:
         log.error(f"[{ticker}] fill write for order row {order_row_id} raised: {e}")
         n = None
@@ -419,6 +426,43 @@ def _mark_early_row_filled(ticker: str, early: dict, order_result: dict,
     return True
 
 
+def _stamp_kw(stamp_out: dict | None) -> dict:
+    """{"stamp_out": stamp_out} for a fill write whose stamp is deferred, else
+    {} (the call is then exactly as before the switch)."""
+    return {"stamp_out": stamp_out} if stamp_out is not None else {}
+
+
+def _stamp_after_stop(side: str, action: str, bracket_used: bool) -> bool:
+    """config.FILL_STAMP_AFTER_STOP for an execute_approved fill that a stop
+    placement may follow: a market BUY (OPEN or ADD; a bracket's stop is
+    placed with its entry) or a TRIM (its re-stop when shares remain; a TRIM
+    of the whole position has none, and its stamp is then written at the end
+    of the SELL branch all the same)."""
+    import config
+    return bool(getattr(config, "FILL_STAMP_AFTER_STOP", False)) and (
+        (side == "BUY" and not bracket_used) or action == "TRIM")
+
+
+def _flush_fill_stamp(ticker: str, pending: dict | None) -> None:
+    """Writes the orders.fill_time_complete stamp a fill write handed back
+    (stamp_out), once: after the BUY's stop work and its alerts, at the end of
+    the SELL branch, or from execute_approved's finally on any path that left
+    before them. The same value and row as the fill write's own stamp, unless
+    a reconcile write changed the row's filled_qty in between (then none, as
+    its reset would have left; db.write_deferred_fill_stamp). Never raises."""
+    if not pending:
+        return
+    item = dict(pending)
+    pending.clear()
+    try:
+        import db
+        db.write_deferred_fill_stamp(item["order_id"], item["complete"], item.get("filled_qty"),
+                                     reset=bool(item.get("reset")))
+    except Exception as e:
+        log.warning(f"[{ticker}] fill_time_complete stamp for order row "
+                    f"{item.get('order_id')} failed: {e}")
+
+
 # The _outcome reason prefix for a fill whose recording was left to reconcile:
 # the order filled, so callers record the approval APPROVED, not FAILED.
 _LEFT_TO_RECONCILE = "skipped: fill left to reconcile"
@@ -437,7 +481,7 @@ def approval_outcome(success: bool) -> tuple[str, str | None]:
 
 
 def _write_trade_row(ticker: str, early: dict, order_result: dict, filled_qty: float,
-                     **trade) -> bool:
+                     connect_retry: bool = True, **trade) -> bool:
     """Write the execution path's trade row. For a row marked trade_pending,
     the note is cleared and the trade row inserted in one transaction
     (db.claim_and_log_trade), so it and reconcile's recovery can't both book
@@ -447,15 +491,19 @@ def _write_trade_row(ticker: str, early: dict, order_result: dict, filled_qty: f
     transaction fails, nothing is written or spilled, the note stays and
     reconcile books the trade after its delay; the caller still does the stop
     work now (reconcile's later stop work sizes to what resting stops leave,
-    and the outcome row is written once per approval). Never raises."""
+    and the outcome row is written once per approval). Never raises.
+    connect_retry=False: one connect attempt, for a trade row written while
+    the fill's shares wait for their stop (a failure is spilled, or left
+    trade_pending for reconcile, as after the retries)."""
     import db
     if not early.get("trade_pending"):
         # The row written before the fill wait, when there is one; without
         # it the orders row is written after the trade row and this is NULL.
-        db.log_trade(**trade, order_row_id=early.get("id") or None)
+        db.log_trade(**trade, order_row_id=early.get("id") or None, connect_retry=connect_retry)
         return True
     try:
-        r = db.claim_and_log_trade(early["id"], None, **trade, order_row_id=early["id"])
+        r = db.claim_and_log_trade(early["id"], None, **trade, order_row_id=early["id"],
+                                   connect_retry=connect_retry)
     except Exception as e:
         log.error(f"[{ticker}] trade row transaction for order row {early['id']} raised: {e}")
         r = None
@@ -769,7 +817,8 @@ def _write_stop_record(ticker: str, **fields) -> bool:
     delayed by a retry here."""
     import db
     try:
-        ok = db.upsert_position_stop(ticker=ticker, **fields)
+        # One connect attempt: the stop is placed after this (connect_retry).
+        ok = db.upsert_position_stop(ticker=ticker, connect_retry=False, **fields)
     except Exception as e:
         log.error(f"[{ticker}] stop record write failed ({type(e).__name__}: {e}); "
                   f"placing the stop anyway")
@@ -1167,7 +1216,7 @@ def _restore_stop_after_failed_sell(ticker: str, floor: float | None = None) -> 
         _queue_coverage_recheck(ticker, cancelling)
         # Placed: a record write failure must not read as a failed restore (M227).
         _record_placed_stop(ticker, "Stop restore after a failed sell", result.get("order_id"),
-                            [("order id", lambda: db.set_stop_broker_order_id(ticker, result["order_id"]))]
+                            [("order id", lambda: db.set_stop_broker_order_id(ticker, result["order_id"], strict=True))]
                             + _raise_record_writes(ticker, px, record_px, stop_rec))
         log.info(f"[{ticker}] Sell failed; stop restored @ ${px:.2f} for {qty} shares")
     except Exception as e:
@@ -2247,7 +2296,17 @@ def _record_entry_ref_age(ticker: str, approval: dict, action: str, ref: dict | 
                        if res and ref.get("order_type") != "BRACKET" else None),
             "submit_attempted": ref.get("order_type") is not None,
             "submit_error": ref.get("submit_error"), "outcome_reason": last_outcome_reason(),
-            "ref_error": ref.get("error")})
+            "ref_error": ref.get("error"),
+            # Latency ledger (config LATENCY_RECORD_ENABLED; None when off,
+            # on a bracket, or when no stop place loop ran): _note_stop_done.
+            "fill_to_stop_ms": ref.get("fill_to_stop_ms"),
+            "stop_place_outcome": ref.get("stop_place_outcome"),
+            "stop_place_attempts": ref.get("stop_place_attempts"),
+            # True: the fill's completeness stamp was written after the stop
+            # (config.FILL_STAMP_AFTER_STOP), so fill_to_stop_ms leaves out its
+            # transaction; False: written with the fill (counted in it); None:
+            # no fill write reached.
+            "fill_stamp_after_stop": ref.get("fill_stamp_after_stop")})
         age = extra["ref_age_s"]
         db.log_activity_queued(
             "entry_ref_age", ticker,
@@ -2258,6 +2317,42 @@ def _record_entry_ref_age(ticker: str, approval: dict, action: str, ref: dict | 
     except Exception as e:
         log.warning(f"[{ticker}] entry reference record failed: {e}")
         return False
+
+
+def _note_fill_seen(ref: dict | None) -> None:
+    """Record only (config LATENCY_RECORD_ENABLED): stamps the monotonic time
+    the market order call returned (its fill wait over) on the entry_ref
+    dict, for _note_stop_done. A clock read, no I/O, so it can stand before
+    the stop. Never raises."""
+    try:
+        import config
+        if isinstance(ref, dict) and getattr(config, "LATENCY_RECORD_ENABLED", False):
+            import time
+            ref["_fill_seen_mono"] = time.monotonic()
+    except Exception:
+        pass
+
+
+def _note_stop_done(ref: dict | None, outcome: str | None, attempts: int | None) -> None:
+    """Record only (config LATENCY_RECORD_ENABLED): at the end of an OPEN/ADD
+    market BUY's stop place loop, sets ref's fill_to_stop_ms (monotonic ms,
+    1 dp, from _note_fill_seen's stamp: the trade and order row writes, the
+    whole-position stop work, the stop record write and the place attempts),
+    stop_place_outcome (placed / queued / unknown / failed) and
+    stop_place_attempts, for the entry_ref_age row written from the finally.
+    A clock read, no I/O. Never raises."""
+    try:
+        import config
+        if not isinstance(ref, dict) or not getattr(config, "LATENCY_RECORD_ENABLED", False):
+            return
+        import time
+        seen = ref.get("_fill_seen_mono")
+        ref["fill_to_stop_ms"] = (round((time.monotonic() - seen) * 1000.0, 1)
+                                  if isinstance(seen, float) else None)
+        ref["stop_place_outcome"] = outcome
+        ref["stop_place_attempts"] = attempts
+    except Exception:
+        pass
 
 
 def _record_add_lot_r(ticker: str, approval: dict, placed_stop, new_lot_entry, new_lot_stop,
@@ -2589,6 +2684,170 @@ def _risk_per_share(approval: dict, fill: float | None) -> tuple[float | None, f
     return planned, at_fill
 
 
+def _stale_sizing_qty_fields(qty: float, sized: float, fresh: float, stop: float,
+                             fresh_stop: float, dollar_amount) -> dict:
+    """At the fresh price: the % change in risk per share to the stop
+    (fresh - fresh_stop) against the planned (sized - stop, the approval's
+    stop), and the % difference
+    from qty of two would-be qtys, whole shares:
+      budget: the same realized risk dollars (qty x planned risk per share)
+        at the fresh risk per share;
+      capped: the smaller of that and the sizing dollar amount at the fresh
+        price (risk_json.dollar_amount: the allocation, or qty x the sizing
+        price where size_position's risk cap bound), as size_position takes
+        the smaller of its allocation and risk share counts. None when the
+        dollar amount is unknown.
+    Which one is the right comparison is not decided here. All None when the
+    stop is not below the sizing price or fresh_stop not below the fresh
+    price. Raises on bad input."""
+    import math
+    out = {"risk_per_share_change_pct": None, "budget_qty_vs_actual_pct": None,
+           "capped_qty_vs_actual_pct": None}
+    if not (stop > 0 and fresh_stop > 0 and sized > stop and fresh > fresh_stop and qty > 0):
+        return out
+    planned, at_fresh = sized - stop, fresh - fresh_stop
+    out["risk_per_share_change_pct"] = round((at_fresh / planned - 1) * 100, 3)
+    budget = math.floor(qty * planned / at_fresh + 1e-9)
+    out["budget_qty_vs_actual_pct"] = round((budget - qty) / qty * 100, 3)
+    dollars = float(dollar_amount or 0)
+    if dollars > 0 and math.isfinite(dollars):
+        capped = min(budget, int(dollars / fresh))
+        out["capped_qty_vs_actual_pct"] = round((capped - qty) / qty * 100, 3)
+    return out
+
+
+def _stale_sizing_drift_record(approval: dict, action: str, shares, price_at_sizing,
+                               fresh_price, pq: dict | None, trigger: str | None = None,
+                               gap_retry_attempt=None, price_retry_attempt=None) -> dict | None:
+    """The stale-sizing drift record (record only; see
+    _stale_sizing_drift_shadow), or None when the sizing price's source was
+    known, fresh and not the daily-bar fallback, or a price is missing.
+
+    Sizing source: risk_json.arrival (sizing_price_source,
+    sizing_price_is_stale); its bar source from
+    risk_json.price_source_buy.fresh_quote_source (crew's sizing quote,
+    PRICE_SOURCE_BUY_SHADOW_ENABLED), else risk_json.arrival.
+    sizing_price_quote_source. Fresh: the pre-order quote execution already
+    read (pq). The qty fields (_stale_sizing_qty_fields) are given twice: at
+    the approval's stop ("raw") and at the stop execution would place for a
+    fill at the fresh price (_anchored_stop, as _risk_per_share does), which
+    moves a stop left at or within 1% under a lower fill. trigger,
+    gap_retry_attempt and price_retry_attempt are execute_approved's, since
+    one approval can reach this step once per gap re-check. Percentages and
+    flags only: no prices or share counts. Raises on bad input; the caller
+    swallows it."""
+    import math
+    risk_json = approval.get("risk_json") or {}
+    arr = risk_json.get("arrival") if isinstance(risk_json.get("arrival"), dict) else {}
+    psb = (risk_json.get("price_source_buy")
+           if isinstance(risk_json.get("price_source_buy"), dict) else {})
+    src = arr.get("sizing_price_source")
+    stale = arr.get("sizing_price_is_stale")
+    bars = psb.get("fresh_quote_source") or arr.get("sizing_price_quote_source")
+    reasons = []
+    if src is None:
+        reasons.append("unknown")
+    if stale is True:
+        reasons.append("stale")
+    if bars == "daily_fallback":
+        reasons.append("daily_fallback")
+    sized, fresh = float(price_at_sizing or 0), float(fresh_price or 0)
+    if not reasons or not (sized > 0 and fresh > 0 and math.isfinite(sized) and math.isfinite(fresh)):
+        return None
+    stop = float(approval.get("stop_loss_price") or risk_json.get("stop_loss_price") or 0)
+    qty = float(shares or 0)
+    rec = {"approval_id": approval.get("id"), "action": action, "trigger": trigger,
+           "gap_retry_attempt": gap_retry_attempt, "price_retry_attempt": price_retry_attempt,
+           "reasons": reasons, "sizing_price_source": src, "sizing_price_is_stale": stale,
+           "sizing_price_quote_source": bars,
+           "fresh_source": (pq or {}).get("price_source"),
+           "fresh_age_min": (pq or {}).get("age_minutes"),
+           "fresh_is_stale": (pq or {}).get("is_stale"),
+           "drift_pct": round((fresh - sized) / sized * 100, 3),
+           "stop_known": stop > 0, "stop_below_fresh": (fresh > stop) if stop > 0 else None,
+           "stop_anchored": None, "mode": "shadow"}
+    raw = _stale_sizing_qty_fields(qty, sized, fresh, stop, stop, risk_json.get("dollar_amount"))
+    rec.update({f"{k}_raw": v for k, v in raw.items()})
+    anchored_stop = _anchored_stop(stop, sized, fresh) if stop > 0 else stop
+    rec["stop_anchored"] = (anchored_stop != stop) if stop > 0 else None
+    rec.update(_stale_sizing_qty_fields(qty, sized, fresh, stop, anchored_stop,
+                                        risk_json.get("dollar_amount")))
+    return rec
+
+
+def _stale_sizing_drift_shadow(ticker: str, approval: dict, action: str, shares,
+                               price_at_sizing, fresh_price, pq: dict | None,
+                               trigger: str | None = None, gap_retry_attempt=None,
+                               price_retry_attempt=None) -> list | None:
+    """Record only (config.STALE_SIZING_DRIFT_SHADOW_ENABLED): a BUY that
+    passed the drift guard although its sizing price came from a stale or
+    daily-bar-fallback quote, or from an unknown source, gets one queued
+    activity row (stage stale_sizing_drift; _stale_sizing_drift_record):
+    the sizing and fresh sources, the fresh quote's age, the signed drift,
+    execute_approved's trigger and retry counts, and at the fresh price the
+    % change in risk per share to the stop and the % difference from the
+    approval's qty at this step (before the execution cash re-check) of the
+    qty the same realized risk budget would buy and of that qty capped by
+    the sizing dollar amount, at the approval's stop and at the anchored
+    stop. The quote is the one execution already read: no broker call. The
+    order, its qty, stop and timing are unchanged. Never raises.
+
+    Returns the args for _queue_stale_sizing_yahoo when a row was queued
+    (None otherwise): execute_approved publishes them from its finally,
+    after the order call and everything after it, so no broker publish sits
+    on the order path. seen_at in them is now, the quote-read time; the
+    attempt numbers let a reader pair the two rows of one execution."""
+    try:
+        import config
+        if not getattr(config, "STALE_SIZING_DRIFT_SHADOW_ENABLED", False):
+            return
+        rec = _stale_sizing_drift_record(approval, action, shares, price_at_sizing,
+                                         fresh_price, pq, trigger, gap_retry_attempt,
+                                         price_retry_attempt)
+        if rec is None:
+            return
+        import db
+        rec["env"] = db.TRADING_ENV
+        db.log_activity_queued(
+            "stale_sizing_drift", ticker,
+            f"{action} sized on a {'/'.join(rec['reasons'])} price passed the drift guard "
+            f"(drift {rec['drift_pct']:+.2f}%)", "neutral", rec)
+        from datetime import datetime as _dt, timezone as _tz
+        return [ticker, approval.get("id"), _dt.now(_tz.utc).isoformat(),
+                float(price_at_sizing), float(fresh_price),
+                (pq or {}).get("age_minutes"), (pq or {}).get("price_source"),
+                gap_retry_attempt, price_retry_attempt]
+    except Exception as e:
+        try:
+            log.warning(f"[{ticker}] stale sizing drift record not written: {type(e).__name__}")
+        except Exception:
+            pass
+    return None
+
+
+def _queue_stale_sizing_yahoo(args: list | None) -> None:
+    """Record only: publish tasks.stale_sizing_yahoo_shadow (ops, expires
+    600 s, through tasks.publish_bounded: one attempt, about
+    config.BROKER_PUBLISH_TIMEOUT_S on a refused or silent broker, at most
+    about 2 s on a slow one) with _stale_sizing_drift_shadow's args. The
+    task compares Yahoo's 1-minute bar at the quote-read time with the
+    sizing and fresh prices (the fresh IBKR bar is delayed data); join key
+    approval_id. Called from execute_approved's finally, after the order.
+    Never raises."""
+    if not args:
+        return
+    try:
+        from tasks import publish_bounded, stale_sizing_yahoo_shadow
+        st = publish_bounded(stale_sizing_yahoo_shadow, args, queue="ops", expires=600)
+        if st != "ok":
+            log.info(f"[{args[0]}] stale sizing Yahoo shadow not queued: {st}")
+    except Exception as e:
+        try:
+            log.debug(f"[{args[0]}] stale sizing Yahoo shadow not queued: {type(e).__name__}")
+        except Exception:
+            pass
+
+
 def _log_skipped_sell(ticker: str, action: str, shares, approval: dict) -> None:
     """Log-only (audit A0903-4): a TRIM/EXIT decided while the market is
     closed is dropped, where a buy is deferred to the open. Record the
@@ -2650,13 +2909,19 @@ def _stale_buy_outcome(ticker: str, approval: dict, action: str, pq: dict | None
     shown = _price_text(price)
     try:   # log-only: would a Yahoo quote have been fresh? (off the order path)
         from datetime import datetime as _dt, timezone as _tz
-        from tasks import stale_quote_fallback_shadow
-        # retry=False: a slow broker must not hold the order path (m545)
-        stale_quote_fallback_shadow.apply_async(
-            args=[ticker, approval.get("id"), price_retry_attempt,
-                  pq.get("age_minutes") if pq else None, _dt.now(_tz.utc).isoformat(),
-                  price_at_sizing, pq.get("price_source") if pq else no_quote],
-            queue="ops", expires=600, retry=False)
+        from tasks import publish_bounded, stale_quote_fallback_shadow
+        # A slow broker must not hold this path (m545): publish_bounded makes
+        # one attempt with 0.5 s connect/socket timeouts, about 0.5 s on a
+        # refused or silent broker and at most about 2 s on a slow one
+        # (retry=False alone took about 6 s refused and over 60 s silent).
+        st = publish_bounded(
+            stale_quote_fallback_shadow,
+            [ticker, approval.get("id"), price_retry_attempt,
+             pq.get("age_minutes") if pq else None, _dt.now(_tz.utc).isoformat(),
+             price_at_sizing, pq.get("price_source") if pq else no_quote],
+            queue="ops", expires=600)
+        if st != "ok":
+            log.info(f"[{ticker}] quote fallback shadow not queued: {st}")
     except Exception as e:
         log.debug(f"[{ticker}] quote fallback shadow not queued: {e}")
     if price_retry_attempt < STALE_PRICE_MAX_RETRIES:
@@ -2768,6 +3033,8 @@ def execute_approved(
     action    = approval["action"]
     risk_json = approval.get("risk_json") or {}
     entry_ref = None   # an OPEN/ADD's price references at submit (record only)
+    fill_stamp = None  # a fill write's deferred completeness stamp (_flush_fill_stamp)
+    stale_yahoo_args = None   # published from the finally, after the order (record only)
 
     # Pre-flight: verify IBKR is reachable before touching the market
     try:
@@ -3121,6 +3388,16 @@ def execute_approved(
                     f"(was ${price_at_sizing:.2f}, now ${current_price_pre:.2f}) — proceeding anyway"
                 )
 
+        # Record only: a BUY sized on a stale, daily-bar or unknown-source
+        # price that passed the drift guard (no broker call; never raises).
+        if side == "BUY":
+            try:
+                stale_yahoo_args = _stale_sizing_drift_shadow(
+                    ticker, approval, action, shares, price_at_sizing, current_price_pre, pq,
+                    trigger, gap_retry_attempt, price_retry_attempt)
+            except Exception as e:
+                log.warning(f"[{ticker}] stale sizing drift record raised: {type(e).__name__}")
+
         # Opening-gap confirmation — added 2026-07-29 after TER: a stock
         # that gaps hard on an overnight catalyst can give the entire move
         # back within the first half hour once real regular-session volume
@@ -3350,6 +3627,9 @@ def execute_approved(
             if side == "BUY" and action in ("ADD", "OPEN"):
                 held_before_order = _held_before_order(ticker)
             on_submitted, early = _early_order_row(
+                # One connect attempt where a stop follows the fill: not an
+                # EXIT, nor a TRIM of the whole position (nothing left to stop).
+                connect_retry=action == "EXIT" or (side == "SELL" and shares >= owned - 1e-6),
                 ticker=ticker, side=side, order_type="MARKET", qty=shares,
                 decision_price=price_at_sizing, approval_id=approval["id"], intent=action,
                 submitted_at=submitted_at, submit_price=current_price_pre,
@@ -3375,6 +3655,7 @@ def execute_approved(
                 raise
             if entry_ref is not None:
                 entry_ref["order_result"] = order_result
+                _note_fill_seen(entry_ref)   # record only: a clock read
             log.info(f"[{ticker}] Order submitted: {side} {shares} shares (id={order_result['order_id']})")
             _recover_early_row(ticker, side, early, order_result)
             if side == "BUY" and early.get("id") and not early.get("held_stored"):
@@ -3439,9 +3720,17 @@ def execute_approved(
             # entry+stop pairing atomically, so assume the requested size.
             filled_qty = shares
 
+        # The fill writes' completeness stamp waits until after the stop
+        # (config.FILL_STAMP_AFTER_STOP); None: written with the fill, as before.
+        fill_stamp = {} if _stamp_after_stop(side, action, bracket_used) else None
+        if entry_ref is not None:
+            # Record only: which order this row's fill_to_stop_ms measured
+            # (deferred: without the stamp's own transaction).
+            entry_ref["fill_stamp_after_stop"] = fill_stamp is not None
         if early["id"]:
             # The order row first, then the trade row (see _mark_early_row_filled).
-            if not _mark_early_row_filled(ticker, early, order_result, filled_qty, shares):
+            if not _mark_early_row_filled(ticker, early, order_result, filled_qty, shares,
+                                          **_stamp_kw(fill_stamp)):
                 _store_held_before(held_retry_id, ticker, held_before_order)   # 04ah, for reconcile
                 return _outcome(f"{_LEFT_TO_RECONCILE} (order row already adopted)")
 
@@ -3455,8 +3744,14 @@ def execute_approved(
         # Every trigger named: the retries used to read "approved via Telegram"
         # too (professor M134). A deferred retry may come from either path.
         trigger_label = _TRIGGER_LABELS.get(trigger, f"executed (trigger={trigger})")
+        # The writes before the stop make one connect attempt where the
+        # fill's shares wait for it: not a bracket (its stop is at the
+        # broker), not an EXIT and not a sale of the whole position (nothing
+        # is left to stop).
+        log_retry = (bracket_used or action == "EXIT"
+                     or (side == "SELL" and filled_qty >= owned - 1e-6))
         if not _write_trade_row(
-                ticker, early, order_result, filled_qty,
+                ticker, early, order_result, filled_qty, connect_retry=log_retry,
                 symbol=ticker,
                 side=side,
                 quantity=filled_qty,
@@ -3478,6 +3773,7 @@ def execute_approved(
                     decision_price=price_at_sizing, approval_id=approval["id"],
                     status="submitted", intent=action,
                     submitted_at=submitted_at, submit_price=current_price_pre,
+                    connect_retry=log_retry,
                 )
                 if side == "BUY":
                     held_retry_id = local_order_id   # stored after the stop is placed
@@ -3490,11 +3786,13 @@ def execute_approved(
                 # without a price is still a fill: record it with no price
                 # rather than leaving the row 'submitted' (professor run 17).
                 partial = not bracket_used and filled_qty < float(shares) - 1e-6
+                # One connect attempt: a stop may be placed after this.
                 if not db.update_order_fill(local_order_id, order_result.get("fill_price"),
                                             filled_qty, "partial" if partial else "filled",
                                             filled_at=order_result.get("fill_time"),
                                             filled_at_source=order_result.get("fill_time_source"),
-                                            fill_time_complete=order_result.get("fill_time_complete")):
+                                            fill_time_complete=order_result.get("fill_time_complete"),
+                                            connect_retry=False, **_stamp_kw(fill_stamp)):
                     # The row stays 'submitted'; say why (a note, not a status).
                     log.warning(f"[{ticker}] fill write failed for order row {local_order_id}")
                     db.set_order_reconcile_note(local_order_id, "fill_write_failed")
@@ -3645,7 +3943,7 @@ def execute_approved(
                                                            market_price=current_price)
                         _record_placed_stop(   # placed: a write failure is not "unprotected" (M227)
                             ticker, "Stop re-place after TRIM", new_stop.get("order_id"),
-                            [("order id", lambda: db.set_stop_broker_order_id(ticker, new_stop["order_id"]))]
+                            [("order id", lambda: db.set_stop_broker_order_id(ticker, new_stop["order_id"], strict=True))]
                             + _raise_record_writes(ticker, replace_px, stop_rec["stop_price"], stop_rec))
                         log.info(f"[{ticker}] Stop re-placed for {stop_qty:g} of the remaining {remaining:g} shares")
                     except Exception as e:
@@ -3681,6 +3979,9 @@ def execute_approved(
                                               exit_fill_complete=order_result.get("fill_time_complete"))
                     except Exception as e:
                         log.warning(f"[{ticker}] close_trade_outcome failed: {e}")
+            # The end of the SELL branch: a TRIM's deferred stamp, after its
+            # re-stop when shares remain (a no-op for an EXIT, never deferred).
+            _flush_fill_stamp(ticker, fill_stamp)
 
         # Log stop level and place stop order with IBKR.
         # Skipped when a bracket order already placed the stop atomically —
@@ -3798,6 +4099,7 @@ def execute_approved(
                         if stop_attempt < 3:
                             import time as _time
                             _time.sleep(2 * stop_attempt)
+                _note_stop_done(entry_ref, stop_outcome, stop_attempt)   # record only: a clock read
                 if _wants_coverage_recheck(prior_info):
                     # Right after the place, so a slow alert send below can't
                     # delay it; the finally queues it only if this didn't run.
@@ -3879,6 +4181,11 @@ def execute_approved(
                 # any raise in between: the texts _whole_position_stop held
                 # back. Once each; never raises.
                 tasks._send_alert_texts(prior_info.get("alerts_out") or [])
+                # After the stop work: the place loop, the record checks, the
+                # reprotect queueing and the alerts (or a raise among them):
+                # the deferred completeness stamp of this BUY's fill write.
+                # Never raises.
+                _flush_fill_stamp(ticker, fill_stamp)
                 stale = prior_info.get("stale_entry")
                 if stale:
                     # Record only, last: the stale_record_at_entry row
@@ -3953,6 +4260,8 @@ def execute_approved(
         log.error(f"[{ticker}] Order execution failed: {e}")
         return _outcome("failed: exception during execution")
     finally:
+        # A deferred stamp no stop flush wrote (an early return or a raise).
+        _flush_fill_stamp(ticker, fill_stamp)
         if entry_ref is not None:
             # Last, after the stop, outcome row and alert; a raise here must
             # not replace the return value.
@@ -3960,6 +4269,13 @@ def execute_approved(
                 _record_entry_ref_age(ticker, approval, action, entry_ref)
             except Exception as e:
                 log.warning(f"[{ticker}] entry reference record failed: {e}")
+        if stale_yahoo_args is not None:
+            # Last: the publish waits until the order call and all after it
+            # are done (or raised); a raise here must not replace the return.
+            try:
+                _queue_stale_sizing_yahoo(stale_yahoo_args)
+            except Exception:
+                pass
 
 
 def _stop_record_or_none(ticker: str) -> dict | None:
@@ -3997,9 +4313,33 @@ def execute_manual(
     position_stops (previously the dashboard's manual BUY skipped this
     entirely, leaving the position invisible to the trailing-stop monitor).
 
+    The work is _execute_manual_body, under this function's ticker lock.
+    config.FILL_STAMP_AFTER_STOP: the fill write's orders.fill_time_complete
+    stamp, when a stop may follow it (a BUY, or a SELL of less than the
+    position), is handed back and written here once the body returns or
+    raises: after its stop work and alerts (_flush_fill_stamp). Off: the
+    body writes it with the fill, as before.
+
     Returns {"success": bool, "filled_qty": float, "fill_price": float,
     "message": str, "stop_price": float | None}.
     """
+    import config
+    fill_stamp = {} if getattr(config, "FILL_STAMP_AFTER_STOP", False) else None
+    try:
+        return _execute_manual_body(ticker, side, qty, reason, bucket, conviction,
+                                    fill_stamp=fill_stamp)
+    finally:
+        _flush_fill_stamp(ticker, fill_stamp)   # never raises
+
+
+def _execute_manual_body(ticker: str, side: str, qty: float, reason: str,
+                         bucket: str, conviction: int,
+                         fill_stamp: dict | None = None) -> dict:
+    """execute_manual's work, under its ticker lock (see execute_manual).
+    bucket and conviction have no defaults here: execute_manual's are the
+    only ones (tasks reads its conviction default). fill_stamp: the dict a
+    deferred fill stamp is handed back into (the caller writes it), or None
+    to write it with the fill."""
     import ibkr
     import tasks
     import db
@@ -4091,6 +4431,9 @@ def execute_manual(
                 "message": f"Order submission failed: {e}"}
     submitted_at = _now_utc()   # record-keeping only (orders.submitted_at)
     on_submitted, early = _early_order_row(
+        # One connect attempt where a stop follows the fill: a BUY, or a SELL
+        # of less than the position (its stop was cancelled above).
+        connect_retry=not (side == "BUY" or qty < owned - 1e-6),
         ticker=ticker, side=side, order_type="MARKET", qty=qty, intent=order_intent,
         submitted_at=submitted_at, submit_price=quote_price,
     )
@@ -4140,16 +4483,27 @@ def execute_manual(
                            f"confirmed within the wait window. No trade recorded; a late fill "
                            f"is reconciled automatically — check TWS.{stop_note}"}
 
+    # The completeness stamp waits for the stop work when one may follow (a
+    # BUY, or a SELL of less than the position: the same test as the one
+    # connect attempt below) and there is one to write; execute_manual
+    # writes it after the body. Otherwise the fill writes are as before: a
+    # SELL of the whole position stays inline even when the re-read below
+    # then finds shares left to re-stop (accepted).
+    stamp_out = (fill_stamp if order_result.get("fill_time_complete") is not None
+                 and (side == "BUY" or filled_qty < owned - 1e-6) else None)
     if early["id"]:
         # The order row first, then the trade row (see _mark_early_row_filled).
-        if not _mark_early_row_filled(ticker, early, order_result, filled_qty, qty):
+        if not _mark_early_row_filled(ticker, early, order_result, filled_qty, qty,
+                                      **_stamp_kw(stamp_out)):
             return {"success": False, "filled_qty": filled_qty,
                     "fill_price": order_result.get("fill_price"), "stop_price": None,
                     "message": f"{side} {ticker} filled {filled_qty:g}, but reconcile had already "
                                f"taken over its order row, so reconcile records the fill and the "
                                f"stop. Nothing was recorded here; check TWS."}
     fill_price = order_result.get("fill_price") or ibkr.get_latest_price(ticker) or 0.0
-    if not _write_trade_row(ticker, early, order_result, filled_qty,
+    # As the order row above: one connect attempt while shares wait for a stop.
+    log_retry = not (side == "BUY" or filled_qty < owned - 1e-6)
+    if not _write_trade_row(ticker, early, order_result, filled_qty, connect_retry=log_retry,
                             symbol=ticker, side=side, quantity=filled_qty, price=fill_price,
                             reason=reason,
                             price_source="fill" if order_result.get("fill_price") else
@@ -4164,15 +4518,17 @@ def execute_manual(
             ticker=ticker, side=side, order_type="MARKET", qty=qty,
             broker_order_id=order_result.get("order_id"), perm_id=order_result.get("perm_id"),
             status="submitted", intent=order_intent,
-            submitted_at=submitted_at, submit_price=quote_price)
+            submitted_at=submitted_at, submit_price=quote_price, connect_retry=log_retry)
         if not early["id"] and local_order_id > 0 and filled_qty > 0:
             # A part fill stays 'partial' so reconcile books the rest (M53);
             # a fill confirmed without a price is recorded with none.
+            # One connect attempt: a stop may be placed after this.
             if not db.update_order_fill(local_order_id, order_result.get("fill_price"), filled_qty,
                                         "partial" if filled_qty < float(qty) - 1e-6 else "filled",
                                         filled_at=order_result.get("fill_time"),
                                         filled_at_source=order_result.get("fill_time_source"),
-                                        fill_time_complete=order_result.get("fill_time_complete")):
+                                        fill_time_complete=order_result.get("fill_time_complete"),
+                                        connect_retry=False, **_stamp_kw(stamp_out)):
                 log.warning(f"[{ticker}] fill write failed for order row {local_order_id}")
                 db.set_order_reconcile_note(local_order_id, "fill_write_failed")
     except Exception as e:
@@ -4254,7 +4610,7 @@ def execute_manual(
                                                        market_price=fill_price)
                     _record_placed_stop(   # placed: a write failure is not "unprotected" (M227)
                         ticker, "Stop re-place after a manual sell", new_stop.get("order_id"),
-                        [("order id", lambda: db.set_stop_broker_order_id(ticker, new_stop["order_id"]))]
+                        [("order id", lambda: db.set_stop_broker_order_id(ticker, new_stop["order_id"], strict=True))]
                         + _raise_record_writes(ticker, replace_px, stop_rec["stop_price"], stop_rec))
                 except Exception as e:
                     log.error(f"[{ticker}] Failed to re-place stop after manual sell: {e}")

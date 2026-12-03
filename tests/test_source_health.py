@@ -648,3 +648,128 @@ class TestStaleInTheDailyRecord:
             return ["fred:VIXCLS"]
         digest = self._task(daily)
         assert digest.call_args.kwargs["dead_sources"] == ["fred:VIXCLS (stale 2.5 d)"]
+
+
+class TestLatePolls:
+    """Record only (audit 2026-11-27 18:53 #2): the earlier days' day fields
+    the record drops are carried into its row as late_polls first; dead,
+    stale and the streak book are computed as before."""
+
+    def _run(self, now, state):
+        rows = []
+        with patch("db.get_state_strict", side_effect=lambda k, d=None: state.get(k, d)), \
+             patch("db.set_state", side_effect=lambda k, v: state.__setitem__(k, v)), \
+             patch("db.log_activity_direct",
+                   side_effect=lambda *a, **k: rows.append(a) or True):
+            dead = sh.daily_record(now=now)
+        return dead, rows
+
+    def test_polls_after_the_record_are_carried_as_late(self, fake):
+        state = {}
+        d0 = _T - timedelta(days=1)                       # Mon 11-23 16:15 EST
+        _day(fake, "fred:VIXCLS", d0, [sh.OK, sh.OK])
+        self._run(d0, state)
+        _day(fake, "fred:VIXCLS", d0 + timedelta(minutes=46), [sh.OK, sh.EMPTY])   # 17:01
+        _day(fake, "fred:VIXCLS", _T, [sh.OK])
+        dead, rows = self._run(_T, state)
+        lp = rows[0][4]["late_polls"]["fred:VIXCLS"]["2026-11-23"]
+        assert lp["status"] == "late"
+        assert lp["final"] == {"ok": 3, "empty": 1, "error": 0, "blocked": 0}
+        assert lp["at_record"] == {"ok": 2, "empty": 0, "error": 0, "blocked": 0}
+        assert lp["late"] == {"ok": 1, "empty": 1, "error": 0, "blocked": 0}
+        assert not any(f.startswith("day:2026-11-23") for f in _h(fake, "fred:VIXCLS"))
+        assert rows[0][4]["sources"]["fred:VIXCLS"]["polls"] == 1      # today only, as before
+
+    def test_a_weekend_with_no_record_has_no_snapshot(self, fake):
+        state = {}
+        fri = datetime(2026, 11, 20, 21, 15, tzinfo=timezone.utc)
+        _day(fake, "news:yfinance", fri, [sh.OK])
+        self._run(fri, state)
+        _day(fake, "news:yfinance", fri + timedelta(hours=1), [sh.ERROR])
+        _day(fake, "news:yfinance", fri + timedelta(days=1), [sh.OK, sh.OK])
+        _day(fake, "news:yfinance", fri + timedelta(days=2), [sh.EMPTY])
+        mon = fri + timedelta(days=3)
+        _day(fake, "news:yfinance", mon, [sh.OK])
+        dead, rows = self._run(mon, state)
+        lp = rows[0][4]["late_polls"]["news:yfinance"]
+        assert sorted(lp) == ["2026-11-20", "2026-11-21", "2026-11-22"]
+        assert lp["2026-11-20"]["late"] == {"ok": 0, "empty": 0, "error": 1, "blocked": 0}
+        for d, final in (("2026-11-21", {"ok": 2, "empty": 0, "error": 0, "blocked": 0}),
+                         ("2026-11-22", {"ok": 0, "empty": 1, "error": 0, "blocked": 0})):
+            assert lp[d] == {"final": final, "at_record": None, "late": None,
+                             "status": "no_snapshot"}
+
+    def test_a_book_from_before_counted_reads_no_snapshot(self, fake):
+        state = {"source_health_live": json.dumps({"edgar": {"dead_sessions": 0,
+                                                             "last_session": "2026-11-23"}})}
+        _day(fake, "edgar", _T - timedelta(days=1), [sh.OK])
+        _day(fake, "edgar", _T, [sh.OK])
+        dead, rows = self._run(_T, state)
+        assert rows[0][4]["late_polls"]["edgar"]["2026-11-23"]["status"] == "no_snapshot"
+        assert json.loads(state["source_health_live"])["edgar"]["counted"] == {
+            "day": "2026-11-24", "ok": 1, "empty": 0, "error": 0, "blocked": 0}
+
+    def test_an_unreadable_book_is_said_and_not_overwritten(self, fake):
+        state = {"source_health_live": "not json"}
+        _day(fake, "options", _T - timedelta(days=1), [sh.EMPTY])
+        _day(fake, "options", _T, [sh.OK])
+        dead, rows = self._run(_T, state)
+        row = rows[0][4]
+        assert row["read"] == "book_unreadable"
+        assert row["late_polls"]["options"]["2026-11-23"]["status"] == "book_unreadable"
+        assert row["late_polls"]["options"]["2026-11-23"]["final"]["empty"] == 1
+        assert state["source_health_live"] == "not json"
+
+    def test_a_same_day_rerun_carries_nothing_new(self, fake):
+        state = {}
+        _day(fake, "polygon", _T, [sh.OK])
+        self._run(_T, state)
+        _day(fake, "polygon", _T + timedelta(minutes=30), [sh.ERROR])
+        dead, rows = self._run(_T + timedelta(minutes=30), state)
+        assert rows[0][4]["late_polls"] == {}
+        assert json.loads(state["source_health_live"])["polygon"]["counted"]["error"] == 1
+
+    def test_judgement_dead_stale_and_the_book_are_unchanged(self, fake, monkeypatch):
+        def scenario():
+            r = _FakeRedis()
+            monkeypatch.setattr(sh, "_redis", lambda: r)
+            st, out = {}, []
+            for d, outs in ((2, [sh.ERROR]), (1, [sh.ERROR, sh.EMPTY]), (0, [sh.ERROR])):
+                t = _T - timedelta(days=d)
+                _day(r, "analyst_ratings", t, outs)
+                _day(r, "edgar", t, [sh.OK])
+                out.append(self._run(t, st))
+                _day(r, "analyst_ratings", t + timedelta(hours=1), [sh.OK])   # after the record
+            return out, st, r
+        with_lp, st1, r1 = scenario()
+        monkeypatch.setattr(sh, "_late_polls", lambda *a, **k: {})
+        without, st2, r2 = scenario()
+        for (d1, rows1), (d2, rows2) in zip(with_lp, without):
+            assert d1 == d2
+            a, b = dict(rows1[0][4]), dict(rows2[0][4])
+            assert b.pop("late_polls") == {}
+            a.pop("late_polls")
+            assert a == b and rows1[0][:4] == rows2[0][:4]
+        assert json.loads(st1["source_health_live"]) == json.loads(st2["source_health_live"])
+        assert r1.h == r2.h                      # the same fields dropped
+        lp = with_lp[2][1][0][4]["late_polls"]["analyst_ratings"]["2026-11-23"]
+        assert lp["late"]["ok"] == 1 and lp["at_record"]["ok"] == 0
+
+    def test_late_polls_never_raises_and_ignores_odd_fields(self):
+        assert sh._late_polls(None, None, "2026-11-24", True) == {"error": "TypeError"}
+        h = {"day:bad": "3", "day:2026-11-23:ok": "2", "day:2026-11-23:x:y": "1",
+             "day:2026-11-24:ok": "5", "last_poll_at": "t"}
+        out = sh._late_polls(h, {"counted": "junk"}, "2026-11-24", True)
+        assert list(out) == ["2026-11-23"] and out["2026-11-23"]["status"] == "no_snapshot"
+        assert out["2026-11-23"]["final"] == {"ok": 2, "empty": 0, "error": 0, "blocked": 0}
+
+    def test_the_row_carries_counts_only(self, fake):
+        state = {}
+        _day(fake, "options", _T - timedelta(days=1), [sh.EMPTY])
+        self._run(_T - timedelta(days=1), state)
+        _day(fake, "options", _T, [sh.OK])
+        dead, rows = self._run(_T, state)
+        rec = rows[0][4]["late_polls"]["options"]["2026-11-23"]
+        assert set(rec) == {"final", "at_record", "late", "status"}
+        for k in ("final", "at_record", "late"):
+            assert set(rec[k]) == set(sh.OUTCOMES) and all(isinstance(v, int) for v in rec[k].values())

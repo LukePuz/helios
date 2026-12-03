@@ -93,8 +93,10 @@ def screen_event_only(event: dict) -> dict:
                                                         screening.get("reason"))}
             except Exception as e:
                 log.debug(f"[{ticker}] own_ticker record failed: {e}")
-            # Record only: deal / offering / guidance-withdrawal terms in the
-            # title, whatever the reason says (agents/material_event.py).
+            # Record only: deal / offering / guidance-withdrawal / management-
+            # change / legal / credit-rating terms in the title, whatever the
+            # reason says
+            # (agents/material_event.py).
             # Read by nothing; the screen above is unchanged.
             try:
                 from agents.material_event import material_event_record
@@ -109,6 +111,7 @@ def screen_event_only(event: dict) -> dict:
             db.log_signal(ticker, "SCREENED_OUT", 0.0, reason,
                           model=prov.get("model"), provenance=prov or None,
                           decision={**event_item_fields(event),
+                                    **published_at_fields(event),
                                     "urgency": screening.get("urgency"),
                                     "new_fact": screening.get("new_fact")})
         except Exception as e:
@@ -124,6 +127,7 @@ def screen_event_only(event: dict) -> dict:
             db.log_signal(ticker, "SCREENED_IN", 0.0, str(screening.get("reason") or "")[:500],
                           model=prov.get("model"), provenance=prov or None,
                           decision={**event_item_fields(event),
+                                    **published_at_fields(event),
                                     "urgency": screening.get("urgency"),
                                     "new_fact": screening.get("new_fact")})
         except Exception as e:
@@ -157,6 +161,31 @@ def event_item_fields(event) -> dict:
             "url": str(event.get("url") or "")[:300] or None,
             "item_id": str(item_id)[:300] if item_id else None,
             "form": event.get("form") or event.get("type")}
+
+
+PUBLISHED_AT_CAP = 64     # characters of the feed's published_at kept on a screen row
+
+
+def published_at_fields(event) -> dict:
+    """Record only, on the SCREENED_IN / SCREENED_OUT row's decision: the
+    item's published_at exactly as the feed gave it (ingestion/news.py: an
+    ISO string or None), never parsed, and published_at_status: "present"
+    (a non-empty string, kept to PUBLISHED_AT_CAP characters), "none" (the
+    key is there with None or ""), "absent" (no such key: a source that
+    doesn't set it), "not_string" (another type; published_at is then
+    None) or "error" (reading the event raised). Read by nothing; no key,
+    sha, prompt or dedup sees it. Never raises."""
+    try:
+        if not isinstance(event, dict) or "published_at" not in event:
+            return {"published_at": None, "published_at_status": "absent"}
+        v = event.get("published_at")
+        if v is None or v == "":
+            return {"published_at": None, "published_at_status": "none"}
+        if not isinstance(v, str):
+            return {"published_at": None, "published_at_status": "not_string"}
+        return {"published_at": v[:PUBLISHED_AT_CAP], "published_at_status": "present"}
+    except Exception:
+        return {"published_at": None, "published_at_status": "error"}
 
 
 # The zone a source's naive time is in, where that source's own code fixes
@@ -196,21 +225,52 @@ def _as_of_utc(info: dict | None) -> datetime | None:
     return None
 
 
+def _quote_age_s(info: dict | None, built_at: str | None) -> float | None:
+    """For a latest_quote price: seconds from the quote's bar time to
+    built_at, 1 dp, read the way market_data.get_priced_quote ages it for
+    is_stale: a bar time with its offset exactly, a naive label (a daily
+    bar's date-only time: 00:00 on that date) as UTC. None for the other
+    sources or when either time is missing. Never raises."""
+    from datetime import date as _date
+    try:
+        info = info or {}
+        if info.get("source") != "latest_quote" or not built_at:
+            return None
+        t = info.get("as_of_utc") or info.get("as_of")
+        if isinstance(t, str):
+            t = datetime.fromisoformat(t.replace("Z", "+00:00"))
+        if isinstance(t, _date) and not isinstance(t, datetime):
+            t = datetime(t.year, t.month, t.day)
+        if not isinstance(t, datetime):
+            return None
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
+        built = datetime.fromisoformat(str(built_at).replace("Z", "+00:00"))
+        return round((built - t).total_seconds(), 1)
+    except Exception:
+        return None
+
+
 def _brief_price_record(info: dict | None, built_at: str | None) -> dict:
     """trigger keys for the brief's price (record only): brief_price_source,
     brief_price_as_of (UTC ISO), brief_price_age_s (built_at minus as_of, in
-    seconds, 1 dp), brief_price_is_stale and brief_price_quote_source (the
+    seconds, 1 dp), brief_price_is_stale, brief_price_quote_source (the
     latest quote's own bars: "1min" or "daily_fallback", the prior session's
     daily close, as at the open when IBKR returns no 1-min bars; None for
-    the other sources), from _get_price's info. The time is _as_of_utc's:
-    None (with the age) when the source's zone is not known. None where
-    unknown. Never raises."""
+    the other sources) and brief_price_quote_age_s (_quote_age_s: that
+    quote's age as market_data reads it, also when its bar time has no
+    zone; equal to brief_price_age_s when brief_price_as_of is set, else a
+    naive label read as UTC), from _get_price's info. The time is
+    _as_of_utc's: None (with the age) when the source's zone is not known.
+    None where unknown. Never raises."""
     out = {"brief_price_source": None, "brief_price_as_of": None, "brief_price_age_s": None,
-           "brief_price_is_stale": None, "brief_price_quote_source": None}
+           "brief_price_is_stale": None, "brief_price_quote_source": None,
+           "brief_price_quote_age_s": None}
     try:
         info = info or {}
         out["brief_price_source"] = info.get("source")
         out["brief_price_quote_source"] = info.get("quote_price_source")
+        out["brief_price_quote_age_s"] = _quote_age_s(info, built_at)
         st = info.get("is_stale")
         out["brief_price_is_stale"] = bool(st) if st is not None else None
         as_of = _as_of_utc(info)
@@ -222,6 +282,138 @@ def _brief_price_record(info: dict | None, built_at: str | None) -> dict:
     except Exception as e:
         log.debug(f"brief price record unavailable: {e}")
     return out
+
+
+def _brief_price_stale_record(rec: dict | None, built_at: str | None) -> dict:
+    """Record only (audit 2026-11-26-1053 #6a): a staleness flag for every
+    brief price source, beside brief_price_is_stale, which only the latest
+    quote sets and which stays as it is (readers act on it). Keys:
+      brief_price_session_open: market_calendar.is_regular_session at
+        built_at in ET (True/False; None without built_at or past the
+        calendar's last year);
+      brief_price_stale_derived: market_data.get_priced_quote's is_stale rule
+        applied to the brief: True when brief_price_age_s is over
+        STALE_AFTER_MINUTES (20) x 60 s, or when built_at is outside a
+        regular session (so every pre-market and after-hours brief is stale,
+        as the latest quote's flag is); False when the age is known, at or
+        under that, and the session is open; None when the age is unknown,
+        or it is under the bar and the session is unknown.
+    The age bar and the out-of-session rule are market_data's; another rule
+    can be scored from the two recorded inputs. Nothing reads it. Never
+    raises."""
+    out = {"brief_price_session_open": None, "brief_price_stale_derived": None}
+    try:
+        from zoneinfo import ZoneInfo
+        from market_calendar import is_regular_session
+        if built_at:
+            built = datetime.fromisoformat(str(built_at).replace("Z", "+00:00"))
+            if built.tzinfo is None:
+                built = built.replace(tzinfo=timezone.utc)
+            out["brief_price_session_open"] = is_regular_session(
+                built.astimezone(ZoneInfo("America/New_York")))
+        age = (rec or {}).get("brief_price_age_s")
+        if isinstance(age, bool) or not isinstance(age, (int, float)):
+            return out
+        from market_data import STALE_AFTER_MINUTES
+        session = out["brief_price_session_open"]
+        if age > STALE_AFTER_MINUTES * 60 or session is False:
+            out["brief_price_stale_derived"] = True
+        elif session is True:
+            out["brief_price_stale_derived"] = False
+    except Exception as e:
+        log.debug(f"brief price stale record unavailable: {e}")
+    return out
+
+
+def _price_predates_event_record(rec: dict | None) -> dict:
+    """Record only (audit 2026-11-26-1653 #2): how far the brief's price time
+    lies before the item's own time. brief_price_stale_derived says the
+    session was closed; this says whether any trade the brief saw came after
+    the item. Keys:
+      price_predates_event_as_of: the trigger's brief_price_as_of, as stored;
+      price_predates_event_time: the trigger's event_time, as stored;
+      price_predates_event_h: event_time minus brief_price_as_of, in hours
+        (2 dp; positive when the price is older than the item);
+      after_last_trade: True when the item's time is later than the price's
+        (the brief's price reflects no trade after the item), False when it
+        is the same or earlier.
+    The last two are None when either time is missing or does not parse, or
+    when event_time is a bare date (a filing_date or "date" key holds a day,
+    not a time; _arrival_record's rule). No bar is applied here. Nothing
+    reads it. Never raises."""
+    out = {"price_predates_event_as_of": None, "price_predates_event_time": None,
+           "price_predates_event_h": None, "after_last_trade": None}
+    try:
+        rec = rec or {}
+        as_of, ev = rec.get("brief_price_as_of"), rec.get("event_time")
+        out["price_predates_event_as_of"] = as_of
+        out["price_predates_event_time"] = ev
+        if not as_of or not ev or re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(ev).strip()):
+            return out
+        a, e = _parse_when(as_of), _parse_when(ev)
+        if a is None or e is None:
+            return out
+        secs = (e - a).total_seconds()
+        out["price_predates_event_h"] = round(secs / 3600, 2)
+        out["after_last_trade"] = secs > 0
+    except Exception as e:
+        log.debug(f"price predates event record unavailable: {e}")
+    return out
+
+
+def _brief_yahoo_due(info: dict | None, now=None) -> bool:
+    """True when the brief price is the latest quote's daily-bar fallback,
+    flagged stale, during regular hours: the prior close served after the
+    open, before IBKR has 1-minute bars. Never raises."""
+    try:
+        info = info or {}
+        if not (info.get("source") == "latest_quote"
+                and info.get("quote_price_source") == "daily_fallback"
+                and info.get("is_stale") is True):
+            return False
+        from market_data import is_market_hours
+        return bool(is_market_hours(now))
+    except Exception:
+        return False
+
+
+def _brief_yahoo_queue(ticker: str, price, info: dict | None, built_at: str | None,
+                       now=None) -> dict | None:
+    """Record only (config.BRIEF_PRICE_YAHOO_SHADOW_ENABLED): when the brief
+    price is a stale daily-bar fallback in regular hours (_brief_yahoo_due),
+    queue tasks.brief_price_yahoo_shadow on ops, which reads Yahoo's last
+    1-minute bar at or before built_at and writes one activity_feed row
+    (stage brief_price_yahoo; join key ticker + brief_built_at). No Yahoo
+    read here: yfinance's cookie and crumb requests ignore the request
+    timeout (30 s each in 1.8.0), and a daemon-thread read segfaulted in
+    pyarrow (roadmap 04d). Published through tasks.publish_bounded, so a
+    refused or silent broker holds the verdict about
+    config.BROKER_PUBLISH_TIMEOUT_S, a slow but answering one at most
+    about 2 s. Returns the provenance.trigger.brief_price_yahoo marker
+    {"status": "queued" | "not_queued", "queued_at", "error"}; None when the
+    switch is off or the price is not that fallback. The brief, its price,
+    sizing and routing are unchanged. Never raises."""
+    try:
+        import config
+        if not getattr(config, "BRIEF_PRICE_YAHOO_SHADOW_ENABLED", False):
+            return None
+        if not price or not _brief_yahoo_due(info, now):
+            return None
+        queued_at = (now or datetime.now(timezone.utc)).isoformat()
+        out = {"status": "queued", "queued_at": queued_at, "error": None}
+        try:
+            from tasks import brief_price_yahoo_shadow, publish_bounded
+            st = publish_bounded(brief_price_yahoo_shadow, [ticker, float(price), built_at, queued_at],
+                                 queue="ops", expires=600)
+        except Exception as e:
+            st = f"error:{type(e).__name__}"
+        if st != "ok":
+            out.update(status="not_queued", error=st.split(":", 1)[-1])
+            log.info(f"[{ticker}] brief Yahoo shadow not queued: {st}")
+        return out
+    except Exception as e:
+        log.debug(f"[{ticker}] brief Yahoo shadow not recorded: {e}")
+        return None
 
 
 # Read-through record (record only; config.READ_THROUGH_RECORD_ENABLED): which
@@ -394,6 +586,9 @@ def deep_analyze(event: dict, screening: dict | None = None) -> dict:
         client = None
         brief_error = type(e).__name__
     brief_built_at = datetime.now(timezone.utc).isoformat()
+    # Record only: when the brief price is the stale daily-bar fallback in
+    # regular hours, queue the Yahoo comparison on ops (no read here).
+    brief_yahoo = _brief_yahoo_queue(ticker, brief_price, price_info, brief_built_at)
 
     # Build a candidate-like dict from the event (for analyst interface)
     from knowledge_loader import get_watchlist_entry
@@ -427,6 +622,8 @@ def deep_analyze(event: dict, screening: dict | None = None) -> dict:
         trigger["screener_prompt_template_sha"] = sprov.get("prompt_template_sha")
         # Why the keyword fallback judged it (None: the 7B did); M275 alert.
         trigger["screener_fallback_reason"] = sprov.get("fallback_reason")
+        # Record only (audit 2026-11-26-1253 #3): how the 7B call ended.
+        trigger["screener_fallback_cause"] = sprov.get("fallback_cause")
         # Log-only: the fallback brief (event text only, no book or price).
         trigger["brief_degraded"] = brief_error is not None
         trigger["brief_built_at"] = brief_built_at
@@ -435,6 +632,14 @@ def deep_analyze(event: dict, screening: dict | None = None) -> dict:
         # brief's price, that source's own time, its age when the brief was
         # built, and the latest quote's stale flag. None where unknown.
         trigger.update(_brief_price_record(price_info, brief_built_at))
+        # Record only (audit 2026-11-26-1053 #6a): a derived stale flag for
+        # every source; brief_price_is_stale above is unchanged.
+        trigger.update(_brief_price_stale_record(trigger, brief_built_at))
+        # Record only (audit 2026-11-26-1653 #2): the brief price's time
+        # against the item's own time, in hours, and whether the item came
+        # after the last trade the brief saw.
+        trigger.update(_price_predates_event_record(trigger))
+        trigger["brief_price_yahoo"] = brief_yahoo
         if brief_error:
             trigger["brief_error"] = brief_error
         # Record only: would this story be skipped as a repeat or as stale?
@@ -503,7 +708,8 @@ def _log_route_exit(ticker: str, kind: str, result: dict, reason: str,
 
 
 _VERDICT_ONLY_PROVENANCE = ("plan", "brief_exposure", "gate_flags", "tighten_sizing_shadow",
-                            "sell_confirm", "buy_confirm", "scan_reasons", "regime_entry")
+                            "sell_confirm", "buy_confirm", "scan_reasons", "regime_entry",
+                            "held_udr")
 
 
 def _route_row_fields(result: dict, kind: str, decision_extra: dict | None = None) -> dict:
@@ -664,7 +870,9 @@ def _earnings_timing(ticker: str, earnings_date) -> dict:
     """Log-only (limitations audits 2026-11-08 13:18 #3/#6): when in the day
     the print falls, from yfinance's earnings_dates row on the calendar date:
     AMC at or after 16:00 ET, BMO before 09:30, "during" between, "unknown"
-    at midnight (no time given). The calendar marks every date confirmed;
+    at midnight (no time given). With config.EARLY_CLOSE_AWARE_SESSION on,
+    AMC starts at the date's own close from market_calendar (13:00 on an
+    NYSE early close); off, 16:00 as before. The calendar marks every date confirmed;
     this source gives no estimate flag either, so is_estimate stays None.
     Read on the calling thread (a daemon-thread version segfaulted in
     pyarrow, roadmap 04d); yfinance bounds the request itself. Held
@@ -681,15 +889,21 @@ def _earnings_timing(ticker: str, earnings_date) -> dict:
         return out
     try:
         import math
+        import config
         et = ZoneInfo("America/New_York")
         for ts, row in (df.iterrows() if df is not None else []):
             at = ts.to_pydatetime().astimezone(et)
             if str(at.date()) != str(earnings_date):
                 continue
             mins = at.hour * 60 + at.minute
+            amc_from = 960
+            if getattr(config, "EARLY_CLOSE_AWARE_SESSION", False):
+                from market_calendar import EARLY_CLOSE, NYSE_EARLY_CLOSES
+                if at.date() in NYSE_EARLY_CLOSES:
+                    amc_from = EARLY_CLOSE.hour * 60 + EARLY_CLOSE.minute
             out["event_at"] = at.isoformat()
             out["time_of_day"] = ("unknown" if mins == 0 else "BMO" if mins < 570
-                                  else "AMC" if mins >= 960 else "during")
+                                  else "AMC" if mins >= amc_from else "during")
             rep = row.get("Reported EPS")
             out["reported"] = rep is not None and not (isinstance(rep, float) and math.isnan(rep))
             out["status"] = "ok"
@@ -1603,8 +1817,10 @@ def _arrival_record(result: dict, price: float, price_info: dict | None = None) 
     sizing_price_source (which source answered), sizing_bar_time (that
     source's bar time in UTC, ISO, by _as_of_utc; None when the source gives
     none or its zone is unknown), sizing_price_age_s (sizing_at minus sizing_bar_time, 1 dp) and
-    sizing_price_is_stale (the latest quote's flag, else None). All None when
-    no info is passed. Never raises."""
+    sizing_price_is_stale (the latest quote's flag, else None) and
+    sizing_price_quote_source (the latest quote's own bars: "1min" or
+    "daily_fallback"; None for the other sources). All None when no info is
+    passed. Never raises."""
     from datetime import datetime, timezone
     rec = {"brief_price": None, "brief_built_at": None, "event_time": None,
            "event_time_source": None, "event_time_date_only": None,
@@ -1612,10 +1828,11 @@ def _arrival_record(result: dict, price: float, price_info: dict | None = None) 
            "move_brief_to_sizing_pct": None, "minutes_brief_to_sizing": None,
            "minutes_event_to_sizing": None,
            "sizing_price_source": None, "sizing_bar_time": None, "sizing_price_age_s": None,
-           "sizing_price_is_stale": None}
+           "sizing_price_is_stale": None, "sizing_price_quote_source": None}
     try:
         info = price_info or {}
         rec["sizing_price_source"] = info.get("source")
+        rec["sizing_price_quote_source"] = info.get("quote_price_source")
         st = info.get("is_stale")
         rec["sizing_price_is_stale"] = bool(st) if st is not None else None
         bt = _as_of_utc(info)   # the brief record's rule: a zone-less time stays None
@@ -2428,6 +2645,34 @@ def _add_guard_record(ticker: str, result: dict, sizing: dict | None,
         return rec
     except Exception as e:
         return {"add_guard_error": type(e).__name__}
+
+
+def _correlation_pairs_keys(corr: dict) -> dict:
+    """Record only (CORRELATION_PAIRS_RECORD_ENABLED; off: {}): the keys
+    correlation_cut gains from check_correlation's "pairs". pairs_basis is
+    "returns" when the return-correlation loop ran, "not_computed" when the
+    check took another path (positions unreadable, no positions, or the
+    sector fallback), or None when the record failed. pairs_checked,
+    pairs_skipped, skip_reasons, skipped_with, not_checked, self_pair and
+    self_pair_counted are None unless the basis is "returns"; pairs_error is
+    None or the error class. Never raises."""
+    try:
+        import config
+        if not getattr(config, "CORRELATION_PAIRS_RECORD_ENABLED", False):
+            return {}
+    except Exception:
+        return {}
+    keys = ("pairs_checked", "pairs_skipped", "skip_reasons", "skipped_with", "not_checked",
+            "self_pair", "self_pair_counted")
+    try:
+        p = corr.get("pairs")
+        if isinstance(p, dict):
+            return {"pairs_basis": "returns", **{k: p.get(k) for k in keys}, "pairs_error": None}
+        if corr.get("pairs_error"):
+            return {"pairs_basis": None, **dict.fromkeys(keys), "pairs_error": corr["pairs_error"]}
+        return {"pairs_basis": "not_computed", **dict.fromkeys(keys), "pairs_error": None}
+    except Exception as e:
+        return {"pairs_basis": None, **dict.fromkeys(keys), "pairs_error": type(e).__name__}
 
 
 def _apply_micro_name_cap(rm, ticker: str, sizing: dict, price: float, result: dict) -> bool:
@@ -3981,6 +4226,153 @@ def _entry_gate(ticker: str, result: dict, stop_rec: dict | None, trend: dict | 
         return False
 
 
+GATE_ROUTE_VERSION = 1
+# Sell verdicts: they route to the order path, so the record reads nothing.
+_GATE_ROUTE_SELL_ACTIONS = ("TRIM", "EXIT", "SELL")
+
+
+def _gate_route_record(ticker: str, action: str | None, held: bool,
+                       held_basis: list | None = None, now=None) -> dict | None:
+    """Record only (config GATE_ROUTE_SHADOW_ENABLED; roadmap 04ee): would
+    the live buy-side gates have blocked an OPEN/ADD of ticker at this
+    moment, whatever this verdict's action? analyst._analyze_inner calls it
+    after the 72B reply (nothing is read in front of the call) and stores it
+    on the verdict row only, as decision.gate_route; nothing reads it back.
+
+    Not evaluated for an OPEN/ADD verdict ({"evaluated": False, "basis":
+    "route"}): the route's own ENTRY_GATE_BLOCKED / ROUTE_APPROVAL_PENDING
+    row holds that outcome (scripts/gate_route_readout.py joins it by
+    prompt_sha), so the buy path gains no read and no delay. Not evaluated
+    for a sell verdict, TRIM / EXIT / SELL ({"evaluated": False, "basis":
+    "sell"}): it routes to the order path, and a buy gate says nothing about
+    a sell. For the verdicts that don't route (HOLD, WATCH, PASS and any
+    other; "evaluated": True), the same inputs, read by the same functions,
+    as _route_to_approval's buy path, judged by the gate's own rule
+    functions (no threshold here), each statement under a server-side
+    statement timeout of GATE_ROUTE_READ_TIMEOUT_MS (db.statement_bound,
+    db.price_history_bound; a timed-out read is a failed read, as below).
+    The timeout bounds each statement, not getting a connection from the
+    pool, the pool's health check, pooler queueing or a network stall; up
+    to five statements run (the approval check, get_last_broker_exit's two,
+    the stock's bars and the market ticker's):
+      - approval_pending: db.has_active_approval(strict=True); an unreadable
+        read blocks, as the route's buy path fails closed on it;
+      - stopout: db.get_last_broker_exit over _stopout_lookback_days(), as
+        _stopout_reentry_shadow reads it (with that shadow switched off the
+        live gate gets no record and does not block, and neither does this),
+        judged by _stopout_gate_hit at STOPOUT_REENTRY_GATE_DAYS;
+      - trend: _entry_trend_check (one cached price_history read) while
+        ENTRY_TREND_GATE_ENABLED and ENTRY_QUALITY_SHADOW_ENABLED are on,
+        judged by _trend_gate_eval (which reads the market ticker only when
+        the stock itself would be blocked). A raise there makes the live
+        _entry_gate let the buy through, so the stop-out and trend blocks
+        are then dropped here too (gate_error).
+    Writes nothing: no shadow row, no ENTRY_GATE_BLOCKED row, no reclaim
+    book, no activity row, no Telegram, no counter. not_evaluated lists the
+    live checks left out: the rebuy cooldown (it compares the buy's
+    conviction with a prior approval's) and, with ADD_LOSER_GATE_MODE
+    "enforce", the add-to-loser half (it reads the broker's average cost).
+
+    gate_would_block: any gate blocks; gates: those that do, in the route's
+    order, gate the first; reason: their reason texts as the route words
+    them; would_skip: blocked and not held; would_reroute: blocked and held
+    (held as the verdict's held test, held_basis its reasons). Never raises:
+    an internal error returns {"version", "error"}."""
+    import time as _time
+    t0 = _time.monotonic()
+    try:
+        import config
+        if not getattr(config, "GATE_ROUTE_SHADOW_ENABLED", False):
+            return None
+        import db
+        days = getattr(config, "STOPOUT_REENTRY_GATE_DAYS", 0)
+        trend_on = getattr(config, "ENTRY_TREND_GATE_ENABLED", False)
+        max_age = getattr(config, "ENTRY_TREND_GATE_MAX_BAR_AGE_DAYS", 5)
+        market_ticker = getattr(config, "ENTRY_TREND_GATE_MARKET_TICKER", "")
+        held = bool(held)
+        rec = {"version": GATE_ROUTE_VERSION, "verdict_action": action, "held": held,
+               "held_basis": list(held_basis or [])}
+        if action in ("OPEN", "ADD"):
+            return {**rec, "evaluated": False, "basis": "route"}
+        if action in _GATE_ROUTE_SELL_ACTIONS:
+            return {**rec, "evaluated": False, "basis": "sell"}
+        rec.update(evaluated=True, not_evaluated=["rebuy_cooldown"])
+        timeout_ms = int(getattr(config, "GATE_ROUTE_READ_TIMEOUT_MS", 1000))
+        rec["read_timeout_ms"] = timeout_ms
+        if getattr(config, "ADD_LOSER_GATE_MODE", None) == "enforce":
+            rec["not_evaluated"].append("add_loser")
+        gates, blocks = [], []
+
+        try:
+            with db.statement_bound(timeout_ms):
+                pending = bool(db.has_active_approval(ticker, strict=True))
+            rec["approval_pending"] = {"read": "ok", "blocked": pending}
+            if pending:
+                gates.append("approval_pending")
+                blocks.append("active approval already pending")
+        except Exception as e:
+            rec["approval_pending"] = {"read": f"error: {type(e).__name__}", "blocked": True}
+            gates.append("approval_pending")
+            blocks.append(f"pending-approval check unreadable: {type(e).__name__}")
+
+        entry_gates, entry_blocks = [], []
+        stop = {"days": days, "read": "gate_off", "hours_since": None, "exit_at": None,
+                "blocked": False}
+        if days and days > 0:
+            if getattr(config, "STOPOUT_REENTRY_SHADOW_ENABLED", False):
+                try:
+                    with db.statement_bound(timeout_ms):
+                        ex = db.get_last_broker_exit(ticker, _stopout_lookback_days(), strict=True)
+                    srec = {**(ex or {}), "read": "ok"}
+                except Exception as e:
+                    srec = {"read": f"error: {type(e).__name__}"}
+            else:
+                srec = {"read": "shadow_off"}
+            hit = _stopout_gate_hit(srec, days)
+            hrs = srec.get("hours_since")
+            stop.update(read=srec.get("read"), hours_since=hrs, exit_at=srec.get("exit_at"),
+                        blocked=hit)
+            if hit:
+                entry_gates.append("stopout")
+                entry_blocks.append(f"{hrs:.1f} h after an exit the bot did not place (gate {days} d)")
+        rec["stopout"] = stop
+
+        if trend_on and getattr(config, "ENTRY_QUALITY_SHADOW_ENABLED", False):
+            try:
+                # Both bar reads (the stock, and the market ticker inside
+                # _trend_gate_eval) under the bound.
+                with db.price_history_bound(timeout_ms):
+                    t = _entry_trend_check(ticker, now=now)
+                    hit, rec["trend"] = _trend_gate_eval(t, max_age, market_ticker)
+                market = rec["trend"]["market"]
+                if hit:
+                    entry_gates.append("trend")
+                    entry_blocks.append(
+                        f"close {t.get('pct_vs_sma50')}% vs the 50-day and "
+                        f"{t.get('pct_vs_sma200')}% vs the 200-day average"
+                        + (f", with {market_ticker} {market['pct_vs_sma200']}% vs its 200-day"
+                           if market else ""))
+            except Exception as e:
+                rec["trend"] = {"error": type(e).__name__}
+                rec["gate_error"] = type(e).__name__
+                entry_gates, entry_blocks = [], []
+        else:
+            rec["trend"] = {"read": "gate_off" if not trend_on else "shadow_off", "blocked": False}
+
+        gates += entry_gates
+        blocks += entry_blocks
+        rec.update({"gate_would_block": bool(gates), "gates": gates,
+                    "gate": gates[0] if gates else None,
+                    "reason": "; ".join(blocks) if blocks else None,
+                    "would_skip": bool(gates) and not held,
+                    "would_reroute": bool(gates) and held})
+        rec["elapsed_ms"] = round((_time.monotonic() - t0) * 1000)
+        return rec
+    except Exception as e:
+        log.warning(f"[{ticker}] gate route record failed: {type(e).__name__}: {e}")
+        return {"version": GATE_ROUTE_VERSION, "error": type(e).__name__}
+
+
 # Reclaim shadow for gate-blocked buys (config ENTRY_GATE_RECLAIM_SHADOW_*).
 # Record only: one record per blocked ticker in system_state under this key;
 # the nightly check logs activity_feed rows under _RECLAIM_STAGE.
@@ -4239,6 +4631,28 @@ def _reclaim_gates_pass(ticker: str, gates: list) -> dict:
     return out
 
 
+def _nonfinite_close(v) -> bool:
+    """True for a NaN or infinite number (a stored close can be NaN, and NaN
+    is truthy, so `if close` lets it through); None and non-numbers are not.
+    Never raises."""
+    import math
+    if v is None or isinstance(v, bool):
+        return False
+    try:
+        return not math.isfinite(float(v))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _nonfinite_side(base, close) -> str | None:
+    """"base" or "forward" when that close is NaN or infinite (the base
+    first), else None: the forward shadows below then write a nonfinite row
+    instead of a NaN move."""
+    if _nonfinite_close(base):
+        return "base"
+    return "forward" if _nonfinite_close(close) else None
+
+
 def _check_entry_gate_reclaims(today=None) -> int:
     """Record only, nightly after refresh_price_history (beside
     tasks._check_pending_entries, on the bars just stored). For each record
@@ -4300,6 +4714,8 @@ def _check_entry_gate_reclaims(today=None) -> int:
         updates = {}   # ticker -> (blocked_at seen, record to keep or None)
 
         def pct(a, b):
+            if _nonfinite_close(a) or _nonfinite_close(b):
+                return None
             return round((a / b - 1) * 100, 2) if a and b else None
         for ticker, rec in book.items():
             try:
@@ -4335,7 +4751,7 @@ def _check_entry_gate_reclaims(today=None) -> int:
                              "path": p.get("path"), "verdict_at": p.get("verdict_at"),
                              "blocked_at": p.get("blocked_at"), "block_et_date": p.get("et_date"),
                              "base_close": p_base, "base_bar_date": p_base_d,
-                             "base_source": p_src,
+                             "base_source": p_src, "nonfinite": _nonfinite_close(p_base),
                              "forward_logged": sorted(k for k in p_logged if k.startswith("forward_")),
                              "reclaimed": "reclaim" in p_logged, "logged": p_logged,
                              "sessions_elapsed": len(ran),
@@ -4351,12 +4767,20 @@ def _check_entry_gate_reclaims(today=None) -> int:
                     rec["superseded_pending"] = still
                 else:
                     rec.pop("superseded_pending", None)
+                fallback = "last cached close before the block's ET date"
+                if _nonfinite_close(rec.get("base_close")) and rec.get("base_source") == fallback:
+                    for k_ in ("base_bar_date", "base_close", "base_source"):
+                        rec.pop(k_, None)      # a cached base is re-read each run until finite
+                nf_base_d = None
                 if not rec.get("base_bar_date"):
                     before = [b for b in tb if b["date"] < str(rec.get("et_date"))]
-                    if before:
+                    if before and _nonfinite_close(before[-1]["close"]):
+                        nf_base_d = before[-1]["date"]   # not stored: a repaired bar is read next run
+                    elif before:
                         rec["base_bar_date"], rec["base_close"] = before[-1]["date"], before[-1]["close"]
-                        rec["base_source"] = "last cached close before the block's ET date"
-                base_d, base = rec.get("base_bar_date"), rec.get("base_close")
+                        rec["base_source"] = fallback
+                base_d, base = ((rec.get("base_bar_date"), rec.get("base_close")) if nf_base_d is None
+                                else (nf_base_d, float("nan")))
                 after = [b for b in tb if base_d and b["date"] > str(base_d)]
                 ident = f"{TRADING_ENV}:{ticker}:{rec['blocked_at']}"
                 common = {"gates": rec.get("gates"), "action": rec.get("action"),
@@ -4368,19 +4792,38 @@ def _check_entry_gate_reclaims(today=None) -> int:
                           "superseded_dropped": rec.get("superseded_dropped"),
                           "life_sessions": life, "env": TRADING_ENV}
 
-                def write(event, msg, fields):
+                def write(event, msg, fields, nonfinite=False):
+                    # nonfinite: a NaN or infinite close; the row has its own
+                    # key (once) and no logged mark, so a repaired bar still logs.
                     nonlocal logged
                     sk = f"{ident}:{event}"
                     if event in logged_ev or (done is not None and sk in done):
                         logged_ev.setdefault(event, "already written")
                         return
+                    if nonfinite:
+                        rec.setdefault("nonfinite_seen", {})[event] = today.isoformat()
+                        sk = f"{sk}:nonfinite"
+                        # No logged mark backs this row, so only the stage's
+                        # keys can dedup it: with them unreadable, skip it.
+                        if done is None or sk in done:
+                            return
                     if db.log_activity(_RECLAIM_STAGE, ticker, msg, "neutral",
-                                       {**common, "event": event, **fields, "shadow_key": sk}):
-                        logged_ev[event] = today.isoformat()
+                                       {**common, "event": event, "nonfinite": bool(nonfinite),
+                                        **fields, "shadow_key": sk}):
+                        if not nonfinite:
+                            logged_ev[event] = today.isoformat()
                         logged += 1
                 for n in _RECLAIM_FORWARD_SESSIONS:
                     if n <= life and len(after) >= n:
                         b = after[n - 1]
+                        side = _nonfinite_side(base, b["close"])
+                        if side:
+                            write(f"forward_{n}",
+                                  f"{n} sessions after the entry gate block: non-finite {side} close "
+                                  f"({b['date']}; record only)",
+                                  {"sessions": n, "bar_date": b["date"], "move_pct": None,
+                                   "nonfinite_side": side}, nonfinite=True)
+                            continue
                         write(f"forward_{n}",
                               f"{n} sessions after the entry gate block: {pct(b['close'], base)}% "
                               f"({b['date']}; record only)",
@@ -4392,11 +4835,20 @@ def _check_entry_gate_reclaims(today=None) -> int:
                         d = chk.get("bar_date") or after[-1]["date"]
                         upto = [b for b in after if b["date"] <= str(d)] or after
                         b = upto[-1]
-                        write("reclaim",
-                              f"every gate that blocked the {rec.get('action')} would pass on "
-                              f"{b['date']}: {pct(b['close'], base)}% since the block (record only)",
-                              {"reclaim_date": b["date"], "sessions": len(upto),
-                               "move_pct": pct(b["close"], base), "check": chk})
+                        side = _nonfinite_side(base, b["close"])
+                        if side:
+                            write("reclaim",
+                                  f"every gate that blocked the {rec.get('action')} would pass on "
+                                  f"{b['date']}: non-finite {side} close (record only)",
+                                  {"reclaim_date": b["date"], "sessions": len(upto), "move_pct": None,
+                                   "nonfinite_side": side, "check": chk}, nonfinite=True)
+                        else:
+                            write("reclaim",
+                                  f"every gate that blocked the {rec.get('action')} would pass on "
+                                  f"{b['date']}: {pct(b['close'], base)}% since the block "
+                                  f"(record only)",
+                                  {"reclaim_date": b["date"], "sessions": len(upto),
+                                   "move_pct": pct(b["close"], base), "check": chk})
                 expired = len(after) >= life
                 stale = False
                 try:
@@ -4409,7 +4861,10 @@ def _check_entry_gate_reclaims(today=None) -> int:
                           f"reclaimed {'reclaim' in logged_ev} (record only)",
                           {"sessions": len(after), "window_complete": expired,
                            "reclaimed": "reclaim" in logged_ev,
-                           "reclaim_logged": logged_ev.get("reclaim")})
+                           "reclaim_logged": logged_ev.get("reclaim"),
+                           # events whose close was non-finite and never logged
+                           "nonfinite_events": sorted(set(rec.get("nonfinite_seen") or {})
+                                                      - set(logged_ev))})
                     if "expired" in logged_ev and not rec.get("superseded_pending"):
                         updates[ticker] = (rec["blocked_at"], None)
                         continue
@@ -4634,6 +5089,8 @@ def _check_unrouted_verdict_forwards(today=None) -> int:
         updates = {}   # record id -> (verdict_at seen, record to keep or None)
 
         def pct(a, b):
+            if _nonfinite_close(a) or _nonfinite_close(b):
+                return None
             return round((a / b - 1) * 100, 2) if a and b else None
         for rid, rec in book.items():
             ticker = None
@@ -4644,14 +5101,21 @@ def _check_unrouted_verdict_forwards(today=None) -> int:
                 ticker = rec["ticker"]
                 logged_ev = rec.setdefault("logged", {})
                 tb = [b for b in bars.get(ticker, []) if b.get("date") and b.get("close")]
+                if _nonfinite_close(rec.get("base_close")):
+                    for k_ in ("base_bar_date", "base_close", "base_bar_matches"):
+                        rec.pop(k_, None)      # the cached base is re-read each run until finite
+                nf_base_d = None
                 if not rec.get("base_bar_date"):
                     bs = str(rec.get("base_session"))
                     if any(b["date"] >= bs for b in tb):
                         before = [b for b in tb if b["date"] <= bs]
-                        if before:
+                        if before and _nonfinite_close(before[-1]["close"]):
+                            nf_base_d = before[-1]["date"]   # not stored: a repaired bar is read next run
+                        elif before:
                             rec["base_bar_date"], rec["base_close"] = before[-1]["date"], before[-1]["close"]
                             rec["base_bar_matches"] = before[-1]["date"] == bs
-                base_d, base = rec.get("base_bar_date"), rec.get("base_close")
+                base_d, base = ((rec.get("base_bar_date"), rec.get("base_close")) if nf_base_d is None
+                                else (nf_base_d, float("nan")))
                 after = [b for b in tb if base_d and b["date"] > str(base_d)]
                 ident = f"{TRADING_ENV}:{ticker}:{rec.get('et_date')}"
                 common = {"action": rec.get("action"), "conviction": rec.get("conviction"),
@@ -4664,19 +5128,38 @@ def _check_unrouted_verdict_forwards(today=None) -> int:
                           "base_source": "verdict-time last completed close (cached bar)",
                           "life_sessions": life, "env": TRADING_ENV}
 
-                def write(event, msg, fields):
+                def write(event, msg, fields, nonfinite=False):
+                    # nonfinite: a NaN or infinite close; the row has its own
+                    # key (once) and no logged mark, so a repaired bar still logs.
                     nonlocal logged
                     sk = f"{ident}:{event}"
                     if event in logged_ev or (done is not None and sk in done):
                         logged_ev.setdefault(event, "already written")
                         return
+                    if nonfinite:
+                        rec.setdefault("nonfinite_seen", {})[event] = today.isoformat()
+                        sk = f"{sk}:nonfinite"
+                        # No logged mark backs this row, so only the stage's
+                        # keys can dedup it: with them unreadable, skip it.
+                        if done is None or sk in done:
+                            return
                     if db.log_activity(_UVF_STAGE, ticker, msg, "neutral",
-                                       {**common, "event": event, **fields, "shadow_key": sk}):
-                        logged_ev[event] = today.isoformat()
+                                       {**common, "event": event, "nonfinite": bool(nonfinite),
+                                        **fields, "shadow_key": sk}):
+                        if not nonfinite:
+                            logged_ev[event] = today.isoformat()
                         logged += 1
                 for n in _UVF_FORWARD_SESSIONS:
                     if len(after) >= n:
                         b = after[n - 1]
+                        side = _nonfinite_side(base, b["close"])
+                        if side:
+                            write(f"forward_{n}",
+                                  f"{n} sessions after a non-routed {rec.get('action')}: non-finite "
+                                  f"{side} close ({b['date']}; record only)",
+                                  {"sessions": n, "bar_date": b["date"], "move_pct": None,
+                                   "nonfinite_side": side}, nonfinite=True)
+                            continue
                         write(f"forward_{n}",
                               f"{n} sessions after a non-routed {rec.get('action')}: "
                               f"{pct(b['close'], base)}% ({b['date']}; record only)",
@@ -4691,7 +5174,10 @@ def _check_unrouted_verdict_forwards(today=None) -> int:
                           f"non-routed {rec.get('action')} record closed after {len(after)} sessions "
                           f"(record only)",
                           {"sessions": len(after), "window_complete": expired,
-                           "forward_logged": sorted(k for k in logged_ev if k.startswith("forward_"))})
+                           "forward_logged": sorted(k for k in logged_ev if k.startswith("forward_")),
+                           # events whose close was non-finite and never logged
+                           "nonfinite_events": sorted(set(rec.get("nonfinite_seen") or {})
+                                                      - set(logged_ev))})
                     if "expired" in logged_ev:
                         updates[rid] = (rec["verdict_at"], None)
                         continue
@@ -4867,6 +5353,83 @@ def _book_heat_record(ticker: str, sizing: dict) -> dict:
     return rec
 
 
+def _price_source_buy_record(result: dict, now=None) -> dict | None:
+    """Record only (roadmap 04ee, audit 2026-11-24-1056 #4): for an OPEN/ADD
+    at the entry path, whether the price the analyst read was a fallback.
+    From the verdict's own trigger record and the clock; no read of its own.
+    Keys:
+      brief_price_source, brief_price_quote_source, brief_price_is_stale,
+        brief_price_age_s: copied from provenance.trigger (None when the
+        verdict's path records no brief price);
+      rth: regular trading hours at this check, by the route-time clock and
+        the NYSE calendar with holidays and early closes
+        (market_data.is_market_hours);
+      minutes_since_open: minutes since 09:30 ET at this check (None before
+        the open or on a non-trading day; it keeps counting after the close,
+        e.g. 420.0 at 16:30; market_data.minutes_since_open);
+      reasons: "daily_fallback" (the brief's latest quote was the last daily
+        bar's close) and/or "stale_in_rth" (the brief price was flagged stale
+        and rth is True at this check, so a verdict written at 09:29 that
+        routes at 09:31 counts);
+      would_block_price_source: reasons is not empty; None when the trigger
+        has no brief price record.
+    The pct gap to a fresh price is added at sizing (_price_source_buy_fresh)
+    from the sizing quote the route already reads. None when
+    PRICE_SOURCE_BUY_SHADOW_ENABLED is off. Nothing reads it; a rule that
+    blocks on it would be a buy gate (Luke's). Never raises."""
+    try:
+        import config
+        if not getattr(config, "PRICE_SOURCE_BUY_SHADOW_ENABLED", False):
+            return None
+        from market_data import is_market_hours, minutes_since_open
+        prov = result.get("provenance")
+        trig = (prov.get("trigger") if isinstance(prov, dict) else None) or {}
+        now = now or datetime.now(timezone.utc)
+        rec = {k: trig.get(k) for k in ("brief_price_source", "brief_price_quote_source",
+                                        "brief_price_is_stale", "brief_price_age_s")}
+        rec["rth"] = bool(is_market_hours(now))
+        mso = minutes_since_open(now)
+        rec["minutes_since_open"] = round(float(mso), 1) if mso is not None else None
+        reasons = []
+        if rec["brief_price_quote_source"] == "daily_fallback":
+            reasons.append("daily_fallback")
+        if rec["brief_price_is_stale"] is True and rec["rth"]:
+            reasons.append("stale_in_rth")
+        rec["reasons"] = reasons
+        rec["would_block_price_source"] = (bool(reasons) if rec["brief_price_source"] is not None
+                                           or reasons else None)
+        rec.update(brief_vs_fresh_pct=None, fresh_source=None, fresh_quote_source=None,
+                   fresh_is_stale=None, fresh_at="gate: no fresh read")
+        return rec
+    except Exception as e:
+        return {"error": type(e).__name__}
+
+
+def _price_source_buy_fresh(rec: dict | None, result: dict, price, price_info: dict | None) -> dict | None:
+    """The price-source record with the gap to the sizing quote (the fresh
+    price the route already read): brief_vs_fresh_pct = (sizing price -
+    brief price) / brief price * 100, 3 dp, and that quote's own source,
+    bar source and stale flag. A copy; rec itself is unchanged. Never raises."""
+    if not isinstance(rec, dict) or "error" in rec:
+        return rec
+    out = dict(rec)
+    try:
+        import math
+        prov = result.get("provenance")
+        trig = (prov.get("trigger") if isinstance(prov, dict) else None) or {}
+        info = price_info or {}
+        bp = float(trig.get("brief_price") or 0)
+        px = float(price or 0)
+        out.update(fresh_at="sizing", fresh_source=info.get("source"),
+                   fresh_quote_source=info.get("quote_price_source"),
+                   fresh_is_stale=info.get("is_stale"))
+        if bp > 0 and px > 0 and math.isfinite(bp) and math.isfinite(px):
+            out["brief_vs_fresh_pct"] = round((px - bp) / bp * 100, 3)
+    except Exception as e:
+        out["fresh_error"] = type(e).__name__
+    return out
+
+
 def _route_to_approval(result: dict, regime: dict, trading_client) -> None:
     """
     Run risk sizing on an analyst recommendation and auto-execute it (paper
@@ -4908,6 +5471,7 @@ def _route_to_approval(result: dict, regime: dict, trading_client) -> None:
     # set past the rebuy cooldown; rx carries it onto the rows below.
     recheck, consensus, rx = None, None, {}
     add_loser = None   # the add-to-loser record (_add_loser_check), set at the entry gates
+    price_src = None   # the price-source record (_price_source_buy_record), record only
     if action == "ADD":
         _rule_shadow_average_down(ticker, bucket, trading_client)
 
@@ -4950,6 +5514,11 @@ def _route_to_approval(result: dict, regime: dict, trading_client) -> None:
         # key the approval's risk_json uses; an approval still gets it there.
         if (add_loser or {}).get("mode") == "shadow":
             rx["add_loser_gate"] = add_loser
+        # Record only: was the analyst's price a fallback? On every route row
+        # from here on, and with the sizing gap on the approval's risk_json.
+        price_src = _price_source_buy_record(result)
+        if price_src is not None:
+            rx["price_source_buy"] = price_src
         if _entry_gate(ticker, result, stop_rec, trend,
                        add_loser=add_loser if (add_loser or {}).get("mode") == "enforce" else None,
                        row_extra=rx):
@@ -5149,6 +5718,10 @@ def _route_to_approval(result: dict, regime: dict, trading_client) -> None:
         # Size the position — stamp the price used so execution can validate freshness
         sizing = rm.size_position(ticker, conviction, bucket, regime_str, price)
         sizing["price_at_sizing"] = price
+        # Record only (audit 2026-11-26-2253 #10): the regime packet already in
+        # hand, beside the multiplier size_position applied; sizing never reads it.
+        sizing["regime"] = regime_str
+        sizing["regime_confidence"] = regime.get("confidence")
         _attach_shadows(sizing, ticker, result, price, trading_client,
                         price_info=sizing_price_info)
         if recheck is not None:
@@ -5157,6 +5730,9 @@ def _route_to_approval(result: dict, regime: dict, trading_client) -> None:
             sizing["same_day_consensus"] = consensus
         if (add_loser or {}).get("mode") == "shadow":
             sizing["add_loser_gate"] = add_loser
+        if price_src is not None:
+            sizing["price_source_buy"] = _price_source_buy_fresh(price_src, result, price,
+                                                                 sizing_price_info)
         swap_sold = None   # the holding a swap sold for this buy, if any
         if sizing.get("shares_initial", 0) <= 0:
             # 2026-08-13: if this is specifically a cash shortage (not a
@@ -5244,6 +5820,8 @@ def _route_to_approval(result: dict, regime: dict, trading_client) -> None:
                         _wait_for_swap_cash(rm, cash_before, sell_result, ticker)
                         sizing = rm.size_position(ticker, conviction, bucket, regime_str, price)
                         sizing["price_at_sizing"] = price
+                        sizing["regime"] = regime_str                       # record only (#10)
+                        sizing["regime_confidence"] = regime.get("confidence")
                         _attach_shadows(sizing, ticker, result, price, trading_client,
                                         price_info=sizing_price_info)
                         if recheck is not None:
@@ -5252,6 +5830,9 @@ def _route_to_approval(result: dict, regime: dict, trading_client) -> None:
                             sizing["same_day_consensus"] = consensus
                         if (add_loser or {}).get("mode") == "shadow":
                             sizing["add_loser_gate"] = add_loser
+                        if price_src is not None:
+                            sizing["price_source_buy"] = _price_source_buy_fresh(
+                                price_src, result, price, sizing_price_info)
                         if sizing.get("shares_initial", 0) <= 0:
                             try:
                                 import alerts as alert_module
@@ -5396,6 +5977,7 @@ def _route_to_approval(result: dict, regime: dict, trading_client) -> None:
                 "order_pct_before": op, "order_pct_after": sizing.get("order_pct")}
         else:
             sizing["correlation_cut"] = {"applied": False, "reduce_by": corr.get("reduce_by")}
+        sizing["correlation_cut"].update(_correlation_pairs_keys(corr))   # record only; never raises
 
         # Last, so it bounds the final order (after the swap's re-size too).
         if _apply_micro_name_cap(rm, ticker, sizing, price, result):
@@ -5614,6 +6196,31 @@ def _aware_utc(t):
     return None
 
 
+# The Polygon endpoint template _get_price's snapshot call uses
+# (ingestion.polygon_stream.get_snapshot, its path less the ticker).
+_POLYGON_SNAPSHOT_TEMPLATE = "/v2/snapshot/locale/us/markets/stocks/tickers"
+
+
+def _polygon_snapshot_blocked() -> bool:
+    """True when config.POLYGON_SNAPSHOT_SKIP_AFTER_403 is on and this
+    process's polygon_stream._ENTITLEMENT_BLOCKED holds the snapshot
+    template, i.e. a snapshot call here already got 403 NOT_AUTHORIZED (the
+    plan doesn't include the endpoint). polygon_stream returns {} on that
+    every time, so skipping it gives _get_price the same price and info
+    without the round trip. The set is per process and starts empty, so a
+    restart tries the endpoint once again; a timeout or another error never
+    adds to it (no skip). polygon_stream logs the 403 once per process, as
+    before. False on any error. Never raises."""
+    try:
+        import config
+        if not getattr(config, "POLYGON_SNAPSHOT_SKIP_AFTER_403", False):
+            return False
+        from ingestion import polygon_stream
+        return _POLYGON_SNAPSHOT_TEMPLATE in polygon_stream._ENTITLEMENT_BLOCKED
+    except Exception:
+        return False
+
+
 def _get_price(ticker: str, client, info: dict | None = None) -> float | None:
     """The price for a brief, from the first source that answers. info
     (optional dict, record only): filled with which source answered
@@ -5641,11 +6248,12 @@ def _get_price(ticker: str, client, info: dict | None = None) -> float | None:
     except Exception:
         pass
     try:
-        from ingestion.polygon_stream import get_snapshot
-        snap = get_snapshot(ticker)
-        if snap.get("price"):
-            note("polygon_snapshot")
-            return float(snap["price"])
+        if not _polygon_snapshot_blocked():
+            from ingestion.polygon_stream import get_snapshot
+            snap = get_snapshot(ticker)
+            if snap.get("price"):
+                note("polygon_snapshot")
+                return float(snap["price"])
     except Exception:
         pass
     try:

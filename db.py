@@ -1321,7 +1321,10 @@ def _rollback_quietly(conn) -> None:
 
 # A failed connect is retried after each of these delays (seconds) when the
 # error looks transient (DNS, refused, reset); about 2 s in all, so a short
-# blip doesn't spill the row. Writers only: reads keep failing fast.
+# blip doesn't spill the row. Writers only: reads keep failing fast. The
+# stop and fill writers (upsert_position_stop ... _write_order_fill) retry
+# only the fast failures (retry_timeouts=False): most of their calls run
+# under a ticker or reconcile lock.
 _CONNECT_RETRY_DELAYS: tuple[float, ...] = (0.5, 1.5)
 _TRANSIENT_CONNECT_MARKERS = (
     "could not translate host", "temporary failure in name resolution",
@@ -1330,20 +1333,42 @@ _TRANSIENT_CONNECT_MARKERS = (
 )
 
 
-def _is_transient_connect_error(exc: Exception) -> bool:
+# A connect that ran into connect_timeout (10 s each) is a slow failure:
+# callers holding a ticker or reconcile lock don't retry it (retry_timeouts).
+_SLOW_CONNECT_MARKERS = ("timeout expired", "timed out")
+# With retry_timeouts=False, an attempt that took longer than this is slow
+# whatever its message says: libpq's host lookup is outside connect_timeout,
+# so a "temporary failure in name resolution" can come after a resolver
+# timeout of several seconds.
+_FAST_CONNECT_MAX_S = 1.0
+
+
+def _is_transient_connect_error(exc: Exception, retry_timeouts: bool = True) -> bool:
+    """True for a connect error worth retrying. retry_timeouts=False leaves
+    out the slow ones (_SLOW_CONNECT_MARKERS), whatever else the message says,
+    so only fast failures (DNS, refused, reset) are retried."""
     msg = str(exc).lower()
+    if not retry_timeouts and any(m in msg for m in _SLOW_CONNECT_MARKERS):
+        return False
     return any(m in msg for m in _TRANSIENT_CONNECT_MARKERS)
 
 
-def _connect_with_retry(writer: str):
+def _connect_with_retry(writer: str, retry_timeouts: bool = True):
     """A pooled connection, retrying a transient connect error with the same
-    short backoff as _writer_conn; raises the last error (no spill)."""
+    short backoff as _writer_conn; raises the last error (no spill).
+    retry_timeouts=False: a connect timeout, or any attempt that took
+    longer than _FAST_CONNECT_MAX_S, is not retried (it raises at once, as a
+    bare _get_conn would), so a writer under a ticker or reconcile lock adds
+    at most the backoff (about 2 s) plus two fast attempts to its hold. Only
+    the connect is retried, never a statement."""
     delays = list(_CONNECT_RETRY_DELAYS)
     while True:
+        started = _time.monotonic()
         try:
             return _get_conn()
         except Exception as e:
-            if delays and _is_transient_connect_error(e):
+            slow = not retry_timeouts and _time.monotonic() - started > _FAST_CONNECT_MAX_S
+            if delays and not slow and _is_transient_connect_error(e, retry_timeouts=retry_timeouts):
                 delay = delays.pop(0)
                 logging.warning(f"{writer}: transient connect error, retrying in {delay}s: {e}")
                 _time.sleep(delay)
@@ -1351,12 +1376,24 @@ def _connect_with_retry(writer: str):
             raise
 
 
-def _writer_conn(writer: str, record: dict):
+def _stop_writer_conn(writer: str, connect_retry: bool = True):
+    """The connection for a stop or fill writer: _connect_with_retry with
+    retry_timeouts=False, or with connect_retry=False a bare _get_conn (one
+    attempt), for the writes that run before a stop is placed, so a
+    placement never waits on a DB retry."""
+    if connect_retry:
+        return _connect_with_retry(writer, retry_timeouts=False)
+    return _get_conn()
+
+
+def _writer_conn(writer: str, record: dict, connect_retry: bool = True):
     """A pooled connection for a writer, or None after spilling the record.
     Getting the connection used to sit outside the writers' try, so a DNS or
     pool failure lost the row with no spill (limitations audit 18:53, #8).
-    A transient connect error is retried with a short backoff first."""
-    delays = list(_CONNECT_RETRY_DELAYS)
+    A transient connect error is retried with a short backoff first.
+    connect_retry=False: one attempt, then the same spill, for a write that
+    runs while a fill's shares wait for their stop."""
+    delays = list(_CONNECT_RETRY_DELAYS) if connect_retry else []
     while True:
         try:
             return _get_conn()
@@ -1399,12 +1436,15 @@ def _insert_trade_row(cur, writer: str, symbol: str, side: str, quantity, price,
 
 
 def log_trade(symbol: str, side: str, quantity: int, price: float, reason: str,
-              price_source: str | None = None, order_row_id: int | None = None) -> bool:
+              price_source: str | None = None, order_row_id: int | None = None,
+              connect_retry: bool = True) -> bool:
     """price_source: 'fill', 'quote', 'decision' or None (unknown). A
     missing, zero or non-finite price is stored NULL with source 'none',
     not 0.0 (professor M109). order_row_id: the orders.id this trade was
     booked from, where the caller has it (else NULL). Returns True if the
-    row was committed, False if the write failed (and was spilled)."""
+    row was committed, False if the write failed (and was spilled).
+    connect_retry=False: one connect attempt (_writer_conn), for a trade
+    row written before the fill's stop is placed."""
     import math
     try:
         ok = float(price) > 0 and math.isfinite(float(price))
@@ -1416,7 +1456,9 @@ def log_trade(symbol: str, side: str, quantity: int, price: float, reason: str,
            "price_source": price_source}
     if order_row_id is not None:
         rec["order_row_id"] = order_row_id
-    conn = _writer_conn("log_trade", rec)
+    # The default call is the one from before connect_retry existed.
+    conn = (_writer_conn("log_trade", rec) if connect_retry
+            else _writer_conn("log_trade", rec, connect_retry=False))
     if conn is None:
         return False
     try:
@@ -1926,9 +1968,12 @@ def has_active_approval(ticker: str, strict: bool = False) -> bool:
     """Return True if this ticker already has a PENDING or PROCESSING approval.
     strict: raise on a DB error instead of reading it as "none", so a buy
     can fail closed (audit 11-06 21:36 #8)."""
+    bound = _STATEMENT_BOUND.get()
     conn = _get_conn()
     try:
         with conn.cursor() as cur:
+            if bound is not None:
+                cur.execute("SET LOCAL statement_timeout = %s", (bound,))
             cur.execute(
                 "SELECT 1 FROM pending_approvals "
                 "WHERE ticker=%s AND trading_env=%s AND status IN ('PENDING','PROCESSING') LIMIT 1",
@@ -1936,11 +1981,21 @@ def has_active_approval(ticker: str, strict: bool = False) -> bool:
             )
             return cur.fetchone() is not None
     except Exception as e:
-        logging.error(f"has_active_approval failed: {e}")
+        if bound is not None:
+            # A bounded read is a record-only caller's: a WARNING with the
+            # marker, so error scans don't read it as a route failure.
+            logging.warning(f"has_active_approval failed (gate_route shadow, bounded): {e}")
+        else:
+            logging.error(f"has_active_approval failed: {e}")
         if strict:
             raise
         return False
     finally:
+        if bound is not None:
+            try:
+                conn.rollback()   # ends the transaction, and the SET LOCAL with it
+            except Exception:
+                pass
         _put_conn(conn)
 
 
@@ -2098,10 +2153,14 @@ def get_last_broker_exit(ticker: str, days: int, strict: bool = False) -> dict |
     stop-out re-entry shadow, whose record the live entry gate
     (agents/crew.py:_entry_gate) reads; never by sizing. A stop fill
     is reconciled up to ~20 min after it fills, so a buy in that gap sees
-    no exit. strict: raise on a DB error instead of returning None."""
+    no exit. strict: raise on a DB error instead of returning None.
+    Inside a statement_bound block the reads have that statement timeout."""
+    bound = _STATEMENT_BOUND.get()
     conn = _get_conn()
     try:
         with conn.cursor() as cur:
+            if bound is not None:
+                cur.execute("SET LOCAL statement_timeout = %s", (bound,))
             cur.execute(
                 "SELECT COALESCE(exit_fill_at, exit_date) AS t, "
                 "EXTRACT(EPOCH FROM (NOW() - COALESCE(exit_fill_at, exit_date))) / 3600.0, "
@@ -2134,11 +2193,21 @@ def get_last_broker_exit(ticker: str, days: int, strict: bool = False) -> dict |
                 "lot_convictions": [int(r[4]) if r[4] is not None else None for r in lots],
                 "entries_since_exit": int(since[0]) if since and since[0] is not None else None}
     except Exception as e:
-        logging.error(f"get_last_broker_exit failed: {e}")
+        if bound is not None:
+            # A bounded read is a record-only caller's: a WARNING with the
+            # marker, so error scans don't read it as a route failure.
+            logging.warning(f"get_last_broker_exit failed (gate_route shadow, bounded): {e}")
+        else:
+            logging.error(f"get_last_broker_exit failed: {e}")
         if strict:
             raise
         return None
     finally:
+        if bound is not None:
+            try:
+                conn.rollback()   # ends the transaction, and the SET LOCAL with it
+            except Exception:
+                pass
         _put_conn(conn)
 
 # Account-level figures left out of a spilled approval (the spill keeps no
@@ -3085,9 +3154,12 @@ def upsert_position_stop(
     conviction: int,
     trail_distance_pct: float | None = None,
     entry_price_source: str | None = None,
+    connect_retry: bool = True,
 ) -> bool:
     """True once the row is committed, False when the write failed (logged).
-    Getting a connection can still raise (pool exhausted, DB down).
+    Getting a connection can still raise (pool exhausted, DB down), after
+    a fast transient connect error is retried (_stop_writer_conn);
+    connect_retry=False: one attempt, for a write before a stop placement.
     entry_price_source: how entry_price was set (migration 85), written in
     the same statement so the two commit together (professor 59d); None
     (a caller that doesn't say) clears it. Before migration 85 is applied
@@ -3118,7 +3190,7 @@ def upsert_position_stop(
                     updated_at        = NOW()
                 """
     vals = (ticker, TRADING_ENV, entry_price, stop_price, stop_method, bucket, conviction, trail_distance_pct)
-    conn = _get_conn()
+    conn = _stop_writer_conn("upsert_position_stop", connect_retry)
     try:
         with conn.cursor() as cur:
             cur.execute("SAVEPOINT stop_entry_source")
@@ -3164,7 +3236,7 @@ def update_trailing_stop(ticker: str, new_stop: float, trailing_high: float,
     ratchet): the flag then says the broker holds no TRAIL, so nothing treats
     the recorded stop as a live trail (professor run 7, M-1). strict: re-raise
     a failed write, for callers that report it."""
-    conn = _get_conn()
+    conn = _connect_with_retry("update_trailing_stop", retry_timeouts=False)
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -3182,8 +3254,11 @@ def update_trailing_stop(ticker: str, new_stop: float, trailing_high: float,
         _put_conn(conn)
 
 
-def set_trail_params(ticker: str, trail_amount: float | None, trail_percent: float | None) -> None:
-    conn = _get_conn()
+def set_trail_params(ticker: str, trail_amount: float | None, trail_percent: float | None,
+                     strict: bool = False) -> None:
+    """strict: re-raise a failed write, for callers that report it
+    (execution._record_placed_stop)."""
+    conn = _connect_with_retry("set_trail_params", retry_timeouts=False)
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -3195,6 +3270,8 @@ def set_trail_params(ticker: str, trail_amount: float | None, trail_percent: flo
     except Exception as e:
         conn.rollback()
         logging.error(f"set_trail_params failed: {e}")
+        if strict:
+            raise
     finally:
         _put_conn(conn)
 
@@ -3615,8 +3692,10 @@ def get_same_day_verdicts(ticker: str, since, until, limit: int = 200,
 def get_recent_verdict_levels(ticker: str, hours: int = 24, limit: int = 100) -> list[dict]:
     """The model's stated levels on ticker's verdicts in the last `hours`,
     filtered like get_recent_verdicts, newest first: [{timestamp,
-    expected_return_pct, expected_downside_pct, catalyst_date}] (raw model
-    values, unparsed). Raises on a DB error; the caller records it."""
+    expected_return_pct, expected_downside_pct, catalyst_date,
+    downside_scenario}] (raw model values, unparsed; downside_scenario is
+    valuation.downside_scenario's text). Raises on a DB error; the caller
+    records it."""
     conn = _get_conn()
     try:
         with conn.cursor() as cur:
@@ -3624,7 +3703,8 @@ def get_recent_verdict_levels(ticker: str, hours: int = 24, limit: int = 100) ->
             cur.execute(
                 "SELECT s.timestamp, s.decision->'model_output'->>'expected_return_pct', "
                 "s.decision->'model_output'->>'expected_downside_pct', "
-                "s.decision->'model_output'->'catalyst'->>'date' FROM ("
+                "s.decision->'model_output'->'catalyst'->>'date', "
+                "s.decision->'model_output'->'valuation'->>'downside_scenario' FROM ("
                 "SELECT id, timestamp FROM signals "
                 "WHERE symbol=%s AND signal NOT IN %s "
                 "AND (trading_env=%s OR (trading_env IS NULL AND COALESCE(reasoning, '') NOT LIKE %s)) "
@@ -3634,7 +3714,8 @@ def get_recent_verdict_levels(ticker: str, hours: int = 24, limit: int = 100) ->
                 (ticker, _NON_ANALYST_SIGNALS, TRADING_ENV, DEGRADED_SIGNAL_PREFIX + '%', hours, limit),
             )
             return [{"timestamp": ts, "expected_return_pct": r, "expected_downside_pct": d,
-                     "catalyst_date": c} for ts, r, d, c in cur.fetchall()]
+                     "catalyst_date": c, "downside_scenario": ds}
+                    for ts, r, d, c, ds in cur.fetchall()]
     finally:
         _put_conn(conn)
 
@@ -3757,7 +3838,7 @@ def get_verdict_day_summary(ticker: str, since) -> dict:
 
 
 def delete_position_stop(ticker: str) -> None:
-    conn = _get_conn()
+    conn = _connect_with_retry("delete_position_stop", retry_timeouts=False)
     try:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM position_stops WHERE ticker=%s AND trading_env=%s", (ticker, TRADING_ENV))
@@ -4208,8 +4289,11 @@ def compute_thesis_drift(original: dict, latest: dict) -> dict:
     }
 
 
-def set_stop_broker_order_id(ticker: str, broker_order_id: int | None) -> None:
-    conn = _get_conn()
+def set_stop_broker_order_id(ticker: str, broker_order_id: int | None,
+                             strict: bool = False) -> None:
+    """strict: re-raise a failed write, for callers that report it
+    (execution._record_placed_stop)."""
+    conn = _connect_with_retry("set_stop_broker_order_id", retry_timeouts=False)
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -4220,18 +4304,24 @@ def set_stop_broker_order_id(ticker: str, broker_order_id: int | None) -> None:
     except Exception as e:
         conn.rollback()
         logging.error(f"set_stop_broker_order_id failed: {e}")
+        if strict:
+            raise
     finally:
         _put_conn(conn)
 
 
-def mark_profit_target_taken(ticker: str, new_stop: float) -> None:
+def mark_profit_target_taken(ticker: str, new_stop: float, strict: bool = False,
+                             connect_retry: bool = True) -> None:
     """Called once by risk_manager.check_profit_targets() the moment a
     position's profit target is crossed and its partial-sell fires --
     records that the target's been taken (so it isn't re-sold on the next
     check) and moves the recorded stop to breakeven in the same write, so
     a crash between the partial sell and the stop update can't leave the
-    remainder both unmarked AND unprotected."""
-    conn = _get_conn()
+    remainder both unmarked AND unprotected. strict: re-raise a failed
+    write, for callers that report it (execution._record_placed_stop).
+    connect_retry=False: one connect attempt, for a mark before a stop
+    placement (_stop_writer_conn)."""
+    conn = _stop_writer_conn("mark_profit_target_taken", connect_retry)
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -4246,6 +4336,8 @@ def mark_profit_target_taken(ticker: str, new_stop: float) -> None:
     except Exception as e:
         conn.rollback()
         logging.error(f"mark_profit_target_taken failed: {e}")
+        if strict:
+            raise
     finally:
         _put_conn(conn)
 
@@ -4924,6 +5016,36 @@ class price_history_bound:
         return False
 
 
+# statement_bound: a statement timeout for the reads that honour it
+# (has_active_approval, get_last_broker_exit), set by a record-only caller.
+# Context-local, so the route's own calls, and other threads, are unchanged.
+_STATEMENT_BOUND: contextvars.ContextVar = contextvars.ContextVar(
+    "statement_bound", default=None)
+
+
+class statement_bound:
+    """with statement_bound(1000): has_active_approval and
+    get_last_broker_exit in the block run under SET LOCAL statement_timeout
+    (their own transaction, rolled back after), and a failed read logs at
+    WARNING marked "(gate_route shadow, bounded)" instead of ERROR. The
+    timeout is per statement and server-side: it does not bound getting a
+    connection from the pool, pooler queueing or a network stall, and
+    get_last_broker_exit runs two statements. Outside a block they run as
+    before, with no timeout, no rollback and their ERROR log."""
+
+    def __init__(self, timeout_ms: int):
+        self.timeout_ms = int(timeout_ms)
+        self._token = None
+
+    def __enter__(self) -> int:
+        self._token = _STATEMENT_BOUND.set(self.timeout_ms)
+        return self.timeout_ms
+
+    def __exit__(self, *exc) -> bool:
+        _STATEMENT_BOUND.reset(self._token)
+        return False
+
+
 def get_price_history(ticker: str, days: int = 260, strict: bool = False) -> list[dict]:
     """Returns up to `days` most recent daily bars for ticker, oldest first.
     strict: raise on a failed read instead of returning [] (which reads as
@@ -5034,6 +5156,7 @@ def log_order(
     reconcile_note: str | None = None,
     held_before_qty: float | None = None,
     written: dict | None = None,
+    connect_retry: bool = True,
 ) -> int:
     """Logs a newly-placed order. Returns the local orders.id (-1 on failure).
     submitted_at: when the order was sent (default: now, the logging time);
@@ -5045,7 +5168,9 @@ def log_order(
     given. If only that column is missing, the row is written without it
     (no other column dropped) before the older fallbacks are tried.
     written (optional dict): written["held_before_qty"] is set True when the
-    count went in with the row, False otherwise."""
+    count went in with the row, False otherwise. connect_retry=False: one
+    connect attempt (_writer_conn), for a row written before the fill's stop
+    is placed."""
     rec = {"ticker": ticker, "side": side, "order_type": order_type, "qty": qty,
            "broker_order_id": broker_order_id, "stop_price": stop_price,
            "decision_price": decision_price, "approval_id": approval_id, "status": status,
@@ -5053,7 +5178,9 @@ def log_order(
            "submit_price": submit_price}
     if reconcile_note is not None:
         rec["reconcile_note"] = reconcile_note
-    conn = _writer_conn("log_order", rec)
+    # The default call is the one from before connect_retry existed.
+    conn = (_writer_conn("log_order", rec) if connect_retry
+            else _writer_conn("log_order", rec, connect_retry=False))
     if conn is None:
         return -1
     base = (broker_order_id, TRADING_ENV, ticker, side, order_type, qty, limit_price,
@@ -5371,7 +5498,8 @@ def claim_and_log_trade(order_id: int, note: str | None, symbol: str, side: str,
                         quantity: float, price: float, reason: str,
                         price_source: str | None = None,
                         expect_note: str = TRADE_PENDING_NOTE,
-                        order_row_id: int | None = None) -> bool | None:
+                        order_row_id: int | None = None,
+                        connect_retry: bool = True) -> bool | None:
     """Claim a trade_pending order row and write its trades row in ONE
     transaction on one connection: replace TRADE_PENDING_NOTE with note
     (None clears it) only while the row has it, then insert the trade row
@@ -5385,7 +5513,9 @@ def claim_and_log_trade(order_id: int, note: str | None, symbol: str, side: str,
     - None: an error; rolled back, nothing written and NOT spilled, so the
       note stays and reconcile books the trade later.
     The UPDATE's row lock makes a concurrent claim wait for this commit and
-    then match no row, so the trade row is written once. Never raises."""
+    then match no row, so the trade row is written once. Never raises.
+    connect_retry=False: one connect attempt (a failure is None, as after
+    the retries), for a claim before the fill's stop is placed."""
     import math
     try:
         ok = float(price) > 0 and math.isfinite(float(price))
@@ -5395,7 +5525,8 @@ def claim_and_log_trade(order_id: int, note: str | None, symbol: str, side: str,
         price, price_source = None, "none"
     conn = None
     try:
-        conn = _connect_with_retry("claim_and_log_trade")
+        conn = (_connect_with_retry("claim_and_log_trade") if connect_retry
+                else _get_conn())
         with conn.cursor() as cur:
             cur.execute("UPDATE orders SET reconcile_note=%s, updated_at=NOW() "
                         "WHERE id=%s AND reconcile_note=%s",
@@ -5623,7 +5754,7 @@ def mark_order_cancelled(order_id: int, expect_filled_qty: float) -> bool:
     """Marks an unconfirmed/partial orders row 'cancelled' once the broker
     reports it done with exactly the recorded fill (professor M127). Applies
     only while the row still has expect_filled_qty. True if it changed."""
-    conn = _get_conn()
+    conn = _connect_with_retry("mark_order_cancelled", retry_timeouts=False)
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -5763,17 +5894,21 @@ def get_order_held_before(order_row_id: int) -> float | None:
 def update_order_fill(order_id: int, fill_price: float, filled_qty: float, status: str,
                       expect_filled_qty: float | None = None, filled_at=None,
                       filled_at_source: str | None = None,
-                      fill_time_complete: bool | None = None) -> bool:
+                      fill_time_complete: bool | None = None,
+                      connect_retry: bool = True, stamp_out: dict | None = None) -> bool:
     """Records the fill and computes slippage_pct vs decision_price if one was logged.
+    connect_retry=False: one connect attempt, for a fill write before a stop
+    placement (_stop_writer_conn).
     Returns False if the write failed (reconcile relies on it, professor M51).
     With expect_filled_qty, the update applies only while the row is still
     unconfirmed/partial with that filled_qty, and returns False if another
     run got there first (audit 22:53, A2253-5). fill_time_complete: see
-    _stamp_order_fill_complete."""
+    _stamp_order_fill_complete; stamp_out: see _write_order_fill."""
     n = _write_order_fill(order_id, fill_price, filled_qty, status,
                           expect_filled_qty=expect_filled_qty, filled_at=filled_at,
                           filled_at_source=filled_at_source,
-                          fill_time_complete=fill_time_complete)
+                          fill_time_complete=fill_time_complete,
+                          connect_retry=connect_retry, stamp_out=stamp_out)
     if n is None:
         return False
     return expect_filled_qty is None or n > 0
@@ -5781,7 +5916,9 @@ def update_order_fill(order_id: int, fill_price: float, filled_qty: float, statu
 
 def mark_submitted_order_fill(order_id: int, fill_price: float, filled_qty: float, status: str,
                               filled_at=None, filled_at_source: str | None = None,
-                              fill_time_complete: bool | None = None) -> int | None:
+                              fill_time_complete: bool | None = None,
+                              connect_retry: bool = True,
+                              stamp_out: dict | None = None) -> int | None:
     """update_order_fill for a row written before the fill wait, applied only
     while it is still 'submitted'. Returns the rows updated: 0 means the row
     has moved on (reconcile adopted it from its fill wait and may have booked
@@ -5790,21 +5927,33 @@ def mark_submitted_order_fill(order_id: int, fill_price: float, filled_qty: floa
                              filled_at=filled_at, filled_at_source=filled_at_source,
                              only_if_submitted=True,
                              note=TRADE_PENDING_NOTE,
-                             fill_time_complete=fill_time_complete)
+                             fill_time_complete=fill_time_complete,
+                             writer="mark_submitted_order_fill",
+                             connect_retry=connect_retry, stamp_out=stamp_out)
 
 
 def _write_order_fill(order_id: int, fill_price: float, filled_qty: float, status: str,
                       expect_filled_qty: float | None = None, filled_at=None,
                       only_if_submitted: bool = False, note: str | None = None,
                       filled_at_source: str | None = None,
-                      fill_time_complete: bool | None = None) -> int | None:
+                      fill_time_complete: bool | None = None,
+                      writer: str = "update_order_fill",
+                      connect_retry: bool = True,
+                      stamp_out: dict | None = None) -> int | None:
     """The fill UPDATE behind update_order_fill and mark_submitted_order_fill.
+    writer: the name a retried connect logs under; connect_retry: see
+    _stop_writer_conn.
     Rows updated, or None on error. Never raises. After a write that updated
     the row, _stamp_order_fill_complete sets the completeness stamp in its
-    own transaction, so it can't touch the fill."""
+    own transaction, so it can't touch the fill. stamp_out (a dict): that
+    stamp is not written here; its arguments go into the dict instead
+    (order_id, complete, reset, and the filled_qty this write recorded),
+    only when it would have written a statement, for the caller to write
+    later with write_deferred_fill_stamp (config.FILL_STAMP_AFTER_STOP:
+    after the stop)."""
     conn = None
     try:
-        conn = _get_conn()   # inside the try: a pool error is a False, never a raise
+        conn = _stop_writer_conn(writer, connect_retry)   # inside the try: a pool error is a False, never a raise
         with conn.cursor() as cur:
             cur.execute("SELECT decision_price, side FROM orders WHERE id=%s", (order_id,))
             row = cur.fetchone()
@@ -5853,8 +6002,16 @@ def _write_order_fill(order_id: int, fill_price: float, filled_qty: float, statu
             # the immediate paths' first write finds it 'submitted'. So the
             # reset (complete None) runs only there, and a first fill write
             # with no stamp adds no statement before the stop.
-            _stamp_order_fill_complete(conn, order_id, fill_time_complete, filled_at,
-                                       reset=expect_filled_qty is not None)
+            reset = expect_filled_qty is not None
+            # A deferred stamp is guarded on this filled_qty
+            # (write_deferred_fill_stamp). That holds because every write of
+            # filled_at (this UPDATE) also writes filled_qty.
+            if stamp_out is None:
+                _stamp_order_fill_complete(conn, order_id, fill_time_complete, filled_at,
+                                           reset=reset)
+            elif fill_time_complete is not None or reset:
+                stamp_out.update(order_id=order_id, complete=fill_time_complete, reset=reset,
+                                 filled_qty=filled_qty)
         return updated
     except Exception as e:
         if conn is not None:
@@ -5867,7 +6024,7 @@ def _write_order_fill(order_id: int, fill_price: float, filled_qty: float, statu
 
 
 def _stamp_order_fill_complete(conn, order_id: int, complete: bool | None, filled_at,
-                               reset: bool = True) -> None:
+                               reset: bool = True, if_filled_qty: float | None = None) -> int | None:
     """orders.fill_time_complete (migration 93, m141) after a fill write that
     updated the row. complete True/False (from ibkr.place_market_order's
     result) is stored as given. With complete None and reset, the write came
@@ -5876,24 +6033,64 @@ def _stamp_order_fill_complete(conn, order_id: int, complete: bool | None, fille
     reset to NULL (a no-op on a row without one); without reset nothing is
     written. Its own short transaction after the fill's commit; a missing
     column (migration pending) is skipped with one warning per process.
-    filled_at is unused (kept for the callers' signature). Log-only; never
-    raises."""
+    filled_at is unused (kept for the callers' signature). if_filled_qty
+    (a deferred stamp, write_deferred_fill_stamp): the UPDATE applies only
+    while the row still records that filled_qty, so a reconcile write that
+    landed after the fill write (and reset a stamp that wasn't there yet)
+    isn't overridden. Returns the UPDATE's rowcount once committed, None when
+    nothing was written or the write failed (the inline caller ignores it).
+    Log-only; never raises."""
     if complete is None and not reset:
-        return
+        return None
+    guard, guard_args = "", ()
+    if if_filled_qty is not None:
+        guard, guard_args = " AND ABS(COALESCE(filled_qty, 0) - %s) < 0.0001", (if_filled_qty,)
     try:
         with conn.cursor() as cur:
             cur.execute("SET LOCAL statement_timeout = 3000")
             if complete is not None:
-                cur.execute("UPDATE orders SET fill_time_complete = %s WHERE id = %s",
-                            (bool(complete), order_id))
+                cur.execute("UPDATE orders SET fill_time_complete = %s WHERE id = %s" + guard,
+                            (bool(complete), order_id) + guard_args)
             else:
                 cur.execute("UPDATE orders SET fill_time_complete = NULL "
-                            "WHERE id = %s AND fill_time_complete IS NOT NULL", (order_id,))
+                            "WHERE id = %s AND fill_time_complete IS NOT NULL" + guard,
+                            (order_id,) + guard_args)
+            rows = cur.rowcount
         conn.commit()
+        return rows
     except Exception as e:
         _rollback_quietly(conn)
         if not _is_missing_column(e, "fill_time_complete"):
             logging.warning(f"fill_time_complete stamp for order row {order_id} failed: {e}")
+        return None
+
+
+def write_deferred_fill_stamp(order_id: int, complete: bool | None, filled_qty: float,
+                              reset: bool = False) -> None:
+    """_stamp_order_fill_complete on its own connection, for a stamp a fill
+    write handed back through stamp_out (written after the stop,
+    config.FILL_STAMP_AFTER_STOP): the same value and row, applied only while
+    the row still records the fill write's filled_qty (if_filled_qty: a
+    reconcile write in between reset the stamp, so it stays NULL, as when
+    the stamp came first). One connect attempt, no retry and no backoff
+    sleep. It isn't always fast: _get_conn's pool check (its once-a-minute
+    probe) and a fresh getconn can each take up to connect_timeout (10 s), so
+    the worst case is about 20 s plus the 3 s statement timeout, under the
+    ticker lock, after the stop work. A value the guard kept off the row (0
+    rows) is logged at INFO; a reset that found no stamp also matches 0 rows,
+    so it isn't. Log-only; never raises."""
+    conn = None
+    try:
+        conn = _get_conn()
+        rows = _stamp_order_fill_complete(conn, order_id, complete, None, reset=reset,
+                                          if_filled_qty=filled_qty)
+        if rows == 0 and complete is not None:
+            logging.info(f"deferred fill stamp skipped: filled_qty moved (order row {order_id})")
+    except Exception as e:
+        logging.warning(f"fill_time_complete stamp for order row {order_id} failed: {e}")
+    finally:
+        if conn is not None:
+            _put_conn(conn)
 
 
 def recorded_sell_order_ids(ticker: str, max_age_hours: int = 24) -> tuple[set[int], set[int]] | None:
@@ -7538,6 +7735,39 @@ def sell_trades_since(ticker: str, since, until=None) -> dict | None:
 def sell_trade_since(ticker: str, since, until=None) -> bool:
     """Whether sell_trades_since finds any sale. Raises on a DB error."""
     return sell_trades_since(ticker, since, until) is not None
+
+
+def buy_trades_since(ticker: str, since, until=None) -> dict | None:
+    """BUY trades on the ticker recorded after `since` and, when given, at or
+    before `until`: {"n", "last_trade_id", "last_recorded_at"}, or None when
+    there are none. A trades row is written for a fill (execution and
+    reconcile book filled shares), so None means no buy filled in the span.
+    Times are trades.timestamp, when the row was written. One read-only
+    transaction under a 3 s statement timeout (it runs on the verdict path,
+    agents/plans.py), then rolled back. Raises on a DB error or the timeout,
+    so a caller can tell "no fill" from "couldn't check"."""
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = 3000")
+            sql = ("SELECT COUNT(*) OVER (), id, timestamp FROM trades "
+                   "WHERE symbol=%s AND side='BUY' AND trading_env=%s AND timestamp > %s")
+            args = [ticker, TRADING_ENV, since]
+            if until is not None:
+                sql += " AND timestamp <= %s"
+                args.append(until)
+            cur.execute(sql + " ORDER BY timestamp DESC, id DESC LIMIT 1", tuple(args))
+            row = cur.fetchone()
+            if row is None:
+                return None
+            return {"n": int(row[0]), "last_trade_id": row[1],
+                    "last_recorded_at": row[2].isoformat() if row[2] is not None else None}
+    finally:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        _put_conn(conn)
 
 
 def get_next_earnings_row(ticker: str) -> tuple | None:

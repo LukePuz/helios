@@ -47,25 +47,47 @@ def _clean(value: str) -> str | None:
 # a fetch failure was a debug line returning [], and yfinance can answer a
 # block with an empty frame, so a dead feed looked like a quiet one. Tickers
 # polled, failures (with the first error), empty frames, rows inside the
-# lookback window, and items returned.
+# lookback window, and items returned. Plus the newest grade date seen in
+# any frame: from 11-13 Yahoo served full frames with no row after 11-12, so
+# every poll read rows, kept none, and logged as a quiet feed.
 _STATS: dict = {}
 
 
 def _reset_stats() -> None:
     _STATS.clear()
     _STATS.update({"tickers": 0, "failed": 0, "empty": 0, "recent": 0, "returned": 0,
-                   "first_error": None})
+                   "first_error": None, "newest": None})
+
+
+def _note_newest(df) -> None:
+    """Keep the newest grade date of any frame in _STATS["newest"] (UTC).
+    Never raises."""
+    try:
+        ts = df.index.max()
+        ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+        ts = ts.to_pydatetime()
+        if _STATS.get("newest") is None or ts > _STATS["newest"]:
+            _STATS["newest"] = ts
+    except Exception as e:
+        log.debug(f"analyst ratings newest-row read failed: {e}")
 
 
 def _log_stats() -> None:
     """One INFO line per poll, and a WARNING when every ticker failed or
-    every frame was empty. Never raises."""
+    every frame was empty, or when the newest row across the frames is more
+    than ANALYST_RATINGS_STALE_DAYS days old. Never raises."""
     try:
         st = _STATS
         if not st.get("tickers"):
             return
+        newest = st.get("newest")
+        age = None
+        if newest is not None:
+            age = (datetime.now(timezone.utc).date() - newest.date()).days
+        newest_txt = f"{newest.date().isoformat()} ({age} days)" if newest is not None else "none"
         log.info(f"Analyst ratings this poll (log-only): tickers {st['tickers']} failed {st['failed']} "
-                 f"empty {st['empty']} recent {st['recent']} returned {st['returned']}")
+                 f"empty {st['empty']} recent {st['recent']} returned {st['returned']} "
+                 f"newest {newest_txt}")
         from ingestion import source_health
         source_health.note("analyst_ratings",
                            source_health.ERROR if st["failed"] == st["tickers"]
@@ -76,6 +98,15 @@ def _log_stats() -> None:
         elif st["failed"] + st["empty"] == st["tickers"]:
             log.warning(f"Analyst ratings feed read no rows for any of {st['tickers']} ticker(s) "
                         f"this poll ({st['failed']} failed)")
+        try:
+            import config
+            stale_days = int(getattr(config, "ANALYST_RATINGS_STALE_DAYS", 4))
+        except Exception:
+            stale_days = 4
+        if age is not None and age > stale_days:
+            with_rows = st["tickers"] - st["failed"] - st["empty"]
+            log.warning(f"Analyst ratings feed stale: newest row across {with_rows} tickers is "
+                        f"{newest.date().isoformat()} ({age} days)")
     except Exception as e:
         log.debug(f"analyst ratings stats failed: {e}")
 
@@ -98,6 +129,7 @@ def _fetch_for_ticker(ticker: str) -> list[dict]:
     if df is None or df.empty:
         _STATS["empty"] = _STATS.get("empty", 0) + 1
         return []
+    _note_newest(df)
 
     cutoff = datetime.now(timezone.utc) - timedelta(days=_LOOKBACK_DAYS)
     results = []

@@ -33,7 +33,10 @@ def test_stale_buy_queues_the_shadow_on_ops():
     assert datetime.fromisoformat(kw["args"][4]).tzinfo is not None
     # the sizing price and the IBKR bar source ride along: the shadow makes no IBKR call
     assert kw["args"][5:] == [100.0, None]
-    assert kw["queue"] == "ops" and kw["retry"] is False
+    # through tasks.publish_bounded: a fresh short-timeout connection, one attempt
+    assert kw["queue"] == "ops" and kw["expires"] == 600
+    assert kw["retry"] is True and kw["retry_policy"] == {"max_retries": 0}
+    assert kw["connection"] is not None
 
 
 def test_a_queue_failure_does_not_change_the_outcome():
@@ -50,6 +53,52 @@ def test_a_queue_failure_does_not_change_the_outcome():
         assert execution.execute_approved(approval, price_retry_attempt=1) is False
     order.assert_not_called()
     retry.apply_async.assert_called_once()
+
+
+def _stale_run(publish):
+    """execute_approved on the stale-quote path with tasks.publish_bounded
+    replaced by `publish`; returns (result, order mock, retry mock, the
+    retry's args, alert texts, publish mock)."""
+    approval = _approval(action="ADD", price_at_sizing=100.0)
+    with patch("ibkr.get_ib"), patch("ibkr.get_client"), \
+         patch("risk_manager.RiskManager") as rm, patch("ibkr.place_market_order") as order, \
+         patch("market_data.get_priced_quote", return_value=_STALE), \
+         patch("market_data.is_market_hours", return_value=True), \
+         patch("tasks.retry_deferred_entry") as retry, patch("time.sleep"), \
+         patch("alerts._send") as alert, patch("tasks.publish_bounded", side_effect=publish) as pb:
+        rm.return_value.is_halted.return_value = False
+        res = execution.execute_approved(approval, price_retry_attempt=1)
+        reason = execution.last_outcome_reason()
+    return (res, reason, order, retry.apply_async.call_args.kwargs.get("args"),
+            [c.args[0] for c in alert.call_args_list], pb)
+
+
+def test_the_stale_path_is_the_same_whatever_the_bounded_publish_returns():
+    def raises(*a, **k):
+        raise RuntimeError("helper broke")
+    runs = [_stale_run(lambda *a, **k: "ok"), _stale_run(lambda *a, **k: "error:OperationalError"),
+            _stale_run(raises)]
+    for res, reason, order, retry_args, alerts, pb in runs:
+        assert res is False and not order.called
+        assert pb.call_args.args[0] is tasks.stale_quote_fallback_shadow
+        assert pb.call_args.kwargs == {"queue": "ops", "expires": 600}
+    assert len({(r[0], r[1], tuple(r[3] or ()), tuple(r[4])) for r in runs}) == 1
+    assert runs[0][3] == [1, 1, 2]   # the re-check is still scheduled: id, gap attempt, next check
+
+
+def test_the_publish_comes_before_the_recheck_is_scheduled():
+    seen = []
+    approval = _approval(action="ADD", price_at_sizing=100.0)
+    with patch("ibkr.get_ib"), patch("ibkr.get_client"), \
+         patch("risk_manager.RiskManager") as rm, patch("ibkr.place_market_order"), \
+         patch("market_data.get_priced_quote", return_value=_STALE), \
+         patch("market_data.is_market_hours", return_value=True), \
+         patch("tasks.retry_deferred_entry") as retry, patch("time.sleep"), patch("alerts._send"), \
+         patch("tasks.publish_bounded", side_effect=lambda *a, **k: seen.append("publish") or "ok"):
+        retry.apply_async.side_effect = lambda *a, **k: seen.append("recheck")
+        rm.return_value.is_halted.return_value = False
+        execution.execute_approved(approval, price_retry_attempt=1)
+    assert seen == ["publish", "recheck"]   # unchanged order, as before the bound
 
 
 def test_shadow_row_records_the_yahoo_bar_age_from_seen_at():

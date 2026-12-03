@@ -592,7 +592,9 @@ def _fetch_bars(ticker: str = "SPY", days: int = 220) -> list[dict]:
 def completed_bars(bars: list[dict], now=None) -> list[dict]:
     """Drop today's unfinished daily bar before the 16:00 ET close (audit
     A1053-2; Luke D3, 10-29): a 09:35 scan scored a five-minute "day" as if
-    it were a full session. REGIME_COMPLETED_BARS=false restores the old reads."""
+    it were a full session. REGIME_COMPLETED_BARS=false restores the old reads.
+    With config.EARLY_CLOSE_AWARE_SESSION on, the close is the day's own from
+    market_calendar (13:00 on an NYSE early close); off, 16:00 as before."""
     try:
         from config import REGIME_COMPLETED_BARS
     except ImportError:
@@ -601,7 +603,16 @@ def completed_bars(bars: list[dict], now=None) -> list[dict]:
         return bars
     from zoneinfo import ZoneInfo
     et = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo("America/New_York"))
-    if bars[-1].get("date") == et.date().isoformat() and (et.hour, et.minute) < (16, 0):
+    close = (16, 0)
+    try:
+        from config import EARLY_CLOSE_AWARE_SESSION
+    except ImportError:
+        EARLY_CLOSE_AWARE_SESSION = False
+    if EARLY_CLOSE_AWARE_SESSION:
+        from market_calendar import EARLY_CLOSE, NYSE_EARLY_CLOSES
+        if et.date() in NYSE_EARLY_CLOSES:
+            close = (EARLY_CLOSE.hour, EARLY_CLOSE.minute)
+    if bars[-1].get("date") == et.date().isoformat() and (et.hour, et.minute) < close:
         return bars[:-1]
     return bars
 
@@ -806,6 +817,34 @@ def _regime_shadow_200(ticker: str, live_raws: dict, live_score: float, live_reg
 # Main assessment function
 # ---------------------------------------------------------------------------
 
+# Record-only (eng-candidates 2026-11-26 #7, batch-1135 row 20): which input
+# _score_credit used, and its FRED date, beside credit's score and notes.
+# Never in notes, reasoning, key_drivers, key_risks or missing_inputs, and
+# the shadow panel's flattened-signals skip list leaves both keys out of its
+# macro slice, so no model reads them.
+CREDIT_SOURCES = ("t10y2y", "dgs10_minus_dgs2", "unavailable")
+
+
+def _credit_source(macro: dict) -> dict:
+    """{"source", "as_of"} for the input _score_credit used, by its own tests:
+    "t10y2y" when T10Y2Y has a value (as_of: its date); else
+    "dgs10_minus_dgs2" when DGS10 and DGS2 both have one (as_of: the older of
+    their two dates, None when either is missing); else "unavailable"
+    (as_of None). Never raises: a malformed snapshot gives None for both."""
+    try:
+        m = macro or {}
+        t = m.get("T10Y2Y", {})
+        d10, d2 = m.get("DGS10", {}), m.get("DGS2", {})
+        if t.get("value") is not None:
+            return {"source": "t10y2y", "as_of": str(t["date"])[:10] if t.get("date") else None}
+        if d10.get("value") is not None and d2.get("value") is not None:
+            dates = [str(x)[:10] for x in (d10.get("date"), d2.get("date")) if x]
+            return {"source": "dgs10_minus_dgs2", "as_of": min(dates) if len(dates) == 2 else None}
+        return {"source": "unavailable", "as_of": None}
+    except Exception:
+        return {"source": None, "as_of": None}
+
+
 def assess_regime(*, record_shadow: bool = True) -> dict:
     """
     Full macro + market regime scoring.
@@ -982,7 +1021,8 @@ def assess_regime(*, record_shadow: bool = True) -> dict:
                              "notes": trade_style_notes},
             "volatility": {"score": volatility_raw, "vix": vix, "notes": volatility_notes},
             "liquidity":  {"score": liquidity_raw,  "notes": liquidity_notes},
-            "credit":     {"score": credit_raw,     "notes": credit_notes},
+            "credit":     {"score": credit_raw,     "notes": credit_notes,
+                           **_credit_source(macro)},   # record-only: source, as_of
             "breadth":    {"score": breadth_raw,    "notes": breadth_notes},
             "volume":     {"score": volume_raw,     "notes": volume_notes},
             "markov":     markov_signal,
@@ -1160,6 +1200,14 @@ def assess_sector_regime(
     # are nowhere near enough, so this fetches its own long history via
     # yfinance rather than reusing sector_bars/spy_bars.
     markov_packet = None
+    # Log-only: which chain the markov score came from (signals.markov_source).
+    # source "ratio" or "own_chain_fallback"; reason for a fallback:
+    # "exception" (error = its class, e.g. a failed yfinance fetch),
+    # "short_ratio_history" (fewer than 500 aligned days) or
+    # "ratio_chain_unavailable"; ratio_points = aligned days. The score is
+    # unchanged.
+    markov_source = {"source": "ratio", "reason": None, "error": None, "ratio_points": None,
+                     "own_chain_available": None}
     try:
         import yfinance as yf
         sector_hist = yf.Ticker(sector_etf).history(period="10y")["Close"].dropna()
@@ -1168,18 +1216,30 @@ def assess_sector_regime(
         bench_by_date  = {d.strftime("%Y-%m-%d"): float(c) for d, c in spy_hist.items()}
         common_dates   = sorted(set(sector_by_date) & set(bench_by_date))
         ratio_series   = [sector_by_date[d] / bench_by_date[d] for d in common_dates if bench_by_date[d]]
+        markov_source["ratio_points"] = len(ratio_series)
         if len(ratio_series) >= 500:
             markov_packet = get_markov_packet_from_closes(
                 ratio_series, label=f"{sector_etf}/SPY ratio", as_of=common_dates[-1],
             )
     except Exception as e:
-        log.debug(f"RS-ratio Markov fetch failed for {sector_etf}: {e}")
+        markov_source["reason"], markov_source["error"] = "exception", type(e).__name__
+        markov_error = str(e)[:200]
 
     if not markov_packet or not markov_packet.get("available"):
         # Not enough aligned history for a reliable ratio-based chain --
         # fall back to the sector ETF's own absolute-price persistence
         # rather than forcing a thin, unreliable sample.
+        if markov_source["reason"] is None:
+            markov_source["reason"] = ("short_ratio_history" if markov_packet is None
+                                       else "ratio_chain_unavailable")
+        markov_source["source"] = "own_chain_fallback"
+        log.warning(f"{sector_etf} sector regime: RS-ratio Markov chain not used "
+                    f"({markov_source['reason']}"
+                    + (f": {markov_source['error']}: {markov_error}" if markov_source["error"] else "")
+                    + f"; {markov_source['ratio_points']} aligned days); "
+                    f"using {sector_etf}'s own price chain")
         markov_packet = get_markov_packet(sector_etf)
+        markov_source["own_chain_available"] = bool((markov_packet or {}).get("available"))
     markov_raw, markov_notes = _score_markov(markov_packet, label=sector_etf)
 
     weighted_raw = (
@@ -1237,6 +1297,7 @@ def assess_sector_regime(
             "last_bar_date": sector_bars[-1].get("date") if sector_bars else None,  # A1053-2
             "breadth_freshness": breadth_freshness,
             "breadth_sample": breadth_sample,
+            "markov_source": markov_source,
             "trade_style": {"label": trade_style, "efficiency_ratio": efficiency_ratio,
                              "notes": trade_style_notes},
         },

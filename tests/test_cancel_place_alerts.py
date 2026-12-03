@@ -391,7 +391,7 @@ def test_the_thesis_comes_after_the_unprotected_alert_on_a_failed_place():
 
 
 def test_manual_buy_queues_before_the_refused_alert():
-    src = inspect.getsource(execution.execute_manual)
+    src = inspect.getsource(execution._execute_manual_body)   # execute_manual's work
     i = src.index('if type(e).__name__ == "SellExceedsPosition":')
     block = src[i:i + 400]
     assert block.index("_queue_stop_for_retry(") < block.index("_alert_stop_refused(")

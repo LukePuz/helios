@@ -67,8 +67,9 @@ SIGNALS_MAX_DEPTH = 3
 SIGNALS_TEXT_CAP = 160
 # Record-only subtrees of signals_json (dotted paths) that are left out of the
 # flattened signals, so adding one cannot change the macro role's slice or
-# which keys fit under SIGNALS_MAX_KEYS.
-SIGNALS_SKIP = frozenset({"trend.shadow_200"})
+# which keys fit under SIGNALS_MAX_KEYS. credit.source / credit.as_of: which
+# yield-curve input the credit signal used (batch-1135 row 20).
+SIGNALS_SKIP = frozenset({"trend.shadow_200", "credit.source", "credit.as_of"})
 
 # Parents whose scalar values keep their keys (see SCRUBBING above).
 _SCALAR_EXEMPT_PARENTS = ("fundamentals", "regime.signals")

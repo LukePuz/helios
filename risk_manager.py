@@ -136,11 +136,84 @@ except ImportError as _cfg_err:
 _ATR_DIAG = threading.local()
 
 
+def _stash_atr_dates(bars, key: str, source: str) -> None:
+    """Record only: the ATR fetch's bar dates (each bar's `key`) on this
+    thread, for _atr_window_record. The date list is built here, in this
+    function's own try, so the bars the fetcher returns never depend on it;
+    on any failure the dates are left unknown (None). Never raises."""
+    try:
+        _ATR_DIAG.dates, _ATR_DIAG.source = [b.get(key) for b in bars], source
+    except Exception:
+        try:
+            _ATR_DIAG.dates = _ATR_DIAG.source = None
+        except Exception:
+            pass
+
+
+def _bar_day(v):
+    """A bar's date as a datetime.date: a date or datetime, or a string that
+    starts YYYY-MM-DD or YYYYMMDD (IBKR's daily form). None otherwise."""
+    from datetime import date as _date
+    try:
+        if isinstance(v, datetime):
+            return v.date()
+        if isinstance(v, _date):
+            return v
+        s = str(v).strip()
+        if len(s) >= 10 and s[4] == "-":
+            return _date.fromisoformat(s[:10])
+        if len(s) >= 8 and s[:8].isdigit():
+            return _date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+    except Exception:
+        pass
+    return None
+
+
+def _atr_window_record(dates, source=None) -> dict:
+    """Record only (audit 2026-11-26-2053 #5): which bars of the ATR window
+    fall on market_calendar early-close days. _compute_atr averages one true
+    range per bar after the first, so the window is dates[1:]. Keys:
+    atr_window_source ("ibkr" or "price_history"), atr_window_bars (true
+    ranges averaged), atr_window_first / atr_window_last (ISO dates),
+    early_close_bars_in_window (how many of those bars are NYSE early-close
+    days, by market_calendar.NYSE_EARLY_CLOSES; None when any bar's date did
+    not parse, so unknown never reads as none) and early_close_dates (the
+    dated ones found, ISO), atr_window_undated (bars whose date did not
+    parse).
+    Coverage: market_calendar lists early closes from 2026-11-27 on
+    (NYSE_EARLY_CLOSES' first date), so a window with bars before that day
+    (a price_history replay of 2025, say) finds none there; the window's
+    first and last dates are kept so coverage can be judged.
+    The ATR, stop and sizing are unchanged: excluding or scaling such a bar
+    is Luke's. Never raises."""
+    out = {"atr_window_source": source, "atr_window_bars": None, "atr_window_first": None,
+           "atr_window_last": None, "early_close_bars_in_window": None,
+           "early_close_dates": [], "atr_window_undated": None}
+    try:
+        from market_calendar import NYSE_EARLY_CLOSES
+        dates = list(dates or [])
+        window = dates[1:]
+        out["atr_window_bars"] = len(window)
+        days = [_bar_day(d) for d in window]
+        known = [d for d in days if d is not None]
+        out["atr_window_undated"] = len(days) - len(known)
+        if known:
+            out["atr_window_first"], out["atr_window_last"] = known[0].isoformat(), known[-1].isoformat()
+        early = [d.isoformat() for d in known if d in NYSE_EARLY_CLOSES]
+        out["early_close_bars_in_window"] = len(early) if not out["atr_window_undated"] else None
+        out["early_close_dates"] = early
+    except Exception as e:
+        out["error"] = type(e).__name__
+    return out
+
+
 def _fetch_bars_for_atr(ticker: str, days: int = 20) -> list[dict]:
     try:
         from ibkr import get_historical_bars
         bars = get_historical_bars(ticker, duration=f"{days + 5} D", bar_size="1 day")
-        return [{"h": b["high"], "l": b["low"], "c": b["close"]} for b in bars]
+        out = [{"h": b["high"], "l": b["low"], "c": b["close"]} for b in bars]
+        _stash_atr_dates(bars, "time", "ibkr")
+        return out
     except Exception as e:
         log.debug(f"ATR bar fetch failed for {ticker}: {e}")
         try:
@@ -156,7 +229,9 @@ def _cached_bars_for_atr(ticker: str, days: int = 20) -> list[dict]:
     try:
         import db
         bars = db.get_price_history(ticker, days=days + 5)
-        return [{"h": b["high"], "l": b["low"], "c": b["close"]} for b in bars]
+        out = [{"h": b["high"], "l": b["low"], "c": b["close"]} for b in bars]
+        _stash_atr_dates(bars, "date", "price_history")
+        return out
     except Exception as e:
         log.debug(f"Cached ATR bar read failed for {ticker}: {e}")
         return []
@@ -429,6 +504,85 @@ def _price_correlation(bars_a: list[dict], bars_b: list[dict]) -> float | None:
         return None
 
 
+# Record only (check_correlation's "pairs", CORRELATION_PAIRS_RECORD_ENABLED).
+CORRELATION_SKIP_REASONS = ("too_few_bars", "nonfinite", "zero_variance", "other")
+
+
+def _correlation_skip_reason(bars_a: list[dict], bars_b: list[dict]) -> str:
+    """Why _price_correlation gave None for this pair, from its own steps
+    (it is not changed): "too_few_bars" (under 15 common dates, or under 10
+    returns), "nonfinite" (a NaN or infinite return, from a NaN or infinite
+    close), "zero_variance" (either return series is constant), or "other"
+    (a zero close dropped a return so the two series differ in length, an
+    error, or none of these). Record only; never raises. Pure."""
+    import math
+    try:
+        a_by_date = {b["date"]: b["close"] for b in bars_a}
+        b_by_date = {b["date"]: b["close"] for b in bars_b}
+        common_dates = sorted(set(a_by_date) & set(b_by_date))
+        if len(common_dates) < 15:
+            return "too_few_bars"
+        a_prices = [a_by_date[d] for d in common_dates]
+        b_prices = [b_by_date[d] for d in common_dates]
+        a_returns = [(a_prices[i] - a_prices[i - 1]) / a_prices[i - 1]
+                     for i in range(1, len(a_prices)) if a_prices[i - 1]]
+        b_returns = [(b_prices[i] - b_prices[i - 1]) / b_prices[i - 1]
+                     for i in range(1, len(b_prices)) if b_prices[i - 1]]
+        if len(a_returns) < 10:
+            return "too_few_bars"
+        if len(a_returns) != len(b_returns):
+            return "other"
+        if not all(math.isfinite(float(r)) for r in a_returns + b_returns):
+            return "nonfinite"
+        if max(a_returns) == min(a_returns) or max(b_returns) == min(b_returns):
+            return "zero_variance"
+        return "other"
+    except Exception:
+        return "other"
+
+
+def _correlation_pairs_record(ticker: str, held_symbols: list[str], bulk: dict,
+                              min_history_days: int, correlations: dict) -> dict:
+    """Record only: which held names check_correlation's return-correlation
+    loop compared the candidate with, and which of those comparisons gave no
+    correlation (_price_correlation None), from the bars the check already
+    fetched (no read). It walks the same held names with the same rule and
+    calls _price_correlation again per pair; the check's decision is not
+    touched. {"pairs": {pairs_checked, pairs_skipped, skip_reasons (a count
+    per CORRELATION_SKIP_REASONS), skipped_with (tickers), not_checked (held
+    tickers under min_history_days bars, which the loop passes over),
+    self_pair, self_pair_counted}}, or {"pairs": None, "pairs_error": class}
+    when the record fails. Never raises.
+
+    The loop does not skip the candidate itself: on an ADD the candidate is
+    among the held names and is compared with its own bars (r 1.0 unless a
+    bar is non-finite), so one other correlated holding is enough for the
+    25% cut. self_pair: the candidate is among held_symbols and was compared
+    (counted in pairs_checked). self_pair_counted: its own correlation
+    entered the correlated list (the candidate is a key of the check's
+    `correlations`). Record only; whether the loop should skip it is
+    Luke's."""
+    try:
+        checked, skipped, not_checked = 0, [], []
+        reasons = dict.fromkeys(CORRELATION_SKIP_REASONS, 0)
+        self_pair = False
+        for sym in held_symbols:
+            if sym not in bulk or len(bulk[sym]) < min_history_days:
+                not_checked.append(str(sym))
+                continue
+            checked += 1
+            self_pair = self_pair or sym == ticker
+            if _price_correlation(bulk[ticker], bulk[sym]) is None:
+                skipped.append(str(sym))
+                reasons[_correlation_skip_reason(bulk[ticker], bulk[sym])] += 1
+        return {"pairs": {"pairs_checked": checked, "pairs_skipped": len(skipped),
+                          "skip_reasons": reasons, "skipped_with": skipped,
+                          "not_checked": not_checked, "self_pair": self_pair,
+                          "self_pair_counted": ticker in (correlations or {})}}
+    except Exception as e:
+        return {"pairs": None, "pairs_error": type(e).__name__}
+
+
 def _realised_vol(closes, window: int = 20) -> float | None:
     """Annualised realised volatility: sample stdev of the last `window`
     daily log returns, times sqrt(252). None under window + 1 usable closes
@@ -528,7 +682,7 @@ def _vol_shadow_reweigh(vt, shares):
 
 
 def _vol_shadow_record(ticker: str, price, shares, held_value, stop_price, atr, atr_multiple,
-                       pv) -> dict:
+                       pv, atr_window: dict | None = None) -> dict:
     """Record-only (config VOL_TARGET_SIZING_SHADOW_ENABLED): the two
     volatility shadows size_position attaches, {"vol_target_shadow": ...,
     "stop_vol": ...}. One price_history read. Weights are fractions of the
@@ -550,7 +704,13 @@ def _vol_shadow_record(ticker: str, price, shares, held_value, stop_price, atr, 
           "weights_at": "size_position", "shares_at_sizing": None, "held_weight": None,
           "stale_sessions": None, "reason": None}
     sv = {"stop_pct": None, "atr": None, "atr_multiple": None, "stop_distance_atr": None,
-          "sigma20_pct": None, "stop_sigma20": None, "reason": None}
+          "sigma20_pct": None, "stop_sigma20": None, "reason": None,
+          # Record only (audit 2026-11-26-2053 #5): the stop ATR's window and
+          # its early-close bars (_atr_window_record); None when the stop
+          # used no ATR or the window is unknown.
+          "early_close_bars_in_window": None, "early_close_dates": [],
+          "atr_window_bars": None, "atr_window_first": None, "atr_window_last": None,
+          "atr_window_source": None, "atr_window_undated": None}
     try:
         px = float(price) if price else 0.0
         pv_f = float(pv) if pv else 0.0
@@ -567,6 +727,11 @@ def _vol_shadow_record(ticker: str, price, shares, held_value, stop_price, atr, 
         if (isinstance(atr, (int, float)) and not isinstance(atr, bool) and math.isfinite(atr)
                 and atr > 0):
             sv["atr"] = _finite_or_none(atr)
+            if isinstance(atr_window, dict):
+                for k in ("early_close_bars_in_window", "atr_window_bars", "atr_window_first",
+                          "atr_window_last", "atr_window_source", "atr_window_undated"):
+                    sv[k] = atr_window.get(k)
+                sv["early_close_dates"] = list(atr_window.get("early_close_dates") or [])
             if sv["stop_pct"] is not None:
                 sv["stop_distance_atr"] = _finite_or_none((px - stop) / atr, 2)
         if (isinstance(atr_multiple, (int, float)) and not isinstance(atr_multiple, bool)
@@ -2085,6 +2250,7 @@ class RiskManager:
                               f"of {ticker} at ${price:,.2f} — skipping"]}
 
         # Stop loss
+        self.last_atr_window = None       # record only: get_atr's window (stop_vol)
         self.last_stop_mult = None        # log-only: the ATR multiple calculate_stop used
         self.last_stop_atr = None
         stop_price, stop_method = self.calculate_stop(ticker, price, bucket,
@@ -2212,7 +2378,8 @@ class RiskManager:
             try:
                 sizing.update(_vol_shadow_record(
                     ticker, price, shares_initial, held, stop_price,
-                    getattr(self, "last_stop_atr", None), getattr(self, "last_stop_mult", None), pv))
+                    getattr(self, "last_stop_atr", None), getattr(self, "last_stop_mult", None), pv,
+                    atr_window=getattr(self, "last_atr_window", None)))
             except Exception as e:
                 log.debug(f"[{ticker}] vol shadow failed: {e}")
         return sizing
@@ -2409,9 +2576,14 @@ class RiskManager:
     def get_atr(self, ticker: str, days: int = 14) -> float | None:
         try:
             _ATR_DIAG.error = None
+            _ATR_DIAG.dates, _ATR_DIAG.source = None, None
         except Exception:
             pass
         bars = (_cached_bars_for_atr if self.simulation else _fetch_bars_for_atr)(ticker, days=days)
+        # Record only: the window's early-close bars (stop_vol reads it).
+        dates = getattr(_ATR_DIAG, "dates", None)
+        self.last_atr_window = (_atr_window_record(dates, getattr(_ATR_DIAG, "source", None))
+                                if dates is not None else None)
         try:
             _ATR_DIAG.last = {"ticker": ticker, "n_bars": len(bars),
                               "error": getattr(_ATR_DIAG, "error", None)}
@@ -2696,12 +2868,22 @@ class RiskManager:
             f"position(s): {correlated}" if correlated
             else f"No high return-correlation (r>={corr_threshold}) with current holdings"
         )
-        return {
+        out = {
             "shared_catalyst_count": len(correlated),
             "note": note,
             "reduce_by": reduce_by,
             "correlations": dict(correlated),
         }
+        # Record only, after the decision: which pairs gave no correlation.
+        try:
+            import config
+            on = bool(getattr(config, "CORRELATION_PAIRS_RECORD_ENABLED", False))
+        except Exception:
+            on = False
+        if on:
+            out.update(_correlation_pairs_record(ticker, held_symbols, bulk, min_history_days,
+                                                 out["correlations"]))
+        return out
 
     def _check_correlation_sector_fallback(self, ticker: str, positions: list) -> dict:
         """Sector-string fallback used only when price history isn't cached yet."""
@@ -3345,9 +3527,9 @@ class RiskManager:
                                     result = tasks.manage_place_trailing_stop(ticker, qty, trail_percent=trail_pct)
                                 placed = True
                                 execution._record_placed_stop(ticker, "TRAIL conversion", result.get("order_id"), [
-                                    ("order id", lambda: db.set_stop_broker_order_id(ticker, result["order_id"])),
-                                    ("trailing stop", lambda: db.update_trailing_stop(ticker, new_stop, current)),
-                                    ("trail params", lambda: db.set_trail_params(ticker, trail_amount, trail_pct)),
+                                    ("order id", lambda: db.set_stop_broker_order_id(ticker, result["order_id"], strict=True)),
+                                    ("trailing stop", lambda: db.update_trailing_stop(ticker, new_stop, current, strict=True)),
+                                    ("trail params", lambda: db.set_trail_params(ticker, trail_amount, trail_pct, strict=True)),
                                 ])
                                 log.info(f"[{ticker}] Converted to native TRAIL stop ({method_label}), "
                                         f"orderId={result.get('order_id')}")
@@ -3397,30 +3579,20 @@ class RiskManager:
                                         if outcome == "placed":
                                             # The restore rests: a write failure
                                             # must not reach the queue below (M227).
+                                            writes = [("order id", lambda: db.set_stop_broker_order_id(
+                                                ticker, result["order_id"], strict=True))]
+                                            if restore_px > float(stop_px):
+                                                # Restored at a higher cancelled
+                                                # stop: raise the record to match
+                                                # so the next run works from it.
+                                                writes.append(("record stop", lambda: db.update_trailing_stop(
+                                                    ticker, restore_px, stop_record.get("trailing_high"),
+                                                    native_trail=False, strict=True)))
                                             execution._record_placed_stop(
                                                 ticker, "Stop restore after a failed TRAIL",
-                                                result.get("order_id"),
-                                                [("order id", lambda: db.set_stop_broker_order_id(
-                                                    ticker, result["order_id"]))])
+                                                result.get("order_id"), writes)
                                             log.info(f"[{ticker}] Fixed stop restored @ ${restore_px:.2f} "
                                                      f"after the failed TRAIL conversion")
-                                        if outcome == "placed" and restore_px > float(stop_px):
-                                            # Restored at a higher cancelled
-                                            # stop: raise the record to match
-                                            # so the next run works from it.
-                                            # The write logs its own SQL errors,
-                                            # but its pool checkout (_get_conn)
-                                            # sits outside that try: a raise here
-                                            # must not reach the restore-failed
-                                            # path below while the stop rests.
-                                            try:
-                                                db.update_trailing_stop(
-                                                    ticker, restore_px,
-                                                    stop_record.get("trailing_high"),
-                                                    native_trail=False)
-                                            except Exception as e4:
-                                                log.warning(f"[{ticker}] Stop restored @ ${restore_px:.2f} "
-                                                            f"but the record update failed: {e4}")
                                     except Exception as e2:
                                         log.error(f"[{ticker}] Stop restore after TRAIL failure failed: {e2}")
                                         try:
@@ -3451,9 +3623,9 @@ class RiskManager:
                                         execution._record_placed_stop(
                                             ticker, "Fallback stop move", result.get("order_id"), [
                                                 ("order id", lambda: db.set_stop_broker_order_id(
-                                                    ticker, result["order_id"])),
+                                                    ticker, result["order_id"], strict=True)),
                                                 ("trailing stop", lambda: db.update_trailing_stop(
-                                                    ticker, new_stop, current, native_trail=False)),
+                                                    ticker, new_stop, current, native_trail=False, strict=True)),
                                             ])
                                         log.info(f"[{ticker}] Broker stop moved to ${new_stop:.2f} (fallback path)")
                                     except Exception as e2:
@@ -3524,10 +3696,10 @@ class RiskManager:
                 log.error(f"[{ticker}] could not open the manual action: {e4}")
             return
         if outcome == "placed":
-            writes = [("order id", lambda: db.set_stop_broker_order_id(ticker, result["order_id"]))]
+            writes = [("order id", lambda: db.set_stop_broker_order_id(ticker, result["order_id"], strict=True))]
             if restore_px > float(stop_px):
                 writes.append(("record stop", lambda: db.update_trailing_stop(
-                    ticker, restore_px, current, native_trail=False)))
+                    ticker, restore_px, current, native_trail=False, strict=True)))
             execution._record_placed_stop(ticker, "Stop restore after a failed ladder ratchet",
                                           result.get("order_id"), writes)
 
@@ -3593,9 +3765,9 @@ class RiskManager:
         # a failed ratchet (professor M227).
         execution._record_placed_stop(
             ticker, "Ladder ratchet", result.get("order_id"), [
-                ("order id", lambda: db.set_stop_broker_order_id(ticker, result["order_id"])),
+                ("order id", lambda: db.set_stop_broker_order_id(ticker, result["order_id"], strict=True)),
                 ("trailing stop", lambda: db.update_trailing_stop(
-                    ticker, new_stop, current, native_trail=False)),
+                    ticker, new_stop, current, native_trail=False, strict=True)),
             ])
         log.info(f"[{ticker}] Ladder trailing stop ratcheted ${stop_px:.2f} -> ${new_stop:.2f}")
 
@@ -3621,12 +3793,12 @@ class RiskManager:
             log.error(f"[{ticker}] Could not restore stop after a failed {what}: {e}")
             return "failed"
         if outcome == "placed":
-            writes = [("order id", lambda: db.set_stop_broker_order_id(ticker, result["order_id"]))]
+            writes = [("order id", lambda: db.set_stop_broker_order_id(ticker, result["order_id"], strict=True))]
             if restore_px > float(old_stop):
                 # Restored above the record (a resting TRAIL): the next run
                 # works from what rests.
                 writes.append(("record stop", lambda: db.update_trailing_stop(
-                    ticker, restore_px, trailing_high, native_trail=False)))
+                    ticker, restore_px, trailing_high, native_trail=False, strict=True)))
             execution._record_placed_stop(ticker, f"Stop restore after a failed {what}",
                                           result.get("order_id"), writes)
         return outcome
@@ -3703,8 +3875,8 @@ class RiskManager:
         # If the target can't be marked taken, the next run moves the stop
         # again (cancel, then place), so no second stop rests.
         execution._record_placed_stop(ticker, "Breakeven move", result.get("order_id"), [
-            ("order id", lambda: db.set_stop_broker_order_id(ticker, result["order_id"])),
-            ("profit target taken", lambda: db.mark_profit_target_taken(ticker, new_stop)),
+            ("order id", lambda: db.set_stop_broker_order_id(ticker, result["order_id"], strict=True)),
+            ("profit target taken", lambda: db.mark_profit_target_taken(ticker, new_stop, strict=True)),
         ])
         log.info(f"[{ticker}] Profit target hit on {qty:g} shares (too few to sell part): "
                  f"stop moved to breakeven ${new_stop:.2f}, no sale")
@@ -3988,7 +4160,7 @@ class RiskManager:
                     # Placed: a record write failure is not "unprotected" (M227).
                     execution._record_placed_stop(
                         ticker, "Stop re-place after a profit-target sale", result.get("order_id"),
-                        [("order id", lambda: db.set_stop_broker_order_id(ticker, result["order_id"]))])
+                        [("order id", lambda: db.set_stop_broker_order_id(ticker, result["order_id"], strict=True))])
                     log.info(f"[{ticker}] Stop re-placed @ ${new_stop:.2f} for remaining {remaining} shares")
         finally:
             if rows_written:

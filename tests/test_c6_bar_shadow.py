@@ -646,3 +646,86 @@ def test_corporate_actions_are_parsed_and_cached():
         t3.return_value.history.return_value = pd.DataFrame(
             {"Close": [1.0], "Dividends": [0.0], "Stock Splits": [0.0]}, index=idx[:1])
         assert tasks._c6_corporate_actions("AMD", None, {})["events"] == []
+
+
+# ── non-finite reference prices (audit 2026-11-27 18:53 #3) ──────────────────
+
+def test_a_nan_cached_close_is_not_the_reference_and_takes_the_no_price_path():
+    bars = [{"date": "2026-11-02", "open": 1, "high": 1, "low": 1, "close": float("nan")}]
+    rec, *_ = _run(_payload(_unrouted_result(ref_price=None)), _client(100_000.0),
+                   price_history=bars)
+    assert rec["entry_ref_price"] is None and rec["entry_ref_status"] == "nonfinite"
+    assert rec["ref_close_date"] == "2026-11-02" and rec["ref_price_source"] is None
+    assert "no_price" in rec["blocked_also_by"] and rec["would_queue"] is False
+    assert "error" not in rec
+
+
+def test_a_finite_cached_close_has_no_status_and_an_infinite_brief_price_is_no_price():
+    bars = [{"date": "2026-11-02", "open": 1, "high": 1, "low": 1, "close": 80.0}]
+    rec, *_ = _run(_payload(_unrouted_result(ref_price=float("inf"))), _client(100_000.0),
+                   price_history=bars)
+    assert (rec["entry_ref_price"], rec["ref_price_source"]) == (80.0, "price_history_close")
+    assert "entry_ref_status" not in rec
+    assert c6_shadow._nonfinite_price(float("inf")) and c6_shadow._nonfinite_price("NaN")
+    assert not c6_shadow._nonfinite_price(None) and not c6_shadow._nonfinite_price(80.0)
+
+
+def test_outcome_for_a_nonfinite_reference_is_no_ref_and_does_not_raise():
+    v = {**_VERDICT, "entry_ref_price": None, "entry_ref_status": "nonfinite",
+         "ref_close_date": "2026-11-02"}
+    n, recs, _ = _outcomes(v, _bars(22))
+    assert n == 1 and [(r["kind"], r["status"]) for r in recs] == [("outcome_status", "no_ref")]
+    assert recs[0]["bars_after_verdict"] is None
+
+
+def _nan_at(bars, i, value=float("nan")):
+    bars = [dict(b) for b in bars]
+    bars[i]["close"] = value
+    return bars
+
+
+def test_a_nonfinite_outcome_close_is_flagged_once_and_a_repaired_bar_logs():
+    bad = _nan_at(_bars(22), 5)                    # the 5th session after the verdict day
+    n, recs, _ = _outcomes(_VERDICT, bad)
+    by = {r["shadow_key"]: r for r in recs}
+    nf = by["paper:MSFT:s41:c6:r5:nonfinite"]
+    assert (nf["kind"], nf["status"], nf["nonfinite"], nf["horizon_days"]) == \
+        ("outcome", "nonfinite", True, 5)
+    assert nf["close"] is None and nf["return_pct"] is None and nf["close_date"] == bad[5]["date"]
+    assert "paper:MSFT:s41:c6:r5" not in by and "paper:MSFT:s41:c6:status" not in by
+    assert by["paper:MSFT:s41:c6:r10"]["nonfinite"] is False and n == 3
+    done = set(by)
+    n2, recs2, _ = _outcomes(_VERDICT, bad, done=done)
+    assert n2 == 0 and recs2 == []                 # the flag row is written once
+    n3, recs3, _ = _outcomes(_VERDICT, _bars(22), done=done)
+    keys = [r["shadow_key"] for r in recs3]
+    assert keys == ["paper:MSFT:s41:c6:r5", "paper:MSFT:s41:c6:status"]
+    assert recs3[0]["return_pct"] == 5.0 and recs3[1]["status"] == "complete"
+    assert recs3[1]["nonfinite_horizons"] == []
+
+
+def test_a_horizon_still_nonfinite_at_expiry_gives_status_nonfinite():
+    from datetime import date
+    n, recs, _ = _outcomes(_VERDICT, _nan_at(_bars(22), 10, float("inf")), today=date(2027, 1, 15))
+    st = recs[-1]
+    assert (st["kind"], st["status"]) == ("outcome_status", "nonfinite")
+    assert st["nonfinite_horizons"] == [10] and st["horizons_logged"] == [5, 20]
+
+
+def test_a_nonfinite_verdict_day_or_raw_close_is_left_none_and_named():
+    n, recs, _ = _outcomes(_VERDICT, _nan_at(_bars(22), 0))
+    r5 = recs[0]
+    assert r5["return_pct"] == 5.0 and r5["verdict_day_close"] is None
+    assert r5["return_from_verdict_close_pct"] is None and r5["nonfinite_fields"] == ["verdict_day_close"]
+    bars = _bars(22)
+    n, recs, _ = _outcomes(_VERDICT, bars, raw_close={bars[5]["date"]: float("nan")})
+    r5 = recs[0]
+    assert r5["close_split_adj"] is None and r5["close_unadjusted"] is None
+    assert r5["nonfinite_fields"] == ["close_split_adj"] and r5["nonfinite"] is False
+    _, ok, _ = _outcomes(_VERDICT, _bars(22))
+    assert "nonfinite_fields" not in ok[0] and ok[-1]["nonfinite_horizons"] == []
+
+
+def test_a_nan_reference_counts_as_no_ref():
+    n, recs, _ = _outcomes({**_VERDICT, "entry_ref_price": float("nan")}, _bars(22))
+    assert n == 1 and recs[0]["status"] == "no_ref"

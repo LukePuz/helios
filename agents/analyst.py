@@ -1304,7 +1304,10 @@ def _vix_live_record(vix_regime) -> dict:
     vix_live_at is when that value was fetched. vix_live_status: ok,
     no_cache (key absent), stale (fetched more than 5 min ago; vix_live is
     then None), the fetch's own error (none, non_finite or an exception
-    name), or read_error:<Type> (Redis). Never raises."""
+    name), or read_error:<Type> (Redis). vix_live_fetch_failed_at, only
+    when the cached record carries it: the latest fetch failed and the cache
+    kept the earlier good value (its own "at"); the status is unchanged by
+    it (roadmap 04em #5). Never raises."""
     from datetime import datetime, timezone
     rec = {"vix_regime": None, "vix_live": None, "vix_live_at": None, "vix_gap": None,
            "vix_live_status": None}
@@ -1319,6 +1322,8 @@ def _vix_live_record(vix_regime) -> dict:
             rec["vix_live_status"] = "no_cache"
             return rec
         rec["vix_live_at"] = c.get("at")
+        if c.get("fetch_failed_at"):
+            rec["vix_live_fetch_failed_at"] = c["fetch_failed_at"]
         age = (datetime.now(timezone.utc) - datetime.fromisoformat(c["at"])).total_seconds()
         if age > _VIX_LIVE_MAX_AGE_S:
             rec["vix_live_status"] = "stale"
@@ -1331,6 +1336,42 @@ def _vix_live_record(vix_regime) -> dict:
     except Exception as e:
         rec["error"] = type(e).__name__
     return rec
+
+
+VIX_GAP_REASONS = ("ok", "regime_vix_missing", "live_vix_missing", "both_missing", "no_regime")
+
+
+def _regime_inputs_record(rp, vix_rec: dict) -> dict:
+    """Record-only (audit 2026-11-27 16:53 #1): which regime inputs were
+    unavailable on the packet this verdict used, and why vix_gap is or isn't
+    set. Nothing reads either.
+    regime_missing_inputs: the packet's signals.missing_inputs as given (a
+    list of input names, e.g. "volatility" when FRED VIX was missing), the
+    same list the regime row stores in signals_json; "absent" when the
+    packet's signals have no such key (sector regime rows never write it);
+    None with no packet, a non-list value or an error.
+    vix_gap_reason, from the VIX record's own values: "ok" (both VIXes,
+    vix_gap set), "regime_vix_missing" (no regime VIX, live VIX read),
+    "live_vix_missing" (regime VIX, no live VIX: see vix_live_status),
+    "both_missing", "no_regime" (no regime packet). None on an error.
+    Never raises."""
+    out = {"regime_missing_inputs": None, "vix_gap_reason": None}
+    try:
+        if not rp:
+            out["vix_gap_reason"] = "no_regime"
+            return out
+        sig = rp.get("signals")
+        if not isinstance(sig, dict) or "missing_inputs" not in sig:
+            out["regime_missing_inputs"] = "absent"
+        elif isinstance(sig.get("missing_inputs"), list):
+            out["regime_missing_inputs"] = [str(x) for x in sig["missing_inputs"]]
+        reg = vix_rec.get("vix_regime") is not None
+        live = vix_rec.get("vix_live") is not None
+        out["vix_gap_reason"] = ("ok" if reg and live else "regime_vix_missing" if live
+                                 else "live_vix_missing" if reg else "both_missing")
+    except Exception:
+        out["vix_gap_reason"] = None
+    return out
 
 
 def _decision_inputs_record(ticker: str, regime_packet: dict | None) -> dict:
@@ -1347,6 +1388,7 @@ def _decision_inputs_record(ticker: str, regime_packet: dict | None) -> dict:
         "last_bar_date": (rp.get("signals") or {}).get("last_bar_date"),
         **_vix_live_record(((rp.get("signals") or {}).get("volatility") or {}).get("vix")),
     }
+    out["regime_used"].update(_regime_inputs_record(regime_packet, out["regime_used"]))
     try:
         import db
         ladder = db.get_trade_ladder(ticker) or {}
@@ -1358,6 +1400,211 @@ def _decision_inputs_record(ticker: str, regime_packet: dict | None) -> dict:
     except Exception as e:
         log.debug(f"[{ticker}] implied growth record failed: {e}")
     return out
+
+
+def _udr_num(v) -> float | None:
+    """A finite float UDR, or None (bools, text, NaN and inf are None)."""
+    import math
+    if isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+_HELD_UDR_STATEMENT_TIMEOUT_MS = 3000   # _book_heat_inputs' bound: the record runs before routing
+
+
+def _held_udr_inputs(ticker: str) -> dict:
+    """The held_udr record's reads, in one read transaction under a 3 s
+    statement timeout (it runs between the model call and routing, like
+    crew._book_heat_inputs), rolled back: this env's open trade_outcomes
+    lots of the ticker (oldest entry first, as db.get_open_outcomes orders
+    them), the first and last lot's approvals (analyst_json, risk_json), the
+    active trade_plans row (as db.get_active_plan picks it) and the
+    position_stops stop. The plan and stop reads sit in savepoints: a
+    failure there is noted in plan_error / stop_error and keeps the lots.
+    Raises when the lot or approval read fails. No broker call."""
+    import db
+    from config import TRADING_ENV
+    t = (ticker or "").upper()
+    out = {"lots": [], "approvals": {}, "plan": None, "stop_price": None,
+           "plan_error": None, "stop_error": None}
+    conn = db._get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = %s", (_HELD_UDR_STATEMENT_TIMEOUT_MS,))
+            cur.execute("SELECT approval_id, ticker, action, entry_date FROM trade_outcomes "
+                        "WHERE exit_date IS NULL AND trading_env=%s AND UPPER(ticker)=%s "
+                        "ORDER BY entry_date, id", (TRADING_ENV, t))
+            out["lots"] = [{"approval_id": r[0], "ticker": r[1], "action": r[2], "entry_date": r[3]}
+                           for r in cur.fetchall()]
+            ids = sorted({int(lot["approval_id"]) for lot in (out["lots"][:1] + out["lots"][-1:])
+                          if lot.get("approval_id")})
+            if ids:
+                cur.execute("SELECT id, analyst_json, risk_json FROM pending_approvals "
+                            "WHERE id = ANY(%s)", (ids,))
+                out["approvals"] = {r[0]: {"analyst_json": r[1], "risk_json": r[2]}
+                                    for r in cur.fetchall()}
+            for name, sql, params in (
+                    ("plan", "SELECT id, revision, source, target_price, t1 FROM trade_plans "
+                             "WHERE ticker=%s AND trading_env=%s AND status='active' "
+                             "ORDER BY id DESC LIMIT 1", (ticker, TRADING_ENV)),
+                    ("stop", "SELECT stop_price FROM position_stops "
+                             "WHERE ticker=%s AND trading_env=%s", (ticker, TRADING_ENV))):
+                cur.execute("SAVEPOINT held_udr_read")
+                try:
+                    cur.execute(sql, params)
+                    row = cur.fetchone()
+                    if name == "plan" and row:
+                        out["plan"] = dict(zip(("id", "revision", "source", "target_price", "t1"), row))
+                    elif name == "stop" and row:
+                        out["stop_price"] = row[0]
+                    cur.execute("RELEASE SAVEPOINT held_udr_read")
+                except Exception as e:
+                    cur.execute("ROLLBACK TO SAVEPOINT held_udr_read")
+                    out[f"{name}_error"] = type(e).__name__
+    finally:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        db._put_conn(conn)
+    return out
+
+
+def _code_udr_now(price, stop_price, plan: dict | None) -> dict:
+    """Pure: the code-computed UDR now, (level - price) / (price - stop), where
+    level is the active plan's t1, else its target_price (audit 2256 #6), the
+    price is this verdict's brief price and the stop the position_stops stop.
+    Raw inputs as fractions of the price beside it, so another definition can
+    be recomputed: t1_vs_price_frac, target_vs_price_frac, stop_vs_price_frac
+    (level / price - 1). read: ok, no_price, no_plan, no_level, no_stop,
+    price_at_or_below_stop or error. No price or dollar value is kept.
+    Never raises."""
+    rec = {"read": None, "udr": None, "level_source": None, "plan_id": None,
+           "plan_revision": None, "plan_source": None, "t1_vs_price_frac": None,
+           "target_vs_price_frac": None, "stop_vs_price_frac": None,
+           "price_source": "brief_price", "stop_source": "position_stops",
+           "definition": "(t1, else target_price, - price) / (price - stop)"}
+    try:
+        px, stop = _udr_num(price), _udr_num(stop_price)
+        p = plan if isinstance(plan, dict) else None
+        if p:
+            rec.update(plan_id=p.get("id"), plan_revision=p.get("revision"), plan_source=p.get("source"))
+        if px is None or px <= 0:
+            rec["read"] = "no_price"
+            return rec
+
+        def vs(x):
+            x = _udr_num(x)
+            return round(x / px - 1, 6) if x is not None and x > 0 else None
+        t1, target = (_udr_num(p.get("t1")), _udr_num(p.get("target_price"))) if p else (None, None)
+        rec.update(t1_vs_price_frac=vs(t1), target_vs_price_frac=vs(target), stop_vs_price_frac=vs(stop))
+        level = t1 if t1 is not None and t1 > 0 else target if target is not None and target > 0 else None
+        if p is None:
+            rec["read"] = "no_plan"
+        elif level is None:
+            rec["read"] = "no_level"
+        elif stop is None or stop <= 0:
+            rec["read"] = "no_stop"
+        elif px <= stop:
+            rec["read"] = "price_at_or_below_stop"
+        else:
+            rec["level_source"] = "t1" if level == t1 else "target_price"
+            rec["udr"] = round((level - px) / (px - stop), 2)
+            rec["read"] = "ok"
+    except Exception as e:
+        rec["read"] = f"error: {type(e).__name__}"
+    return rec
+
+
+def _held_udr_record(ticker: str, parsed: dict | None, situation_brief: str | None = None) -> dict:
+    """Record only, after the model call, on a held name's verdict: the UDR
+    the model stated when the position was bought next to the UDR it states
+    now. Nothing reads it back; the model never sees it.
+
+    The entry UDR comes from this env's open trade_outcomes lots of the
+    ticker (oldest entry first) and each lot's approval:
+    analyst_json.upside_downside_ratio (the verdict that made the
+    approval), with risk_json.udr_at_sizing's code-computed udr beside it
+    when that was recorded. "first" is the oldest open lot (the position's
+    opening buy), "last" the newest when there is more than one (the latest
+    add). udr_now is this verdict's own upside_downside_ratio; the changes
+    are udr_now minus each entry UDR, rounded to 2 places.
+
+    Audit 2256 #6: the UDR's components, expected_return_pct and
+    expected_downside_pct, at entry (each lot's approval) and now (this
+    reply, components_now), and code_udr_now (_code_udr_now: the active
+    plan's t1 or target and the placed stop against this verdict's brief
+    price), with the plan's id and revision as plan_id / plan_revision.
+    All reads are _held_udr_inputs' (one transaction, 3 s statement
+    timeout).
+
+    status: ok (both UDRs known), no_open_lot (the name has no open lot
+    row), no_entry_udr (the first lot has no approval, e.g. a held_seed, or
+    its approval has no stated UDR), no_udr_now (this reply has no usable
+    UDR), or error with the exception name (the lot or approval read
+    raised). code_udr_now has its own read. Never raises."""
+    rec = {"status": None, "udr_now": None, "first": None, "last": None,
+           "change_since_first": None, "change_since_last": None, "open_lots": None,
+           "components_now": None, "code_udr_now": None, "plan_id": None, "plan_revision": None}
+    try:
+        rec["udr_now"] = _udr_num((parsed or {}).get("upside_downside_ratio"))
+        rec["components_now"] = {
+            "expected_return_pct": _udr_num((parsed or {}).get("expected_return_pct")),
+            "expected_downside_pct": _udr_num((parsed or {}).get("expected_downside_pct"))}
+        inp = _held_udr_inputs(ticker)
+        try:
+            from agents.plans import brief_price
+            px = brief_price(situation_brief or "")
+        except Exception:
+            px = None
+        code = _code_udr_now(px, inp.get("stop_price"), inp.get("plan"))
+        if inp.get("plan_error") or inp.get("stop_error"):
+            code["read"] = f"error: {inp.get('plan_error') or inp.get('stop_error')}"
+            code["udr"] = None
+        rec["code_udr_now"] = code
+        rec["plan_id"], rec["plan_revision"] = code["plan_id"], code["plan_revision"]
+        lots = inp.get("lots") or []
+        rec["open_lots"] = len(lots)
+        if not lots:
+            rec["status"] = "no_open_lot"
+            return rec
+
+        def entry(lot: dict) -> dict:
+            out = {"approval_id": lot.get("approval_id"), "action": lot.get("action"),
+                   "entry_date": str(lot.get("entry_date")) if lot.get("entry_date") else None,
+                   "udr": None, "udr_at_sizing": None,
+                   "expected_return_pct": None, "expected_downside_pct": None}
+            if not lot.get("approval_id"):
+                return out
+            a = (inp.get("approvals") or {}).get(int(lot["approval_id"])) or {}
+            aj = a.get("analyst_json") if isinstance(a.get("analyst_json"), dict) else {}
+            rj = a.get("risk_json") if isinstance(a.get("risk_json"), dict) else {}
+            out["udr"] = _udr_num(aj.get("upside_downside_ratio"))
+            uas = rj.get("udr_at_sizing")
+            out["udr_at_sizing"] = _udr_num(uas.get("udr")) if isinstance(uas, dict) else None
+            out["expected_return_pct"] = _udr_num(aj.get("expected_return_pct"))
+            out["expected_downside_pct"] = _udr_num(aj.get("expected_downside_pct"))
+            return out
+
+        rec["first"] = entry(lots[0])
+        if len(lots) > 1:
+            rec["last"] = entry(lots[-1])
+        now = rec["udr_now"]
+        if now is not None and rec["first"]["udr"] is not None:
+            rec["change_since_first"] = round(now - rec["first"]["udr"], 2)
+        if now is not None and rec["last"] and rec["last"]["udr"] is not None:
+            rec["change_since_last"] = round(now - rec["last"]["udr"], 2)
+        rec["status"] = ("no_entry_udr" if rec["first"]["udr"] is None else
+                         "no_udr_now" if now is None else "ok")
+    except Exception as e:
+        rec["status"] = "error"
+        rec["error"] = type(e).__name__
+    return rec
 
 
 def _addon_instructions(trigger: dict | None) -> tuple[str, dict]:
@@ -1842,11 +2089,27 @@ def _news_timeline_enqueue(ticker: str, signal_id, trigger, prompt, prompt_at=No
         log.debug(f"[{ticker}] news timeline not queued: {e}")
 
 
+# Held-review trigger paths whose verdicts also get prior_verdicts_72h (audit
+# 2026-11-26-1053 #1), the same names as crew._HELD_REVIEW_PATHS. A held name
+# in the daily scan (path daily_scan) is not a review and is left out.
+_PRIOR_VERDICTS_REVIEW_PATHS = ("scheduled_review", "earnings_review", "plan_level_review")
+
+
+def _prior_verdicts_due(action, trigger) -> bool:
+    """Whether this verdict records prior_verdicts_72h: an OPEN or ADD, or any
+    verdict on a held-review path (_PRIOR_VERDICTS_REVIEW_PATHS). Record only."""
+    if action in ("OPEN", "ADD"):
+        return True
+    return isinstance(trigger, dict) and trigger.get("path") in _PRIOR_VERDICTS_REVIEW_PATHS
+
+
 def _prior_verdicts(ticker: str) -> list | None:
     """Shadow record for buy verdicts (limitations audit 2026-10-28 14:53,
-    #1b): the ticker's verdicts in the previous 72 h, so whether a buy agreed
-    with recent passes can be measured later. Logged only; nothing gates on
-    it. Read before this verdict is written, so it excludes itself."""
+    #1b) and held reviews (audit 2026-11-26-1053 #1): the ticker's verdicts
+    in the previous 72 h, so whether a buy agreed with recent passes, or what
+    record a review was weighed against, can be measured later. Logged only;
+    nothing gates on it. Read before this verdict is written, so it excludes
+    itself."""
     try:
         import db
         return [{"t": str(v["timestamp"])[:16], "signal": v["signal"],
@@ -2635,6 +2898,51 @@ def trigger_record(path: str, event: dict | None = None) -> dict:
     return rec
 
 
+def _latency_on() -> bool:
+    """config.LATENCY_RECORD_ENABLED (record only); False when unreadable."""
+    try:
+        import config
+        return bool(getattr(config, "LATENCY_RECORD_ENABLED", False))
+    except Exception:
+        return False
+
+
+def _call_latency_record(started_at, t_start: float, t_call: float, t_reply: float) -> dict:
+    """Record only (config LATENCY_RECORD_ENABLED; off, {}): the keys merged
+    into _LAST_CALL_STATS after the model call, and so into provenance.llm_call
+    on the verdict row and on an ANALYST_FAILED row that reached the model.
+    analyze_started_at: _analyze_inner's start (UTC ISO), so brief_built_at to
+    it is the caller's share. pre_call_ms: that start to the request (the
+    knowledge load and prompt build). call_ms: the request's wall time; Ollama's
+    total_duration is the model's part of it. Monotonic clock, ms, 1 dp. Called
+    here, not inside _call_ollama, whose source is part of
+    prompt_template_full_sha. Never raises."""
+    try:
+        if not _latency_on():
+            return {}
+        return {"analyze_started_at": started_at.isoformat() if started_at else None,
+                "pre_call_ms": round((t_call - t_start) * 1000.0, 1),
+                "call_ms": round((t_reply - t_call) * 1000.0, 1)}
+    except Exception as e:
+        return {"latency_error": type(e).__name__}
+
+
+def _with_post_reply_ms(provenance: dict, t_reply: float | None) -> dict:
+    """Record only (config LATENCY_RECORD_ENABLED): sets
+    provenance.llm_call.post_reply_ms, the monotonic ms (1 dp) from the model
+    reply's return to now. It is the verdict log_signal call's last argument,
+    so it counts every record read the row carries (the decision dict's
+    included), but not log_signal's own write. Returns provenance, changed in
+    place. Never raises."""
+    try:
+        llm = provenance.get("llm_call") if isinstance(provenance, dict) else None
+        if t_reply is not None and isinstance(llm, dict) and _latency_on():
+            llm["post_reply_ms"] = round((_time.monotonic() - t_reply) * 1000.0, 1)
+    except Exception as e:
+        log.debug(f"post_reply_ms unavailable: {e}")
+    return provenance
+
+
 def analyze(
     candidate: dict,
     situation_brief: str = "",
@@ -2677,6 +2985,8 @@ def _analyze_inner(candidate: dict, situation_brief: str, regime_packet: dict | 
     """analyze()'s body. ctx collects the prompt and the raw reply for the
     failure record if this raises."""
     ticker = candidate.get("ticker", "UNKNOWN")
+    # Latency ledger (record only, _call_latency_record): clock reads, no I/O.
+    lat_t0, lat_started = _time.monotonic(), datetime.now(timezone.utc)
     log.info(f"[{ticker}] Analyzing with {ANALYST_MODEL}...")
 
     try:
@@ -2711,11 +3021,14 @@ def _analyze_inner(candidate: dict, situation_brief: str, regime_packet: dict | 
 
     ctx["prompt"], ctx["prompt_at"] = prompt, datetime.now(timezone.utc)
 
+    lat_call = _time.monotonic()
     raw_response = _call_ollama(prompt)
+    lat_reply = _time.monotonic()
     # Read here, not in _call_ollama, whose source is part of the prompt
     # template sha. Also after a failed call: a model pushed onto the CPU
     # shows first as timeouts.
     _LAST_CALL_STATS["ollama_ps"] = _ollama_ps_state()
+    _LAST_CALL_STATS.update(_call_latency_record(lat_started, lat_t0, lat_call, lat_reply))
     ctx["called"], ctx["raw"] = True, raw_response
     if not raw_response:
         reason = _STUB_REASONS.get(_LAST_CALL_FAILURE["kind"], "Ollama returned nothing")
@@ -3224,6 +3537,9 @@ def _analyze_inner(candidate: dict, situation_brief: str, regime_packet: dict | 
         except Exception as e:
             provenance["tighten_sizing_shadow"] = {"n": None, "error": type(e).__name__}
         provenance["tighten_sizing_shadow"]["basis"] = basis   # which test made it held (m599)
+        # Record only: entry UDR vs the UDR now (audit 2026-11-25 08:56 #8).
+        provenance["held_udr"] = _held_udr_record(ticker, parsed, situation_brief)
+        provenance["held_udr"]["basis"] = basis
     try:
         provenance["gate_flags"] = _gate_flags(ticker, action, conviction, source_count,
                                                bool(parsed.get("pass_to_risk")),
@@ -3265,9 +3581,11 @@ def _analyze_inner(candidate: dict, situation_brief: str, regime_packet: dict | 
     llm["reply_cut"] = llm.get("done_reason") == "length"
     provenance["llm_call"] = llm
     # Shadow trade plan (roadmap 1): log-only, nothing reads it back.
+    plan_seen: dict = {}   # the plan judged against, for adverse_vs_plan below
     try:
         from agents.plans import observe as _plan_observe
-        provenance["plan"] = _plan_observe(ticker, parsed, action, conviction, situation_brief)
+        provenance["plan"] = _plan_observe(ticker, parsed, action, conviction, situation_brief,
+                                           seen=plan_seen)
     except Exception as e:
         log.warning(f"[{ticker}] plan shadow unavailable: {e}")
     # The plan's horizon comes from the model's thesis_bucket; sizing uses
@@ -3292,11 +3610,48 @@ def _analyze_inner(candidate: dict, situation_brief: str, regime_packet: dict | 
         earnings_claim_fields = earnings_claim_check(ticker, parsed)
     except Exception as e:
         earnings_claim_fields = {"earnings_claim": {"error": type(e).__name__}}
+    # Record only (agents/adverse_vs_plan.py; audit 2026-11-26 16:53 #1): a
+    # held event verdict beside the judged plan's primary_risk, with its
+    # catalyst and an engineering flag for a "resolution" catalyst. After the
+    # reply, no read; on provenance.plan; nothing reads it back.
+    try:
+        from agents.adverse_vs_plan import adverse_vs_plan_record
+        if isinstance(provenance.get("plan"), dict):
+            avp = adverse_vs_plan_record(trigger, parsed, provenance["plan"], plan_seen.get("plan"),
+                                         earnings_claim_fields.get("catalyst_kind"))
+            if avp is not None:
+                provenance["plan"]["adverse_vs_plan"] = avp
+    except Exception as e:
+        if isinstance(provenance.get("plan"), dict):
+            provenance["plan"]["adverse_vs_plan"] = {"error": type(e).__name__}
     try:   # Record only (agents/target_anchor.py): bull target vs the brief's targets.
         from agents.target_anchor import target_anchor_record
         target_anchor = target_anchor_record(parsed, prompt, ticker)
     except Exception as e:
         target_anchor = {"error": type(e).__name__}
+    try:   # Record only (agents/downside_anchor.py): the downside vs the brief's levels.
+        from agents.downside_anchor import downside_anchor_record
+        downside_anchor = downside_anchor_record(model_output, parsed, prompt)
+    except Exception as e:
+        downside_anchor = {"error": type(e).__name__}
+    # Record only (crew._gate_route_record; roadmap 04ee): would the live
+    # buy-side gates block an OPEN/ADD of this name now, whatever the action?
+    # After the reply, so nothing is read in front of the 72B call; on the
+    # verdict row only (decision.gate_route); nothing reads it back.
+    try:
+        from agents.crew import _gate_route_record
+        gate_route = _gate_route_record(ticker, action, bool(basis), basis)
+    except Exception as e:
+        gate_route = {"error": type(e).__name__}
+    # Record only (agents/stale_catalyst.py; roadmap 04eh): a held name's
+    # run of consecutive stale-catalyst verdicts. After the reply; one
+    # bounded read, only when this verdict is flagged; nothing reads it back.
+    try:
+        from agents.stale_catalyst import stale_catalyst_streak_record
+        stale_catalyst_streak = stale_catalyst_streak_record(ticker, action, catalyst_stale,
+                                                             bool(basis))
+    except Exception as e:
+        stale_catalyst_streak = {"error": type(e).__name__}
     try:
         import db
         signal_id = db.log_signal(
@@ -3305,7 +3660,6 @@ def _analyze_inner(candidate: dict, situation_brief: str, regime_packet: dict | 
             confidence=conviction / 10.0,
             reasoning=parsed.get("reasoning", "")[:500],
             model=ANALYST_MODEL,
-            provenance=provenance,
             decision={
                 "model_action": model_action, "model_conviction": model_conviction,
                 "model_pass_to_risk": model_pass,
@@ -3314,7 +3668,8 @@ def _analyze_inner(candidate: dict, situation_brief: str, regime_packet: dict | 
                 "gates": gates, "model_output": model_output,
                 "catalyst_check": {**_catalyst_check(ticker, parsed), **earnings_claim_fields},
                 "source_mix": _source_mix_record(parsed.get("sources")),   # record only
-                "prior_verdicts_72h": _prior_verdicts(ticker) if action in ("OPEN", "ADD") else None,
+                "prior_verdicts_72h": (_prior_verdicts(ticker) if _prior_verdicts_due(action, trigger)
+                                       else None),
                 "rule_shadows": _rule_shadows(ticker, action, situation_brief),
                 "trim_shadow": _trim_shadow(ticker, action, parsed, situation_brief),
                 "hold_fails_entry_rule": _hold_fails_entry_rule(action, udr, parsed, candidate,
@@ -3324,6 +3679,7 @@ def _analyze_inner(candidate: dict, situation_brief: str, regime_packet: dict | 
                 "udr_check": _udr_check(parsed, situation_brief),
                 **valuation_fields,
                 "target_anchor": target_anchor,
+                "downside_anchor": downside_anchor,
                 "udr_structural": _udr_structural(ticker, parsed, udr, situation_brief),
                 "event_burst": _event_burst(ticker, trigger, gates),
                 "downgraded_reason": "malformed_catalyst" if malformed_fields else None,
@@ -3346,8 +3702,16 @@ def _analyze_inner(candidate: dict, situation_brief: str, regime_packet: dict | 
                 # The Trend Template check (M273): its result, or why there
                 # is none; the replay harness reads it.
                 "trend_template": trend_template_record,
+                # Record only: would the live buy gates block an OPEN/ADD now
+                # (crew._gate_route_record).
+                "gate_route": gate_route,
+                # Record only: this verdict's catalyst_stale and, when set,
+                # the position's run of stale verdicts (agents/stale_catalyst.py).
+                "stale_catalyst_streak": stale_catalyst_streak,
             },
             prompt=redact_account_figures(prompt),
+            # Last, so post_reply_ms counts the decision dict's reads above.
+            provenance=_with_post_reply_ms(provenance, lat_reply),
         )
         ctx["verdict_logged"] = True
         # The verdict's row id, carried in the result (and so in

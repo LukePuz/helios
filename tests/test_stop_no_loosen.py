@@ -129,7 +129,7 @@ def test_failed_trail_restore_raises_the_record_to_the_restored_level():
     broker, _, _ = _trail(85.0, 95.0, [_stp(87.0)], trail_effect=RuntimeError("broker"),
                           trailing_high=99.0)
     broker.place.assert_called_once_with("NVDA", 7.0, 87.0, market_price=95.0)
-    _last["update"].assert_called_once_with("NVDA", 87.0, 99.0, native_trail=False)
+    _last["update"].assert_called_once_with("NVDA", 87.0, 99.0, native_trail=False, strict=True)
 
 
 def test_failed_trail_restore_leaves_the_record_alone_when_consistent():
@@ -139,13 +139,15 @@ def test_failed_trail_restore_leaves_the_record_alone_when_consistent():
 
 def test_a_failed_record_write_still_leaves_the_restored_stop():
     # update_trailing_stop's pool checkout is outside its own try, so it can
-    # raise; that must not read as a failed restore (no alert, no queue)
-    broker, _, alerts = _trail(85.0, 95.0, [_stp(87.0)], trail_effect=RuntimeError("broker"),
-                               trailing_high=99.0, update_effect=RuntimeError("pool exhausted"))
+    # raise; that must not read as a failed restore (no FIX_STOP, no queue)
+    broker, send, alerts = _trail(85.0, 95.0, [_stp(87.0)], trail_effect=RuntimeError("broker"),
+                                  trailing_high=99.0, update_effect=RuntimeError("pool exhausted"))
     broker.place.assert_called_once_with("NVDA", 7.0, 87.0, market_price=95.0)
     _last["update"].assert_called_once()
     assert not [a for a in alerts if a["action"] == "FIX_STOP"]
     _last["queue"].assert_not_called()
+    # the write goes through _record_placed_stop, which reports it once
+    assert sum("STOP RECORD NOT UPDATED" in c[0][0] for c in send.call_args_list) == 1
 
 
 def test_failed_higher_restore_queues_a_plain_restore():

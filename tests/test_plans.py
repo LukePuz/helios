@@ -248,7 +248,8 @@ def test_classify_unchanged_apart_from_the_new_keys():
                                 assert inv == {"action": action,
                                                "buy_below_invalidation": action in ("OPEN", "ADD")}
                             extra = {k: got.pop(k) for k in ("revise_triggers",
-                                                             "catalyst_month_only_pair")
+                                                             "catalyst_month_only_pair",
+                                                             "catalyst_month_only_cluster_excluded")
                                      if k in got}
                             # OPEN/ADD-only log keys (_add_plan_record)
                             add = {k: got.pop(k) for k in ("add_under_hold_plan", "add_trigger",
@@ -738,7 +739,7 @@ def test_new_plan_stores_the_compiled_levels():
     assert row["invalidation_price"] == 480.0 and row["target_price"] == 650.0   # unchanged
 
 
-def test_revised_plan_stores_the_levels_and_seed_leaves_them_null():
+def test_revised_plan_stores_the_levels_and_seed_stores_them_too():
     plan = _plan()
     moved = {**PARSED, "valuation": {"bull_case_target": "$800", "downside_scenario": "$480"}}
     with patch("db.get_position_stop", return_value={"entry_price": 540.0, "stop_price": 480.0}), \
@@ -755,7 +756,11 @@ def test_revised_plan_stores_the_levels_and_seed_leaves_them_null():
          patch("db.insert_plan", return_value=3) as ins:
         assert plans.observe("MSFT", PARSED, "HOLD", 6, "Current Price: $540.00",
                              now=NOW)["relation"] == "SEEDED"
-    assert not any(k in ins.call_args.args[0] for k in db._PLAN_LEVEL_COLS)
+    # Since 1135 row 9 a seed's row has the levels too (it left them null
+    # before; tests/test_plan_seed_levels.py)
+    seed = ins.call_args.args[0]
+    assert all(k in seed for k in db._PLAN_LEVEL_COLS)
+    assert seed["levels_source"] == "analyst_only" and seed["invalidation_price"] == 450.0
 
 
 def test_new_plan_is_inserted_without_levels_when_the_ladder_lookup_fails(caplog):
@@ -909,6 +914,8 @@ def test_compile_plan_old_keys_are_unchanged():
     """level_sources is the only new key; every other key and value, and
     their order, is what compile_plan returned before it."""
     p = plans.compile_plan(PARSED, 540.0, _LADDER, 500.0, TODAY)
+    for k in plans._RUNG_EDGE_KEYS:      # PLAN_EDGE_RECORD_ENABLED's, after it
+        p.pop(k, None)
     assert list(p)[-1] == "level_sources"
     p.pop("level_sources")
     assert json.dumps(p) == json.dumps({
@@ -918,6 +925,8 @@ def test_compile_plan_old_keys_are_unchanged():
         "actual_stop": 500.0, "structural_stop_pct": round(45 / 540 * 100, 2),
         "r_to_t1": round(35 / 45, 2), "stop_gap_pct": round(5 / 540 * 100, 2)})
     bare = plans.compile_plan(_NO_TARGET, 540.0, None, None, TODAY)
+    for k in plans._RUNG_EDGE_KEYS:
+        bare.pop(k, None)
     bare.pop("level_sources")
     assert json.dumps(bare) == json.dumps({
         "source": "analyst_only", "invalidation_analyst": 480.0, "time_stop": bare["time_stop"],
@@ -1149,7 +1158,12 @@ def _observe_revise(downside, price, ladder=None, ladder_exc=None, plan=None, ta
         r = plans.observe("NVDA", parsed, action, 8, f"Current Price: ${price:.2f}", now=NOW)
     # The record reads nothing new: the one broker-snapshot read and the one
     # ladder read (for the new revision's levels) are the ones there before.
-    assert broker.call_count == 1 and ladder_read.call_count == (1 if r["relation"] == "REVISE" else 0)
+    # With PLAN_EDGE_RECORD_ENABLED an OPEN/ADD reads the ladder once for
+    # add_trigger_now, and a REVISE uses that read for its levels.
+    import config
+    edge = bool(getattr(config, "PLAN_EDGE_RECORD_ENABLED", False)) and action in ("OPEN", "ADD")
+    assert broker.call_count == 1 and ladder_read.call_count == (
+        1 if r["relation"] == "REVISE" or edge else 0)
     return r, ins, touch, broker
 
 

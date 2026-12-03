@@ -10,7 +10,7 @@ import json
 import os
 import sqlite3
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -345,6 +345,12 @@ def upsert_event(event: dict[str, Any]) -> str:
             ),
         ).fetchone()
 
+        # A superseded row is always an estimated row without a halt flag, so
+        # it can never block and readers that skip superseded rows (HTTP
+        # GET /catalysts included) give the gate the same answer. A row
+        # written non-estimated or halt-flagged is therefore never superseded.
+        unsupersede = (normalized["confidence"] != "estimated"
+                       or bool(normalized["action_flags"].get("halt_auto_execution")))
         if existing:
             event_id = existing["event_id"]
             conn.execute(
@@ -361,7 +367,8 @@ def upsert_event(event: dict[str, Any]) -> str:
                     thesis_note = ?,
                     action_flags = ?,
                     updated_at = ?,
-                    last_verified_at = ?
+                    last_verified_at = ?,
+                    superseded_by = CASE WHEN ? THEN NULL ELSE superseded_by END
                 WHERE event_id = ?
                 """,
                 (
@@ -377,6 +384,7 @@ def upsert_event(event: dict[str, Any]) -> str:
                     _json_dumps(normalized["action_flags"]),
                     now,
                     now,
+                    int(unsupersede),
                     event_id,
                 ),
             )
@@ -410,7 +418,7 @@ def upsert_event(event: dict[str, Any]) -> str:
                 _json_dumps(normalized["sources"]),
                 normalized.get("thesis_note"),
                 _json_dumps(normalized["action_flags"]),
-                normalized.get("superseded_by"),
+                None if unsupersede else normalized.get("superseded_by"),
                 now,
                 now,
                 now,
@@ -418,6 +426,65 @@ def upsert_event(event: dict[str, Any]) -> str:
         )
         conn.commit()
         return event_id
+    finally:
+        conn.close()
+
+
+def supersede_moved_estimates(event_id: str, window_days: int,
+                              today: str | None = None) -> dict[str, Any]:
+    """A moved estimate replaces the old one (roadmap 04fm). upsert_event
+    keys on event_date, so when yfinance moves a ticker's estimated earnings
+    date the new date is a new row and the old one stays live with
+    superseded_by NULL. Called right after the write of event_id: every
+    other row of the same ticker, related_ticker and event_type that is
+    confidence "estimated" without a halt flag, not superseded, dated today
+    or later and within
+    window_days of event_id's date gets superseded_by = event_id. event_id
+    itself is cleared of superseded_by (the estimate moved back). Only an
+    estimated event_id supersedes; rows before today are never touched, so
+    the history of past dates stays as it was. last_verified_at is left
+    alone, so a superseded row still shows when it was last confirmed.
+    Returns {"superseded": [dates], "restored": bool}."""
+    init_db()
+    today = today or date.today().isoformat()
+    out: dict[str, Any] = {"superseded": [], "restored": False}
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT scope, ticker, related_ticker, event_type, event_date, confidence, superseded_by "
+            "FROM catalyst_events WHERE event_id = ?", (event_id,)).fetchone()
+        if not row or row["confidence"] != "estimated":
+            return out
+        d = date.fromisoformat(row["event_date"])
+        lo = max((d - timedelta(days=window_days)).isoformat(), today)
+        hi = (d + timedelta(days=window_days)).isoformat()
+        stale = conn.execute(
+            """
+            SELECT event_id, event_date FROM catalyst_events
+            WHERE event_id != ?
+              AND scope = ?
+              AND ticker = ?
+              AND COALESCE(related_ticker, '') = COALESCE(?, '')
+              AND event_type = ?
+              AND confidence = 'estimated'
+              AND COALESCE(json_extract(action_flags, '$.halt_auto_execution'), 0) = 0
+              AND superseded_by IS NULL
+              AND event_date >= ? AND event_date <= ?
+            ORDER BY event_date
+            """,
+            (event_id, row["scope"], row["ticker"], row["related_ticker"], row["event_type"], lo, hi),
+        ).fetchall()
+        now = _now()
+        if row["superseded_by"] is not None:
+            conn.execute("UPDATE catalyst_events SET superseded_by = NULL, updated_at = ? "
+                         "WHERE event_id = ?", (now, event_id))
+            out["restored"] = True
+        for s in stale:
+            conn.execute("UPDATE catalyst_events SET superseded_by = ?, updated_at = ? "
+                         "WHERE event_id = ?", (event_id, now, s["event_id"]))
+        conn.commit()
+        out["superseded"] = [s["event_date"] for s in stale]
+        return out
     finally:
         conn.close()
 
@@ -437,10 +504,16 @@ def query_events(
     confidence: str | list[str] | None = None,
     event_type: str | None = None,
     scope: str | None = None,
+    include_superseded: bool = False,
 ) -> list[dict[str, Any]]:
+    """Rows a later estimate superseded (superseded_by set; see
+    supersede_moved_estimates) are left out unless include_superseded."""
     init_db()
     clauses: list[str] = []
     params: list[Any] = []
+
+    if not include_superseded:
+        clauses.append("superseded_by IS NULL")
 
     if ticker:
         clauses.append("ticker = ?")
@@ -489,7 +562,9 @@ def blocking_events(ticker: str, end: str, start: str | None = None) -> list[dic
     """
     if start is None:
         start = date.today().isoformat()
-    events = query_events(ticker=ticker, start=start, end=end)
+    # Superseded rows too: a gate must never miss a blocker because a row
+    # was once superseded (they are estimated rows, which don't block).
+    events = query_events(ticker=ticker, start=start, end=end, include_superseded=True)
     blocked = []
     for event in events:
         flags = event.get("action_flags") or {}
@@ -503,7 +578,13 @@ def upsert_earnings_from_sources(
     aggregator_dates: list[str | date | None],
     sources: list[dict[str, Any]],
     bucket_relevance: str | None = None,
+    supersede_window_days: int | None = None,
+    superseded: dict[str, Any] | None = None,
 ) -> str | None:
+    """With supersede_window_days (not None), the write is followed by
+    supersede_moved_estimates on its row, and the result (or its error
+    class) is put in the superseded dict when one is passed (the caller's
+    record)."""
     reconciled = reconcile(aggregator_dates=aggregator_dates)
     if not reconciled:
         return None
@@ -512,7 +593,7 @@ def upsert_earnings_from_sources(
     if reconciled["confidence"] in {"conflicting", "rumored"}:
         action_flags["halt_auto_execution"] = True
 
-    return upsert_event(
+    event_id = upsert_event(
         {
             "ticker": ticker,
             "event_type": "earnings",
@@ -523,6 +604,16 @@ def upsert_earnings_from_sources(
             **reconciled,
         }
     )
+    if supersede_window_days is not None:
+        # The write above stands even when this fails; the error goes to
+        # the caller's record.
+        try:
+            result = supersede_moved_estimates(event_id, supersede_window_days)
+        except Exception as e:
+            result = {"superseded": None, "restored": None, "error": type(e).__name__}
+        if superseded is not None:
+            superseded.update(result)
+    return event_id
 
 
 def upsert_macro_event(

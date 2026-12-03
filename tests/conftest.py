@@ -284,6 +284,26 @@ def _no_same_day_consensus_read(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_price_source_buy_record(monkeypatch):
+    """Every OPEN/ADD at the entry path gets a record-only price-source field
+    (agents/crew.py:_price_source_buy_record) on its route rows and sizing.
+    Off here so existing routing tests see no new field;
+    tests/test_price_source_buy_shadow.py turns it on."""
+    import config
+    _switch_off(monkeypatch, config, "PRICE_SOURCE_BUY_SHADOW_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_stale_earnings_read(monkeypatch):
+    """An earnings-like screen reads the ticker's earnings dates for a
+    record-only field (agents/screener.py:_stale_earnings_fact_record). Off
+    here so existing screener tests see no new read or field;
+    tests/test_stale_earnings_fact.py turns it on."""
+    import config
+    _switch_off(monkeypatch, config, "STALE_EARNINGS_FACT_SHADOW_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
 def _no_news_timeline(monkeypatch):
     """Each event/scan verdict queues a record-only news-timeline job for a
     side thread (agents/news_timeline.py). Off here so existing analyst
@@ -299,6 +319,76 @@ def _no_scan_tier_funnel(monkeypatch):
     nothing; tests/test_scan_tier_funnel.py turns it on."""
     import config
     _switch_off(monkeypatch, config, "SCAN_TIER_FUNNEL_RECORD_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_plan_keys_record(monkeypatch):
+    """A REVISE observation reads the trades table and each exit frame row
+    reads the active plan and the next earnings date (record only,
+    PLAN_KEYS_RECORD_ENABLED). Off here so existing plan and exit-frame tests
+    see no new read or key; tests/test_plan_keys_record.py turns it on."""
+    import config
+    _switch_off(monkeypatch, config, "PLAN_KEYS_RECORD_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_correlation_pairs_record(monkeypatch):
+    """check_correlation's return and correlation_cut carry the pairs record
+    (record only, CORRELATION_PAIRS_RECORD_ENABLED). Off here so existing
+    sizing and correlation tests see no new key;
+    tests/test_correlation_pairs_record.py turns it on."""
+    import config
+    _switch_off(monkeypatch, config, "CORRELATION_PAIRS_RECORD_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_plan_edge_record(monkeypatch):
+    """compile_plan's output, an OPEN/ADD's plan observation and a
+    plan-writing verdict's observation carry the rung-edge record (record
+    only, PLAN_EDGE_RECORD_ENABLED; the OPEN/ADD one adds a ladder read). Off
+    here so existing plan tests see no new read or key;
+    tests/test_plan_edge_record.py turns it on."""
+    import config
+    _switch_off(monkeypatch, config, "PLAN_EDGE_RECORD_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_plan_amendment_record(monkeypatch):
+    """A held name's non-OPEN/ADD verdict with would_revise True carries the
+    amendment record (record only, PLAN_AMENDMENT_RECORD_ENABLED; no read).
+    Off here so existing plan tests see no new key;
+    tests/test_plan_amendment_record.py turns it on."""
+    import config
+    _switch_off(monkeypatch, config, "PLAN_AMENDMENT_RECORD_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_near_stop_record(monkeypatch):
+    """Each exit frame row carries near_stop (record only,
+    NEAR_STOP_RECORD_ENABLED). Off here so existing frame tests see no new
+    key; tests/test_near_stop_record.py turns it on."""
+    import config
+    _switch_off(monkeypatch, config, "NEAR_STOP_RECORD_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_latency_record(monkeypatch):
+    """Verdict rows' llm_call and the entry_ref_age row gain latency keys
+    (record only, LATENCY_RECORD_ENABLED). Off here so existing tests see no
+    new key; tests/test_latency_record.py turns it on."""
+    import config
+    _switch_off(monkeypatch, config, "LATENCY_RECORD_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
+def _stamp_with_the_fill(monkeypatch):
+    """execute_approved writes a market BUY's or TRIM's fill_time_complete
+    stamp after the stop (FILL_STAMP_AFTER_STOP, shipped on). Off here, so the
+    default mode runs 1127's order (the stamp right after the fill write) and
+    the shipped mode the new one; tests/test_fill_stamp_after_stop.py and
+    tests/test_fill_wait_shipped.py set it themselves."""
+    import config
+    _switch_off(monkeypatch, config, "FILL_STAMP_AFTER_STOP", False)
 
 
 @pytest.fixture(autouse=True)
@@ -483,7 +573,9 @@ def _explicit_switches(request, monkeypatch, _no_entry_quality_row, _no_recheck_
                        _no_same_day_consensus_read, _no_news_timeline, _no_scan_tier_funnel,
                        _entry_gates_off, _no_add_lot_r_read, _no_add_stop_qty_from_broker,
                        _no_more_stop_qty_from_broker, _no_story_dedup_read,
-                       _no_plan_compiled_hit_row, _no_late_fill_held_before, _no_held_exit_reads):
+                       _no_plan_compiled_hit_row, _no_late_fill_held_before, _no_held_exit_reads,
+                       _no_price_source_buy_record, _no_stale_earnings_read,
+                       _no_plan_keys_record, _no_latency_record):
     """@pytest.mark.switches(NAME=value, ...): set by name on config, in both
     modes. It depends on every switch-off fixture, so it runs after them and
     the marker wins. A name config.py lacks is an error (a typo would test
@@ -838,3 +930,68 @@ def _clear_qualified_contracts():
     except Exception:
         pass
     yield
+
+
+@pytest.fixture(autouse=True)
+def _no_gate_route_reads(monkeypatch):
+    """After each 72B verdict the record-only gate-route shadow
+    (crew._gate_route_record) reads the pending approvals, the last broker
+    exit and the cached bars. Stubbed in both modes so existing analyst
+    tests see no new read (decision.gate_route is None);
+    tests/test_gate_route_shadow.py calls the real function."""
+    from agents import crew
+    monkeypatch.setattr(crew, "_gate_route_record", lambda *a, **k: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_stale_catalyst_streak_read(monkeypatch):
+    """After a held name's flagged 72B verdict the record-only stale-catalyst
+    streak (agents/stale_catalyst.py) reads the position's prior verdict
+    rows. Stubbed in both modes so existing analyst tests see no new read
+    (decision.stale_catalyst_streak is None);
+    tests/test_stale_catalyst_streak.py calls the real function."""
+    from agents import stale_catalyst
+    monkeypatch.setattr(stale_catalyst, "stale_catalyst_streak_record", lambda *a, **k: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_title_xticker_read(monkeypatch):
+    """Each screen's record-only cross-ticker title record
+    (agents/title_xticker.py) makes one Redis round trip on its own client.
+    Stubbed in both modes so existing screener tests see no new call
+    (provenance.title_xticker is None); tests/test_title_xticker.py calls the
+    real function with a fake client."""
+    from agents import title_xticker
+    monkeypatch.setattr(title_xticker, "title_xticker_record", lambda *a, **k: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_brief_yahoo_queue(monkeypatch):
+    """The record-only Yahoo comparison beside a stale daily-bar brief price
+    (agents/crew.py:_brief_yahoo_queue) publishes a Celery task. Stubbed in
+    both modes so existing deep_analyze tests publish nothing
+    (trigger.brief_price_yahoo is None); tests/test_brief_price_yahoo_shadow.py
+    calls the real function."""
+    from agents import crew
+    monkeypatch.setattr(crew, "_brief_yahoo_queue", lambda *a, **k: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_stale_sizing_yahoo_publish(monkeypatch):
+    """execution._stale_sizing_drift_shadow queues tasks.
+    stale_sizing_yahoo_shadow beside each stale_sizing_drift row. Its
+    publish is a no-op in both modes, so execution tests publish nothing;
+    tests/test_stale_sizing_yahoo_shadow.py patches it to look."""
+    import tasks
+    monkeypatch.setattr(tasks.stale_sizing_yahoo_shadow, "apply_async", lambda *a, **k: None)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_polygon_entitlement_set(monkeypatch):
+    """polygon_stream._ENTITLEMENT_BLOCKED is per-process state, and
+    crew._get_price skips its snapshot step while it holds the snapshot
+    template (config.POLYGON_SNAPSHOT_SKIP_AFTER_403). Each test starts with
+    an empty set, as a fresh process does, so a 403 recorded by one test
+    can't change another test's price source."""
+    from ingestion import polygon_stream
+    monkeypatch.setattr(polygon_stream, "_ENTITLEMENT_BLOCKED", set())

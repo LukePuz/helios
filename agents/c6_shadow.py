@@ -51,11 +51,17 @@ neither, the latest cached daily close (price_history_close). price_history
 holds yfinance closes adjusted for splits and dividends and rewritten on
 each refresh; no unadjusted close is cached. Returns from a raw quote to
 adjusted closes (tasks._check_c6_bar_outcomes) are off by any dividend in
-the window and wrong across a split.
+the window and wrong across a split. A cached close that is NaN or infinite
+(NaN is truthy, so `if price` let it through) is not used: entry_ref_price
+stays None, entry_ref_status is "nonfinite" and ref_close_date names the
+bar, so the row takes the no_price path and its outcome is "no_ref". No bar
+is dropped or changed. A non-finite brief or routing price is likewise
+treated as no price.
 
 Redis dedupe markers: helios:c6_bar_shadow:<shadow_key>."""
 
 import logging
+import math
 from datetime import datetime, timezone
 
 log = logging.getLogger(__name__)
@@ -143,7 +149,7 @@ def _payload(result: dict, regime_str: str, c6: dict, c7_gates: list[str], price
     trig = prov.get("trigger") if isinstance(prov.get("trigger"), dict) else {}
     as_of = datetime.now(timezone.utc).isoformat()
     price = float(price) if isinstance(price, (int, float)) and not isinstance(price, bool) \
-        and price > 0 else None
+        and math.isfinite(price) and price > 0 else None
     return {"ticker": result["ticker"], "env": TRADING_ENV, "signal_id": sid, "as_of": as_of,
             "session": session_of(as_of), "bucket": result.get("thesis_bucket"),
             "regime": regime_str, "model_action": c6.get("model_action"),
@@ -314,6 +320,16 @@ def _routing_blocks(ticker: str, action: str, conviction: int) -> list[str]:
     return out
 
 
+def _nonfinite_price(v) -> bool:
+    """True for a NaN or infinite number; None and non-numbers are not."""
+    if v is None or isinstance(v, bool):
+        return False
+    try:
+        return not math.isfinite(float(v))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def _cached_close(ticker: str) -> tuple[float | None, str | None]:
     """The latest cached daily close and its date (adjusted; see the module
     docstring)."""
@@ -353,7 +369,10 @@ def evaluate(payload: dict, client=None, rec: dict | None = None) -> dict:
     try:
         if not rec["entry_ref_price"]:
             price, day = _cached_close(ticker)
-            if price:
+            if _nonfinite_price(price):
+                # Not used as the reference (no bar is changed): the no_price path.
+                rec.update(entry_ref_price=None, entry_ref_status="nonfinite", ref_close_date=day)
+            elif price:
                 rec.update(entry_ref_price=price, ref_price_source="price_history_close",
                            ref_close_date=day)
         if payload.get("prechecks"):

@@ -1,5 +1,5 @@
 """Record-only news timeline (agents/news_timeline.py, analyst._news_timeline_enqueue):
-after each event/scan verdict, a side thread records the ticker's last 7
+after each event, scan or held-review verdict, a side thread records the ticker's last 7
 days of news_log headlines with their screener decision, tone and whether
 each reached the prompt. The verdict path only queues a job (no I/O); the
 verdict, its decision row and the prompt are unchanged with the record on
@@ -403,9 +403,14 @@ def _analyze(trigger=TRIGGER, signal_id=94689):
     return result, log_signal.call_args.kwargs, ollama.call_args, enq
 
 
+# The latency ledger's per-run durations (LATENCY_RECORD_ENABLED); by name,
+# so other *_ms keys (read_timeout_ms, elapsed_ms, read_ms) stay compared.
+_LATENCY_KEYS = ("pre_call_ms", "call_ms", "post_reply_ms", "latency_error")
+
+
 def _clockless(d):
     if isinstance(d, dict):
-        return {k: _clockless(v) for k, v in d.items() if not k.endswith("_at") and k != "timestamp"}
+        return {k: _clockless(v) for k, v in d.items() if not k.endswith("_at") and k not in _LATENCY_KEYS and k != "timestamp"}
     if isinstance(d, list):
         return [_clockless(v) for v in d]
     if isinstance(d, float):
@@ -435,7 +440,14 @@ def test_other_tests_queue_to_the_inert_list():
 @pytest.mark.switches(NEWS_TIMELINE_RECORD_ENABLED=True)
 @pytest.mark.parametrize("trigger, sid, queued", [
     ({"path": "daily_scan", "source": "scanner"}, 5, True),
-    ({"path": "scheduled_review"}, 5, False), ({"path": "earnings_review"}, 5, False),
+    # the held reviews (audit 2026-11-26-1053 #1)
+    ({"path": "scheduled_review", "source": "portfolio_review"}, 5, True),
+    ({"path": "earnings_review"}, 5, True),
+    ({"path": "plan_level_review", "source": "plan_watcher"}, 5, True),
+    ({"path": "scheduled_review"}, None, False),
+    # a drop-watch review is on the event path
+    ({"path": "event", "source": "dip_watch"}, 5, True),
+    ({"path": "backfill"}, 5, False), ({"path": "deferred_retry"}, 5, False),
     (None, 5, False), (TRIGGER, None, False)])
 def test_which_verdicts_queue(trigger, sid, queued):
     assert _analyze(trigger=trigger, signal_id=sid)[3].called is queued
@@ -478,12 +490,30 @@ def test_not_in_the_prompt_path():
     assert "agents.news_timeline" not in analyst._BRIEF_MODULES
 
 
-def test_shipped_on_for_event_and_scan():
+def test_shipped_on_for_event_scan_and_held_reviews():
     import importlib
+    import ast
     src = (pathlib.Path(config.__file__).read_text())
     assert "NEWS_TIMELINE_RECORD_ENABLED = True" in src
-    assert 'NEWS_TIMELINE_PATHS = ("event", "daily_scan")' in src
+    node = next(n for n in ast.parse(src).body if isinstance(n, ast.Assign)
+                and getattr(n.targets[0], "id", None) == "NEWS_TIMELINE_PATHS")
+    assert ast.literal_eval(node.value) == ("event", "daily_scan", "scheduled_review",
+                                            "earnings_review", "plan_level_review")
     importlib.import_module("agents.news_timeline")
+
+
+def test_the_review_paths_are_the_held_review_paths():
+    from agents import crew
+    assert set(config.NEWS_TIMELINE_PATHS) - {"event", "daily_scan"} == set(crew._HELD_REVIEW_PATHS)
+
+
+def test_the_paths_are_not_in_env_sha():
+    """NEWS_TIMELINE_PATHS reads no environment variable, so it is not one of
+    the names env_sha hashes (config_env.env_names); the path change leaves
+    env_sha as it was."""
+    import config_env
+    names = config_env.env_names(pathlib.Path(config.__file__).read_text())
+    assert "NEWS_TIMELINE_PATHS" not in names and "NEWS_TIMELINE_RECORD_ENABLED" not in names
 
 
 # ---- batch_verify and the registry ----
@@ -533,5 +563,8 @@ def test_registry_stage():
     rc = _script("shadow_registry_check")
     st = {s["stage"]: s for s in rc.STAGES}["news_timeline"]
     assert st["switch"] == "NEWS_TIMELINE_RECORD_ENABLED" and st["expect_rows"] == "conditional"
-    assert st["trigger"][0] == "signals" and "'event', 'daily_scan'" in st["trigger"][1]
+    assert st["trigger"][0] == "signals"
+    # the trigger's path list is config.NEWS_TIMELINE_PATHS
+    listed = st["trigger"][1].split(" IN (", 1)[1].rstrip(")")
+    assert tuple(p.strip().strip("'") for p in listed.split(",")) == config.NEWS_TIMELINE_PATHS
     assert st["sources"] == (("activity_feed", "stage = 'news_timeline'"),)

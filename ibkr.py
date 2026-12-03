@@ -45,6 +45,26 @@ class _DropPortfolioUpdates(logging.Filter):
 
 logging.getLogger("ib_async.wrapper").addFilter(_DropPortfolioUpdates())
 
+
+class _HmdsNoDataAsWarning(logging.Filter):
+    """ib_async's Wrapper.error logs IBKR error 162 "HMDS query returned no
+    data" at ERROR (162 is not in its warning codes). It is the expected
+    answer to an intraday-bar request in the first minutes after the open,
+    which get_historical_bars returns as no bars and get_latest_price then
+    falls back from. This only lowers that record to WARNING: the request,
+    its result and every caller's fallback are unchanged, and every other
+    code, and any other 162 message (a pacing violation, for one), stays at
+    ERROR."""
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno == logging.ERROR:
+            msg = record.getMessage()
+            if msg.startswith("Error 162,") and "HMDS query returned no data" in msg:
+                record.levelno, record.levelname = logging.WARNING, "WARNING"
+        return True
+
+
+logging.getLogger("ib_async.wrapper").addFilter(_HmdsNoDataAsWarning())
+
 # Sourced from config.py (not read directly from the environment here) so
 # this can never drift from config.TRADING_ENV's derived paper/live
 # defaults — see config.py's "Trading environment" section.

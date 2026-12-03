@@ -381,12 +381,33 @@ GAP_CONFIRMATION_RETRY_MINUTES = 5
 # gives up rather than deferring forever.
 STALE_PRICE_MAX_RETRIES = 4
 STALE_PRICE_RETRY_MINUTES = 3
+# Stale-sizing drift shadow (execution.py:_stale_sizing_drift_shadow): a BUY
+# whose sizing price came from a stale or daily-bar-fallback quote, or an
+# unknown source (risk_json.arrival, price_source_buy), and that passed the
+# drift guard gets one activity row (stage stale_sizing_drift): the sizing and
+# fresh sources, the fresh quote's age, the drift, the trigger and retry
+# counts, and at the fresh price the % change in risk per share to the stop
+# and the % difference from the approval's qty of two would-be qtys: the same
+# realized risk budget, and that capped by the sizing dollar amount (as
+# size_position takes the smaller of allocation and risk). Each at the
+# approval's stop (_raw) and at the stop anchored to a lower fill. Which
+# comparison is right is not decided here. From the quote execution already
+# read. The order, qty, stop and timing are unchanged; re-sizing or skipping
+# on it is a later decision. Record only; not read from .env.
+STALE_SIZING_DRIFT_SHADOW_ENABLED = True
 # crew._get_price's last fallback (yfinance) reaches the analyst brief's
 # current price. Off: the old order (after-hours, pre-market, regular) at all
 # hours. On: regular first during RTH; pre-market first before noon ET and
 # after-hours first after it outside RTH. An analyst-input change, so off by
 # default until Luke decides (packet G50).
 PRICE_FALLBACK_SESSION_ORDER = os.getenv("PRICE_FALLBACK_SESSION_ORDER", "false").lower() == "true"
+# crew._get_price skips its Polygon snapshot step once this process has had a
+# 403 NOT_AUTHORIZED from that endpoint (ingestion.polygon_stream's
+# _ENTITLEMENT_BLOCKED; the plan doesn't include it), until a restart. That
+# step can only return nothing then, so the price and its record are the
+# same; only the round trip (about 60-160 ms per call) goes. A timeout or any
+# other error doesn't skip. Not read from .env.
+POLYGON_SNAPSHOT_SKIP_AFTER_403 = True
 
 # ---------------------------------------------------------------------------
 # Sell behaviour
@@ -525,6 +546,61 @@ FEED_HEALTH_LOW_RATIO = 0.2
 FEED_HEALTH_LOW_SESSIONS = 3
 FEED_HEALTH_LOOKBACK_DAYS = 60
 FEED_HEALTH_EXCLUDED_SOURCES = ("news_title",)
+# tasks.publish_bounded: the connect and socket timeout (seconds) of the
+# fresh broker connection a record-only task publish uses, with one attempt.
+# A refused or silent broker then costs about this long (0.05 s / 0.55 s
+# measured); a slow but answering one about the connect timeout plus one
+# command timeout per step (at most about 2 s). Plain
+# apply_async(retry=False) took about 6 s refused and over 60 s silent.
+BROKER_PUBLISH_TIMEOUT_S = 0.5
+# Earnings calendar check record (ingestion/earnings_calendar.py:
+# _record_earnings_checks; roadmap 04fc): each refresh writes one activity row
+# (stage earnings_calendar_check) saying, per ticker, that it was checked and
+# the result (future_date / no_future_date / error), whether earnings_calendar
+# has a future row afterwards, the last print and whether the name is held, so
+# "checked, no next date" can be told from "not checked". A held name with no
+# future row EARNINGS_HELD_NO_DATE_WARN_DAYS or more days after its last print
+# gets one WARNING line per refresh (an engineering log threshold). Nothing
+# reads the row; the table, briefs and routing are unchanged. Not read from .env.
+EARNINGS_CHECK_RECORD_ENABLED = True
+EARNINGS_HELD_NO_DATE_WARN_DAYS = 60
+# The same row, per ticker (record only): catalyst_write (ok / no_event /
+# error, the SQLite catalyst-calendar write after a future date was found;
+# None when none was attempted) and est_next_print_from_cadence (the last
+# print plus the median interval between prints, flagged as an estimate).
+# Prints come from EARNINGS_CADENCE_SOURCES: "history" (earnings_calendar_
+# history dates still the latest seen when they came) and "calendar"
+# (earnings_calendar dates on or before today; its rows go back further).
+# Prints closer than EARNINGS_CADENCE_COLLAPSE_DAYS count as one, the later
+# kept (moved dates from before replace_future); None keeps all. The raw
+# prints, gaps and median are on the row. Nothing reads the estimate; any
+# use of it (a gate, event plans) is Luke's.
+EARNINGS_CADENCE_SOURCES = ("history", "calendar")
+EARNINGS_CADENCE_COLLAPSE_DAYS = 30
+# Moved estimates in the SQLite catalyst calendar (roadmap 04fm). Its writer
+# keys on the date, so a moved yfinance estimate added a row and the old date
+# stayed live. On, each refresh's write supersedes the ticker's other
+# estimated earnings rows dated today or later within
+# CATALYST_SUPERSEDE_WINDOW_DAYS of the new date (superseded_by = the new
+# row), and catalyst_service.storage.query_events leaves superseded rows out.
+# Readers of those rows: the daily digest's catalyst lines, the
+# tighten_sizing record and the catalyst gate (estimated yfinance rows never
+# block it). The brief drops the store's ticker earnings rows already (D5,
+# 10-29), so brief text is unchanged. Same-quarter moves seen so far are 1 to
+# 14 days apart and quarters 70 or more, so any window from 15 to 69 days
+# gives the same result on the data to date. Off: rows are written as before
+# and nothing new is superseded, but rows superseded while it was on stay
+# superseded and query_events keeps hiding them (pass include_superseded=True,
+# or clear superseded_by, to see them again); a moved-back estimate is not
+# restored while off. The catalyst gate reads superseded rows too, and a row
+# rewritten as non-estimated or halt-flagged is cleared of superseded_by.
+CATALYST_SUPERSEDE_MOVED_ESTIMATES = True
+CATALYST_SUPERSEDE_WINDOW_DAYS = 30
+# Analyst ratings poll (ingestion/analyst_ratings.py, log-only): a WARNING
+# when the newest row across the polled frames is more than this many days
+# old. Yahoo served full frames with no row after 11-12 from 11-13, which
+# read as a quiet feed. 4 covers a weekend plus a holiday. Not read from .env.
+ANALYST_RATINGS_STALE_DAYS = 4
 # Per-source poll health (ingestion/source_health.py, record and report only;
 # roadmap 04e4). Each poller notes each poll as ok / empty / error in Redis
 # (0.2 s timeout, skipped while Redis is down); once a day, inside
@@ -630,6 +706,14 @@ STORY_STALE_CUTOFF_HOURS = 24
 # threshold can be applied later. Record only; nothing is skipped and the
 # screener is unchanged. Not read from .env.
 STORY_EVENT_CLUSTER_JACCARD = 0.5
+# Overlap label beside it (story_dedup.overlap_cluster; audit 2026-11-26
+# 10:53 #2): the overlap coefficient |a & b| / min(|a|, |b|) of the same
+# title tokens, counted at this value with at least ..._MIN_SHARED shared
+# tokens. The best overlap and shared count are stored with and without the
+# watchlist company name's words, so any threshold or token rule can be
+# applied later. Record only; nothing is skipped. Not read from .env.
+STORY_EVENT_CLUSTER_OVERLAP = 0.5
+STORY_EVENT_CLUSTER_OVERLAP_MIN_SHARED = 3
 # Story-cluster shadow on the same record (story_dedup.story_cluster; record
 # only, roadmap 04e9): each event analysis joins the cluster of the earlier
 # event verdict on the ticker (STORY_DEDUP_WINDOW_HOURS) it repeats (same URL
@@ -663,6 +747,13 @@ READ_THROUGH_RECORD_ENABLED = True
 # values were first seen before the last earnings print. One bounded
 # read-only DB read; nothing gates or routes on it. Not read from .env.
 TARGET_ANCHOR_RECORD_ENABLED = True
+# Downside anchoring (record only; agents/downside_anchor.py). Every analyst
+# verdict's decision.downside_anchor: expected_downside_pct against the
+# brief's Support rungs, protective stop and 52-week low (parsed from the
+# prompt sent) at target_anchor's 0.5% tolerance, and the target/downside
+# anchor pair. Pure, no read; nothing gates, sizes or routes on it. Not read
+# from .env.
+DOWNSIDE_ANCHOR_RECORD_ENABLED = True
 # Held-exit candidates (record only; agents/held_exit.py). Every trim/exit
 # rule row (TRIM_EXIT_RULE, one per held review) records what four fixed
 # code-side exit rules would say on the last completed close: below both the
@@ -699,6 +790,50 @@ ENTRY_TREND_GATE_MAX_BAR_AGE_DAYS = 5
 # stands down in an up-market. A failed or stale market read does not block.
 # Empty string turns the condition off (gate on the stock alone).
 ENTRY_TREND_GATE_MARKET_TICKER = "SPY"
+# Gate-aware routing shadow (agents/crew.py:_gate_route_record; roadmap
+# 04ee). Record only: after each 72B verdict, whether the live buy-side gates
+# above (and a pending approval) would block an OPEN/ADD of the name at that
+# moment, whatever the verdict's action, with would_skip (not held) and
+# would_reroute (held), on the verdict row as decision.gate_route. Routing,
+# the prompt, the gates and the order path are unchanged; whether to skip or
+# reroute such calls is Luke's. Evaluated only on verdicts that don't route
+# (HOLD, WATCH, PASS): not on an OPEN/ADD (the route's own gate rows hold
+# that outcome) or a TRIM/EXIT (a sell on the order path), so no order path
+# gains a read or a delay. Not read from .env.
+GATE_ROUTE_SHADOW_ENABLED = True
+# Server-side statement timeout for each statement of the record's reads
+# (engineering default; up to five statements: the approval check,
+# get_last_broker_exit's two, the stock's and the market ticker's bars). It
+# does not bound getting a connection from the pool, the pool's health
+# check, pooler queueing or a network stall. A timed-out read is a failed
+# read (the pending-approval check then counts as a block, as the route
+# fails closed; the exit and bar reads do not block).
+GATE_ROUTE_READ_TIMEOUT_MS = 1000
+
+# Record only (agents/stale_catalyst.py, roadmap 04eh): on a held name's
+# verdict, decision.stale_catalyst_streak records the verdict's
+# catalyst_stale flag and, when it is set, the position's run of consecutive
+# flagged verdicts and ET sessions since entry or the last unflagged verdict.
+# One read after the 72B reply, only on a flagged verdict, each statement
+# under a server-side timeout of STALE_CATALYST_STREAK_READ_TIMEOUT_MS
+# (engineering default). Nothing reads the record: prompt, brief, routing and
+# gates are unchanged; a time stop or a brief line is Luke's. Not read from .env.
+STALE_CATALYST_STREAK_ENABLED = True
+STALE_CATALYST_STREAK_READ_TIMEOUT_MS = 1000
+
+# Record only (agents/title_xticker.py, roadmap 04el): on each screener row,
+# provenance.title_xticker records the same headline (story_dedup's
+# normalised title) screened for another ticker in the last
+# TITLE_XTICKER_WINDOW_MIN minutes, its outcome and whether it disagrees with
+# this screen's. Source: one Redis round trip after the 7B reply (a per-title
+# list of the last 10 screens, expiring after the window; no database read),
+# on a client with a TITLE_XTICKER_REDIS_TIMEOUT_MS socket timeout. Both are
+# engineering defaults. Nothing reads the record: routing, the prompt and the
+# screen are unchanged; requiring new_fact for relevance is Luke's. Not read
+# from .env.
+TITLE_XTICKER_SHADOW_ENABLED = True
+TITLE_XTICKER_WINDOW_MIN = 30
+TITLE_XTICKER_REDIS_TIMEOUT_MS = 500
 # Reclaim shadow for gate-blocked buys (agents/crew.py:_entry_gate_reclaim_record
 # and _check_entry_gate_reclaims). Record only: when the entry gate blocks a
 # buy, one record per ticker goes to system_state
@@ -728,6 +863,25 @@ UNROUTED_VERDICT_FORWARD_SHADOW_ENABLED = True
 # ratios only. Nothing reads it, and the gate's outcome is unchanged. Not read
 # from .env.
 BLOCKED_SIZING_SHADOW_ENABLED = True
+# Price-source buy shadow (agents/crew.py:_price_source_buy_record, roadmap
+# 04ee): on every OPEN/ADD at the entry path, whether the brief's price was the
+# daily-bar fallback (trigger.brief_price_quote_source) or flagged stale during
+# regular hours, the minutes since the open, and at sizing the gap from the
+# brief price to the sizing quote. Copied from the verdict's trigger and the
+# clock: no read of its own, nothing on the order path. Record only on the
+# route rows' decision.price_source_buy and the approval's risk_json. A rule
+# that blocks on it would be a buy gate (Luke's). Not read from .env.
+PRICE_SOURCE_BUY_SHADOW_ENABLED = True
+# Brief price vs Yahoo (agents/crew.py:_brief_yahoo_queue, tasks.
+# brief_price_yahoo_shadow): when an event brief's price is the latest
+# quote's daily-bar fallback, flagged stale, during regular hours (IBKR has
+# no 1-minute bars yet, about 09:30-09:46 ET), an ops task reads Yahoo's
+# 1-minute bars and writes one activity_feed row (stage brief_price_yahoo)
+# with the bar's age at the brief build time and the % gap to the brief
+# price; the verdict's provenance.trigger.brief_price_yahoo only marks it
+# queued. No Yahoo read on the verdict path. The brief, its price, the sizing
+# price and routing are unchanged. Record only; not read from .env.
+BRIEF_PRICE_YAHOO_SHADOW_ENABLED = True
 # Add-to-loser gate (agents/crew.py:_add_loser_check, read by _entry_gate;
 # also on a deferred ADD's retry, tasks._deferred_entry_gate), for the written
 # rule "never add to a losing position without a new catalyst"
@@ -854,8 +1008,25 @@ SAME_DAY_CONSENSUS_LIMIT = 200
 # tone tag (agents.screener.title_tone) and whether each title reached the
 # prompt that was sent, plus counts over the whole window. Nothing reads it
 # to decide; showing a timeline in the brief is Luke's call. Not read from .env.
+# The held-review paths (crew._HELD_REVIEW_PATHS: the 10:15 scheduled review,
+# the earnings review and the plan-level review) are recorded too, since
+# their brief has no event content (audit 2026-11-26-1053 #1). A drop-watch
+# review runs on path "event" and was already covered.
 NEWS_TIMELINE_RECORD_ENABLED = True
-NEWS_TIMELINE_PATHS = ("event", "daily_scan")
+NEWS_TIMELINE_PATHS = ("event", "daily_scan", "scheduled_review", "earnings_review",
+                       "plan_level_review")
+
+# 7B screen read timeout (audit 2026-11-26-1253 #3). Off (the shipped
+# default): a 7B read timeout goes straight to the keyword fallback, as
+# before. On: tasks.screen_event retries the screen once, after
+# SCREEN_7B_TIMEOUT_RETRY_COUNTDOWN_S seconds, before any fallback (sharing
+# the task's max_retries=1 budget), and the retried screen's provenance
+# records fallback_after_retry. Only a read timeout is retried; refused
+# connections, bad replies and other errors fall back as before. Changes when
+# a screen lands (arrival time is in the sample), so turning it on is Luke's.
+# Not read from .env.
+SCREEN_7B_TIMEOUT_RETRY = False
+SCREEN_7B_TIMEOUT_RETRY_COUNTDOWN_S = 60
 
 # Option-contract quote pages (audit 2026-12-01 12:53 #1): Google News and
 # yfinance return pages such as "ANET Dec 2026 125.000 call
@@ -1235,6 +1406,100 @@ GAP_RISK_RECORD_ENABLED = True
 # largest-name weights. Percentages only. No threshold, alert, sizing or
 # order change; nothing reads it. Not read from .env.
 BOOK_DEPLOYMENT_RECORD_ENABLED = True
+# Record only (tasks.position_exit_frame): each frame row also carries its
+# position's open risk to the stop, (last close - stop) x qty / NAV, and the
+# book total. The close is the frame's own price_history close; qty and NAV
+# come from the newest portfolio snapshot (no broker call); the stop is the
+# position_stops row. Fractions only. No threshold, alert or trade change.
+# Off: the frame rows are as before. Not read from .env.
+OPEN_RISK_TO_STOP_RECORD_ENABLED = True
+# Record only, two places. (1) A REVISE plan observation (signals
+# provenance.plan) also says whether any buy filled since the revised plan
+# was written (revise_from_unexecuted, one trades read) and whether that plan's
+# catalyst date was already past when it was written. (2) Each
+# position_exit_frame row also carries the ticker's active plan (id, revision,
+# source), its invalidation / target / t1 against the frame's close in
+# percent, horizon days left, whether its catalyst date is past, and days to
+# the next earnings date (two reads per row). When a plan revises or closes
+# is unchanged; nothing reads these. Off: no reads and no keys. Not read from
+# .env.
+PLAN_KEYS_RECORD_ENABLED = True
+# Record only (tasks.position_exit_frame): each exit frame row also carries
+# near_stop (tasks._near_stop_record): stop_drop_pct, the drop from the
+# frame's close to its stop in percent of the price (not above_stop_pct,
+# which is price / stop - 1, in percent of the stop), and stop_dist_atr, the
+# same distance in ATRs, with the ATR, its source and window. The ATR uses
+# the same formula and window as get_atr's price_history path (the newest 19
+# rows of the frame's own bars, no extra read); it is not the ATR the stop
+# was set from. Monitor rows are unchanged. No threshold or flag; no route,
+# review, alert or prompt change. Off: no key. Not read from .env.
+NEAR_STOP_RECORD_ENABLED = True
+
+# Record only (risk_manager.check_correlation and the sizing record's
+# correlation_cut): the return-correlation check also reports pairs_checked
+# (held names it compared the candidate with), pairs_skipped (of those, the
+# pairs _price_correlation gave no correlation for, so the pair counted as
+# uncorrelated), a count per skip reason (too_few_bars, nonfinite,
+# zero_variance, other), skipped_with and not_checked (tickers only), and
+# self_pair / self_pair_counted: the check's loop does not skip the candidate,
+# so on an ADD it is compared with itself (r 1.0) and that can count toward
+# the two correlated holdings behind the 25% cut; these say whether it was
+# compared and whether it counted. From the bars the check already fetched;
+# no read. The check's decision, the 25% cut and the size are unchanged.
+# Off: no key. Not read from .env.
+CORRELATION_PAIRS_RECORD_ENABLED = True
+
+# Record only (agents/plans.py): (1) compile_plan's output also carries
+# rung_count and, in ATRs, how far the price sits from the two 1-ATR edges
+# that pick the t1 / add_trigger rung and the structural stop's rung
+# (t1_edge_margin_atr, t1_edge_inside_atr, stop_edge_margin_atr,
+# stop_edge_inside_atr), so risk_json.plan_compiled has them; no read.
+# (2) An OPEN/ADD classified against an active plan also gets
+# price_vs_add_trigger_now_pct, its price against the add_trigger compiled
+# at its own price and the current ladder, beside price_vs_add_trigger_pct
+# (the plan's stored one); one ladder read. It is never >= 0 (that trigger is
+# a rung's band_high at or above price + ATR): a distance to today's trigger,
+# not a crossing, and not comparable to price_vs_add_trigger_pct as an event.
+# (3) The verdict that writes a
+# plan (NEW_PLAN, SEEDED, REVISE) gets ladder_snapshot: the ladder's rungs
+# as ATR offsets from the verdict's price, with their types, the ATR in
+# percent and the ladder's computed_at. (4) The price basis: ladder_snapshot
+# and the OPEN/ADD record also get quote_vs_ladder_close_pct (the verdict's
+# price over the ladder row's current_price, the nightly build's last close,
+# in percent) and quote_session (market_data.market_session's label at the
+# verdict's time); no read. Percent, ATR units and labels only, no price.
+# No level, relation, plan_says, revise rule or gate changes; nothing reads
+# these. Off: no keys and no read. Not read from .env.
+PLAN_EDGE_RECORD_ENABLED = True
+
+# Plan amendment record (record only; audit 2026-11-27-1053 #2,
+# plan-identity-design.md option A4). Only an OPEN/ADD can REVISE a plan, so
+# a held name's HOLD that would move the target, invalidation or catalyst
+# date (would_revise True) changed nothing on record. On, such a non-OPEN/ADD
+# verdict's provenance.plan gains `amendment`: the fields that would change,
+# the new catalyst date, target / invalidation as percent vs the plan's
+# current level, the date, and verdict_seq (verdicts_seen + 1: the verdict's
+# ordinal on the plan, not an amendment count; 1 is the first verdict after
+# the plan's creating verdict, which never touches the new row; it can skip
+# when touch_plan fails, and overlapping verdicts on one ticker can share
+# it, so ties break by the signals timestamp). No read. Changes no
+# relation, plan_says, plan row, level or gate; what an amendment should do
+# is Luke's.
+PLAN_AMENDMENT_RECORD_ENABLED = True
+
+# Latency ledger (record only). (1) Each verdict row's provenance.llm_call
+# gains analyze_started_at (UTC ISO), pre_call_ms (analysis start, after the
+# brief, to the model request: knowledge load and prompt build), call_ms (the
+# request's wall time; minus total_duration it is transport, queueing and
+# load) and post_reply_ms (the reply's return to the log_signal call, after
+# every record read the verdict row carries). An ANALYST_FAILED row that
+# reached the model gets the first three. (2) The entry_ref_age row of an
+# OPEN/ADD market BUY gains fill_to_stop_ms (the market order call's return,
+# after its fill wait, to the end of the stop place loop), stop_place_outcome
+# and stop_place_attempts. Clock reads only: no read, write or wait is added
+# on either path, and nothing reads these. Off: the llm_call keys are absent
+# and the entry_ref_age keys None. Not read from .env.
+LATENCY_RECORD_ENABLED = True
 
 # Risk-per-trade-of-equity by LIVE setup category (Breakout/Catalyst/
 # Continuation) -- the SETUP_GATES_ENABLED equivalent of RISK_PCT_PER_TRADE
@@ -1346,6 +1611,29 @@ RECONCILE_TRIM_FRESH_CHECK_MODE = "shadow"
 # (migrations 93, 94). 0 turns the wait off (no stamp; today's behaviour).
 FILL_TIME_WAIT_S = 2.0
 
+# Order path, timing only (audit 2026-11-26-0056 #3): in execute_approved,
+# the orders.fill_time_complete stamp of a market BUY (not a bracket) is
+# written after its stop work and alerts, and a TRIM's at the end of the
+# SELL branch (after its re-stop when shares remain), instead of in its own
+# transaction between the fill write and the stop. The stamp's value and row
+# are the same; it is skipped if a reconcile write changed the row's
+# filled_qty in between (that write's reset would have cleared it). A hard
+# kill between the fill write and the stamp leaves it NULL where 1127's
+# order had it committed: accepted (restarts are drained; lead, 11-26).
+# execute_manual too (batch-1135 row 2): when a manual BUY, or a manual
+# SELL of less than the position, fills with a stamp value, the stamp is
+# written as the body returns or raises, so after its stop work and alerts.
+# A SELL of the whole position keeps its stamp with the fill write, even
+# when the re-read then finds shares left to re-stop (accepted).
+# risk_manager._partial_sell_and_resize_stop (profit target) writes its sale
+# rows, the stamp inline, after the remainder's stop when it is placed; on a
+# refused re-place, after the re-protect queueing but before the manual
+# action and alert. tasks._execute_backstop_sell places no stop. Neither
+# reads this switch.
+# False: the stamp is written right after the fill write, as before. Not
+# read from .env.
+FILL_STAMP_AFTER_STOP = True
+
 # Keep the analyst model warm (ops; tasks.ollama_keep_warm). The analyst's
 # request sets no keep_alive, so the GPU ollama unloads the 72B after its
 # default 5 idle minutes and the next call waits ~87 s for a reload (41-47
@@ -1362,6 +1650,52 @@ FILL_TIME_WAIT_S = 2.0
 OLLAMA_KEEP_WARM_ENABLED = True
 OLLAMA_KEEP_WARM_KEEP_ALIVE_S = 600
 
+# Record-only candidate set (agents/screener.py:_wider_tone_record): common
+# negative price and news words that the screener's tone list (_TONE_NEG)
+# doesn't match, mostly past and -ing forms of words it has in the present
+# tense ("slip", "fell", "dropped", "plunged"). Engineering default, used only
+# to record what a wider list would have done for held, screened-out items the
+# held-negative override didn't fire on (provenance.would_override_wider_tone).
+# _TONE_NEG, title_tone and the override never read it; widening the live list
+# is Luke's (screener input). Every entry is a whole word or phrase, matched
+# case-insensitively; none is matched by _TONE_NEG or _TONE_POS
+# (tests/test_wider_tone_record.py). Not read from .env.
+TONE_WIDER_SHADOW_ENABLED = True
+TONE_NEG_WIDER_CANDIDATES = (
+    "slip", "slips", "slipped", "slipping", "slid", "sliding",
+    "fell", "falling", "dropped", "dropping", "plunged", "plunging",
+    "tumbled", "tumbling", "sank", "sunk", "sinking", "slumped", "slumping",
+    "plummet", "plummets", "plummeted", "plummeting",
+    "tank", "tanks", "tanked", "tanking", "dive", "dives", "dived", "diving",
+    "skid", "skids", "skidded", "retreat", "retreats", "retreated",
+    "decline", "declines", "declined", "declining",
+    "sell-off", "sell-offs", "selloff", "selloffs",
+    "downgraded", "lowered", "missed", "warned", "warning", "halted", "crashed",
+    "lawsuits", "probes", "investigation", "investigations", "subpoena",
+    "short report", "short seller",
+    # Price-level headlines (roadmap 04f5: held ANET "Moved Down by 5.85%",
+    # held IONQ "hits 52-week low", 11-25). A hyphen is matched literally, so
+    # both spellings are listed. "down" also matches market recaps ("Dow down
+    # 300 points"); the record's matched words tell them apart.
+    "moved down", "down", "new low", "new lows",
+    "52-week low", "52-week lows", "52 week low", "52 week lows",
+    # Selloff words (roadmap 04f6): "rally" is in _TONE_POS, so "the chip
+    # rally is unraveling" read pos and no list had a negative word for it.
+    "unravel", "unravels", "unraveling", "unravelling", "unraveled",
+    "fizzle", "fizzles", "fizzled", "fizzling", "meltdown", "rout", "routs",
+    # Legal and scandal words (roadmap 04f9): held NVDA "The Nvidia Scandal
+    # Set Off a Chip Crackdown" and PANW "sued over alleged accounting fraud"
+    # read neutral (11-25).
+    "sued", "sues", "fraud", "accused", "accuses", "scandal", "crackdown",
+    # Credit-rating words (audit 2026-11-26-0853 #5): held NVDA "Moody's Says
+    # Jensen Huang's Exit Is 'Credit Negative' for Nvidia" read neutral.
+    # "cut", "downgrades" and "warns" are already in _TONE_NEG, and
+    # "downgraded", "lowered" and "warning" are above, so the two 11-26 S&P
+    # titles already read negative or matched.
+    "creditwatch", "credit watch", "credit negative", "credit-negative",
+    "outlook to negative",
+)
+
 # ---------------------------------------------------------------------------
 # Ollama model config
 # ---------------------------------------------------------------------------
@@ -1377,6 +1711,27 @@ CHAT_MODEL       = os.getenv("CHAT_MODEL",    "qwen2.5:3b")   # never use 72b â€
 # read from .env. Both lists are recorded either way
 # (provenance.fallback_wordmatch).
 SCREENER_FALLBACK_WORD_MATCH = False
+# On an NYSE early close (13:00 ET, market_calendar.NYSE_EARLY_CLOSES), two
+# reads take the day's close from the calendar instead of a fixed 16:00:
+# market_regime.completed_bars keeps the day's finished bar from the close,
+# and crew._earnings_timing calls a print at or after the close "AMC". Both
+# are analyst input (the regime packets and the earnings review's phase), so
+# turning it on is Luke's. Default off: both read 16:00 as before. Not read
+# from .env.
+EARLY_CLOSE_AWARE_SESSION = False
+# Record only (roadmap 04eg): an earnings-like screened item gets the ticker's
+# last report date and the NYSE sessions since it in screener provenance
+# (stale_earnings_fact); stale is more than STALE_EARNINGS_FACT_SESSIONS
+# sessions (engineering default). One bounded read after the 7B reply.
+# Nothing reads it: the screen, routing and the prompt are unchanged.
+STALE_EARNINGS_FACT_SHADOW_ENABLED = True
+STALE_EARNINGS_FACT_SESSIONS = 5
+# Record only (roadmap 04eh): a screened item whose title is an analyst rating
+# or price-target change, or a "why is X stock moving" piece
+# (agents/title_kind.py), gets provenance.title_kind with its direction and
+# what the screen did with it. No I/O. Nothing reads it: the screen, the
+# prompt and routing are unchanged (a keyword backstop is Luke's).
+TITLE_KIND_SHADOW_ENABLED = True
 
 # ---------------------------------------------------------------------------
 # Interactive Brokers connection

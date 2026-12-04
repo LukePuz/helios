@@ -201,8 +201,9 @@ def test_the_clean_closed_path_defers_with_todays_alert():
     assert text == ("⏸️ ORDER DEFERRED — Market Closed\n"
                     "<b>NVDA</b> ADD was approved but the market is closed.\n"
                     "Not submitting now — a stale recommendation shouldn't fill blind. "
-                    "Will retry automatically at the next open "
-                    "(Tue 09:30 AM ET) with a fresh price/drift check.")
+                    "At the next open (Tue 09:30 AM ET) it will be retried with a fresh "
+                    "price/drift check or, if it is past the 16h age limit by then, expired "
+                    "and re-analysed.")   # no approval timestamp: path unknown (04gs)
 
 
 def test_the_clean_closed_path_with_no_schedule_is_failed():

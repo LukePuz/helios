@@ -308,12 +308,24 @@ def test_down_is_whole_word_only():
 
 def test_the_candidates_sha_moved_with_the_new_terms():
     sha = _rec(ANET, ticker="ANET")["candidates_sha"]
-    assert sha == "f22095f55eed"
-    assert sha not in ("59c175959789",    # the 59-word list (058c850)
+    assert sha == "5b5f067b7af1"         # hearing words, no bare "selling" (04gt)
+    assert sha not in ("557135302653",    # with bare "selling" (batch-1203 976c3a0f, never loaded)
+                       "f22095f55eed",    # 91 words, with the credit-rating words (live 12-03)
+                       "59c175959789",    # the 59-word list (058c850)
                        "1c18d86519c4",    # 67 words, with the price-level terms (6d29b28)
                        "d31777f6ed6a",    # 79 words, with the selloff words (4911396)
                        "39938b3fd694")    # 86 words, with the legal words (e88df69)
-    assert len(config.TONE_NEG_WIDER_CANDIDATES) == 91
+    assert len(config.TONE_NEG_WIDER_CANDIDATES) == 98
+    assert "selling" not in config.TONE_NEG_WIDER_CANDIDATES
+
+
+@pytest.mark.parametrize("title", [
+    "Nvidia CEO Grilled: 'Our national security was jeopardized'",
+    "Nvidia's Huang faces bruising questions in chip smuggling case",
+])
+def test_the_12_03_hearing_and_insider_titles_match(title):
+    assert screener.title_tone(title) == "neutral"
+    assert _rec(title)["matched"], title
 
 
 def test_the_11_25_titles_route_exactly_as_before():

@@ -96,14 +96,15 @@ def test_credit_rating_terms_never_make_a_deal_item():
 
 def test_the_group_is_last_and_has_five_terms():
     groups = [g for _, g, _ in me.TERMS]
-    assert groups[30:] == ["credit_rating"] * 5
-    assert [t[0] for t in me.TERMS[30:]] == ["creditwatch", "rating cut", "credit warning",
-                                             "credit negative", "outlook to negative"]
+    assert groups[30:35] == ["credit_rating"] * 5
+    assert [t[0] for t in me.TERMS[30:35]] == ["creditwatch", "rating cut", "credit warning",
+                                               "credit negative", "outlook to negative"]
 
 
 def test_the_terms_sha_moved():
-    assert me.TERMS_SHA == "8d0296c7116f"
-    assert me.TERMS_SHA not in ("37c3095f34f4",   # with the legal group (04b8f19)
+    assert me.TERMS_SHA == "5fcc5c78ade3"         # with the guidance-change term (04gn)
+    assert me.TERMS_SHA not in ("8d0296c7116f",   # with the credit_rating group (live 12-03)
+                                "37c3095f34f4",   # with the legal group (04b8f19)
                                 "3e76f9eda926")   # live 11-26 (deploy-2026-11-26)
 
 

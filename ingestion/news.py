@@ -194,6 +194,16 @@ def _option_page_skip(feed: str, ticker: str, title: str) -> bool:
 # raw items read, items returned (unseen, in window, named), and failures
 # with the first error seen and a count by exception type.
 _FEED_STATS: dict[str, dict] = {}
+# Tickers whose Google News fetch got HTTP 429 this poll, in poll order
+# (config.NEWS_429_RETRY_ENABLED, roadmap 04gq).
+_RATE_LIMITED: list[str] = []
+
+
+def _is_429(error) -> bool:
+    try:
+        return getattr(getattr(error, "response", None), "status_code", None) == 429
+    except Exception:
+        return False
 
 
 def _note_feed(feed: str, ticker: str, raw: int = 0, returned: int = 0, error=None) -> None:
@@ -419,6 +429,8 @@ def _google_news_rss(ticker: str, company: str = "") -> list[dict]:
     except Exception as e:
         log.debug(f"[{ticker}] Google News RSS fetch failed: {e}")
         _note_feed("google_news", ticker, error=e)
+        if _is_429(e):
+            _RATE_LIMITED.append(ticker)
         return []
 
     results = []
@@ -470,6 +482,42 @@ def _google_news_rss(ticker: str, company: str = "") -> list[dict]:
     return results
 
 
+def _retry_rate_limited(companies: dict, batch_keys: set, all_items: list) -> None:
+    """Log this poll's 429'd Google tickers; with config.NEWS_429_RETRY_ENABLED
+    on, fetch each once more after a short wait and add its items to the
+    poll through the same batch dedupe. Never raises."""
+    try:
+        limited = list(dict.fromkeys(_RATE_LIMITED))
+        if not limited:
+            return
+        import config
+        on = bool(getattr(config, "NEWS_429_RETRY_ENABLED", False))
+        if not on:
+            log.info(f"News Google 429 this poll: {len(limited)} ticker(s), would retry "
+                     f"(NEWS_429_RETRY_ENABLED off): {limited}")
+            return
+        time.sleep(float(getattr(config, "NEWS_429_RETRY_WAIT_S", 5.0)))
+        gap = float(getattr(config, "NEWS_429_RETRY_GAP_S", 1.0))
+        recovered, still, items = [], [], 0
+        for ticker in limited:
+            before = len(_RATE_LIMITED)
+            fetched = _timed_fetch("google_news", ticker, _google_news_rss, ticker,
+                                   companies.get(ticker, ""))
+            (still if len(_RATE_LIMITED) > before else recovered).append(ticker)
+            for it in fetched:
+                key = (ticker, _title_key(it["title"]))
+                if key in batch_keys:
+                    continue
+                batch_keys.add(key)
+                all_items.append(it)
+                items += 1
+            time.sleep(gap)
+        log.info(f"News Google 429 retry: {len(limited)} ticker(s) retried once, "
+                 f"{len(recovered)} recovered ({items} new item(s)), {len(still)} still 429: {still}")
+    except Exception as e:
+        log.warning(f"News Google 429 retry failed: {e}")
+
+
 def poll_once() -> list[dict]:
     """
     Fetches new news items for every watchlist ticker from both free sources.
@@ -491,6 +539,7 @@ def poll_once() -> list[dict]:
     _CAP_HITS.clear()
     _AGED_OUT.clear()
     _FEED_STATS.clear()
+    _RATE_LIMITED.clear()
     _FEED_TIMES.clear()
     _POLL_TIMES.clear()
     loop_t0 = _feed_clock()
@@ -515,6 +564,7 @@ def poll_once() -> list[dict]:
                 continue
             batch_keys.add(key)
             all_items.append(it)
+    _retry_rate_limited(companies, batch_keys, all_items)
     if _ENTITY_DROPS:
         log.info(f"News entity filter dropped {sum(_ENTITY_DROPS.values())} Google News item(s) "
                  f"not naming the company: {dict(sorted(_ENTITY_DROPS.items()))}")

@@ -3001,6 +3001,40 @@ def _drawdown_blocked_text(ticker: str, action: str, latch: dict | None) -> str:
     return text
 
 
+def tasks_cap_hours():
+    """tasks.DEFERRED_ENTRY_MAX_AGE_HOURS for alert text; '16' if unreadable."""
+    try:
+        import tasks
+        return tasks.DEFERRED_ENTRY_MAX_AGE_HOURS
+    except Exception:
+        return 16
+
+
+def _deferral_path(approval: dict, eta) -> tuple[str | None, float | None]:
+    """Which path a market-closed deferral will take at eta (limitations
+    audit 2026-12-03 17:23 #1, roadmap 04gs): tasks.retry_deferred_entry
+    expires an approval older than DEFERRED_ENTRY_MAX_AGE_HOURS and, unless
+    STALE_ENTRY_EXPIRE_ONLY, queues a fresh 72B analysis instead of the
+    drift/gap retry. Returns (path, age in hours at eta): "retry",
+    "reanalyse", "expire_only", or (None, None) when it can't be told.
+    Wording only: nothing reads it to decide. Never raises."""
+    try:
+        from datetime import datetime, timezone
+        import tasks
+        from config import STALE_ENTRY_EXPIRE_ONLY
+        ts = approval.get("timestamp")
+        if not isinstance(ts, datetime) or not isinstance(eta, datetime):
+            return None, None
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        age_at_eta = (eta - ts).total_seconds() / 3600
+        if age_at_eta <= tasks.DEFERRED_ENTRY_MAX_AGE_HOURS:
+            return "retry", age_at_eta
+        return ("expire_only" if STALE_ENTRY_EXPIRE_ONLY else "reanalyse"), age_at_eta
+    except Exception:
+        return None, None
+
+
 # The whole execution holds the ticker's stop lock: a SELL cancels the stop,
 # sells and re-places it; a BUY places the first stop (stop_lock).
 @locked_by_ticker(lambda approval, *a, **k: approval["ticker"],
@@ -3162,9 +3196,11 @@ def execute_approved(
                     except Exception:
                         pass
                     return _outcome("failed: market closed, market-open retry not scheduled")
-                log.error(f"[{ticker}] {action} blocked — market is closed, "
-                          f"not submitting a new entry order; retry scheduled for "
-                          f"{eta.isoformat()}")
+                path, age_at_eta = _deferral_path(approval, eta)
+                log.warning(f"[{ticker}] {action} blocked — market is closed, "
+                            f"not submitting a new entry order; retry scheduled for "
+                            f"{eta.isoformat()} (path at the open: {path or 'unknown'}"
+                            f"{f', {age_at_eta:.1f}h old' if age_at_eta is not None else ''})")
                 scheduled = False
                 try:
                     from tasks import retry_deferred_entry
@@ -3178,12 +3214,27 @@ def execute_approved(
                 try:
                     from zoneinfo import ZoneInfo
                     eta_et = eta.astimezone(ZoneInfo("America/New_York"))
+                    when = eta_et.strftime('%a %I:%M %p ET')
+                    if path == "reanalyse":
+                        nxt = (f"At the next open ({when}) it will be {age_at_eta:.1f}h old, past "
+                               f"the {tasks_cap_hours()}h limit, so it will be expired and the "
+                               f"ticker re-analysed from scratch instead of filled.")
+                    elif path == "expire_only":
+                        nxt = (f"At the next open ({when}) it will be {age_at_eta:.1f}h old, past "
+                               f"the {tasks_cap_hours()}h limit, so it will be expired without "
+                               f"a re-analysis.")
+                    elif path == "retry":
+                        nxt = (f"Will retry automatically at the next open ({when}) with a "
+                               f"fresh price/drift check.")
+                    else:
+                        nxt = (f"At the next open ({when}) it will be retried with a fresh "
+                               f"price/drift check or, if it is past the {tasks_cap_hours()}h "
+                               f"age limit by then, expired and re-analysed.")
                     alert_module._send(
                         f"⏸️ ORDER DEFERRED — Market Closed\n"
                         f"<b>{ticker}</b> {action} was approved but the market is closed.\n"
                         f"Not submitting now — a stale recommendation shouldn't fill blind. "
-                        f"Will retry automatically at the next open "
-                        f"({eta_et.strftime('%a %I:%M %p ET')}) with a fresh price/drift check."
+                        f"{nxt}"
                     )
                 except Exception as e:
                     log.warning(f"[{ticker}] Market-closed deferral alert failed: {e}")

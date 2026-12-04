@@ -99,8 +99,9 @@ def test_existing_groups_unchanged():
     assert groups[:9] == ["deal"] * 7 + ["offering", "guidance"]
     assert set(groups[9:19]) == {"management"}
     assert set(groups[19:30]) == {"legal"}
-    assert set(groups[30:]) == {"credit_rating"}
-    assert len(groups) == 35
+    assert set(groups[30:35]) == {"credit_rating"}
+    assert groups[35:] == ["guidance"]                # guidance change (04gn)
+    assert len(groups) == 36
 
 
 def test_no_bare_role_terms():

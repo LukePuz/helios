@@ -74,7 +74,7 @@ sys.path.insert(0, ROOT)
 NY = ZoneInfo("America/New_York")
 REQUIRED_PORT = "6543"
 SESSIONS = 5
-BATCH_LOAD_DEFAULT = "2026-11-23"          # batch-1124 load day (Mon evening restart)
+BATCH_LOAD_DEFAULT = "2026-12-03 05:00"    # deploy-2026-12-03 load (fca7bb1, the 1130-1136 stack)
 STATEMENT_TIMEOUT_MS = 15000
 
 # Row sources. Each is (table, condition); the table fixes the time column

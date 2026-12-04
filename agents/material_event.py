@@ -1,4 +1,4 @@
-"""Record only: deal, offering, guidance-withdrawal, management-change, legal
+"""Record only: deal, offering, guidance-withdrawal or change, management-change, legal
 and credit-rating terms in a screened item's title, and a per-ticker deal
 record built from the deal terms and from the EDGAR filing's own form.
 
@@ -57,6 +57,18 @@ _ROLE_AFTER_AS = (r"(?:(?:its|the|a|an|new|interim|acting|permanent|incoming|nex
                   r"(?:CEO|CFO|COO|CTO|president|chair(?:man|woman|person)?|chief|head|"
                   r"officer|director|treasurer|controller|general\s+counsel|"
                   r"(?:executive\s+|senior\s+)?vice\s+president|[ES]?VP)\b")
+# guidance change (audit 2026-12-03 07:23 #3, roadmap 04gn): a company's
+# guidance, outlook or forecast raised, lifted, boosted, hiked, cut, lowered,
+# slashed, trimmed, reduced or reaffirmed, within four words. Titles naming
+# analysts are left out ("Analysts Slash Their Forecasts" is an estimate
+# change), as is a "ratings outlook" (credit_rating covers it). Bare "lower"
+# doesn't match ("Edge Lower as Outlook"). Of the 19,995 distinct screened
+# titles in the screen logs to 2026-12-03 12:4x (titles cut at ~60 chars), 57
+# match, about 53 a company's own guidance change; the rest are a loose
+# "lifts/boosts ... outlook" or another company's raise named in the title.
+_GUIDANCE_VERB = (r"(?:rais(?:e|es|ed|ing)|lift(?:s|ed|ing)?|boost(?:s|ed|ing)?|hik(?:e|es|ed|ing)|"
+                  r"cut(?:s|ting)?|lower(?:s|ed|ing)|slash(?:es|ed|ing)?|trim(?:s|med|ming)?|"
+                  r"reduc(?:e|es|ed|ing)|reaffirm(?:s|ed|ing)?)")
 TERMS = (
     ("acquire", "deal", r"\bacquir(?:e|es|ed|ing)\b|\bacquisitions?\b"),
     ("to buy", "deal", r"\bto\s+buy\b"),
@@ -95,6 +107,9 @@ TERMS = (
     ("credit warning", "credit_rating", r"(?=.*" + _RATING_AGENCY + r")(?=.*\bcredit\s+warnings?\b)"),
     ("credit negative", "credit_rating", r"(?=.*" + _RATING_AGENCY + r")(?=.*\bcredit[- ]negative\b)"),
     ("outlook to negative", "credit_rating", r"\boutlook\b(?:\s+\S+){0,3}?\s+to\s+negative\b"),
+    ("guidance change", "guidance",
+     r"^(?!.*\banalysts?\b)(?!.*\bratings?\s+outlook\b).*\b" + _GUIDANCE_VERB
+     + r"\b(?:\s+\S+){0,4}?\s+(?:guidance|outlook|forecasts?)\b"),
 )
 TERMS_SHA = hashlib.sha256("\n".join("\t".join(t) for t in TERMS).encode()).hexdigest()[:12]
 _TERM_RES = tuple((name, group, re.compile(p, re.I)) for name, group, p in TERMS)

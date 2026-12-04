@@ -3815,10 +3815,19 @@ class RiskManager:
         taken. Cancel first, then place; if the new stop fails, the old one
         goes back on. Returns True when the target is marked taken."""
         import alerts
+        import config
         import db
         import execution
+        import market_data
         import tasks
 
+        if not market_data.is_market_hours():
+            if getattr(config, "BREAKEVEN_RTH_ONLY", False):
+                log.info(f"[{ticker}] Profit target reached outside regular hours: "
+                         "breakeven move deferred to RTH")
+                return False
+            log.info(f"[{ticker}] Profit target reached outside regular hours: breakeven move "
+                     "proceeds (BREAKEVEN_RTH_ONLY off; would defer to RTH)")
         changed = self._changed_while_waiting(ticker, qty=qty)
         if changed:
             log.info(f"[{ticker}] Breakeven move skipped this run: {changed}")

@@ -1040,6 +1040,20 @@ SCREEN_7B_TIMEOUT_RETRY_COUNTDOWN_S = 60
 # enter the news stream is Luke's call. Not read from .env.
 NEWS_OPTION_PAGE_FILTER_ENABLED = False
 
+# Google News 429 retry (limitations audit 2026-12-03 13:23 #2, roadmap
+# 04gq). Google's RSS endpoint answers HTTP 429 (Too Many Requests) for some
+# tickers on most polls (31 of 34 on 12-03), mostly at the start of the
+# loop, and those tickers' items wait a full 15-minute cycle. Every poll
+# logs the 429'd tickers. True: after the loop, wait NEWS_429_RETRY_WAIT_S
+# and fetch each 429'd ticker's Google feed once more, NEWS_429_RETRY_GAP_S
+# apart; the items join the poll like any other (same seen, age, entity and
+# cap checks), so this only restores items the feed already serves. False
+# (shipped): the line says "would retry" and nothing else changes. Not read
+# from .env.
+NEWS_429_RETRY_ENABLED = False
+NEWS_429_RETRY_WAIT_S = 5.0
+NEWS_429_RETRY_GAP_S = 1.0
+
 # Scan tier funnel (record only; agents/scan_funnel.py). After each daily
 # scan's enqueue, one activity row (stage "scan_tier_funnel") with, per
 # watchlist tier, how many names went in, how many each pre-analyst filter
@@ -1634,6 +1648,18 @@ FILL_TIME_WAIT_S = 2.0
 # read from .env.
 FILL_STAMP_AFTER_STOP = True
 
+# Profit-target breakeven move outside regular hours (limitations audit
+# 2026-12-03 05:23 #1). check_profit_targets runs whenever the stack is up and
+# reads the broker's mark, which can be an extended-hours price. The partial
+# sale already waits for regular hours (professor C15); the 1-3 share
+# breakeven path (risk_manager._breakeven_without_sale) did not, and it marks
+# the target taken for good (IONQ 2026-12-03 05:01). True: outside regular
+# hours the breakeven move is deferred to the next in-hours check, nothing is
+# changed or marked (also the mark-only case where the stop already sits at or
+# above breakeven). False (shipped): it proceeds as before and logs one
+# "would defer" line. Not read from .env.
+BREAKEVEN_RTH_ONLY = False
+
 # Keep the analyst model warm (ops; tasks.ollama_keep_warm). The analyst's
 # request sets no keep_alive, so the GPU ollama unloads the 72B after its
 # default 5 idle minutes and the next call waits ~87 s for a reload (41-47
@@ -1694,6 +1720,13 @@ TONE_NEG_WIDER_CANDIDATES = (
     # titles already read negative or matched.
     "creditwatch", "credit watch", "credit negative", "credit-negative",
     "outlook to negative",
+    # Hearing and insider words (audit 2026-12-03 15:23 #1/#3, roadmap 04gr):
+    # held NVDA's Senate-hearing items ("Nvidia CEO Grilled: 'Our national
+    # security was jeopardized'", "faces bruising questions in chip
+    # smuggling") read neutral on 12-03. Bare "selling" is left out: it
+    # matches "Amazon Is Selling Its First Convertible Bonds" and the like.
+    "grilled", "bruising", "jeopardize", "jeopardized", "jeopardizes",
+    "smuggling", "smuggled",
 )
 
 # ---------------------------------------------------------------------------

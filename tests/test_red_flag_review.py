@@ -1,0 +1,342 @@
+"""Red-flag held review and sell routing (Luke via claude-jarvis@pc, bus #516)."""
+import importlib
+
+import pytest
+
+from agents import red_flag
+
+# Verbatim full titles (signals.provenance.trigger.title, read-only query
+# 2026-12-04 evening); the screen log cuts titles at about 60 characters.
+NVDA_TITLES = [
+    "Nvidia Shares Fall on Report of Delayed 10-Q Filing - Bloomberg.com",
+    "Nvidia’s stock slides as report says the company may miss its 10-Q filing deadline - MarketWatch",
+    "NVDA Stock Drops On Another 10-Q Delay: ‘No Explanation Will Make It Look Good,’ Says Futurum Chief Analyst - TradingView",
+    "Nvidia Stock Plummets on Report It Is Delaying Its 10-Q - Barron's",
+    "Nvidia delays 10-Q report after revealing a breakdown in internal safeguards. What else don't investors know?",
+    "Nvidia Reportedly Delays 10-Q Filing After Huang's Congressional Grilling",
+    "Nvidia shares slide as Semafor reports company expected to delay 10-Q filing",
+]
+
+
+@pytest.mark.parametrize("title", NVDA_TITLES)
+def test_every_nvda_late_filing_title_is_a_red_flag(title):
+    assert "late_filing" in red_flag.classes(title)
+
+
+def test_internal_safeguards_title_is_also_internal_controls():
+    assert red_flag.classes(NVDA_TITLES[4]) == ["late_filing", "internal_controls"]
+
+
+@pytest.mark.parametrize("title,expected", [
+    ("Acme discloses material weakness in internal control over financial reporting", ["internal_controls"]),
+    ("Acme to restate three years of financial results", ["restatement"]),
+    ("Acme files NT 10-K, cites need for more time", ["late_filing"]),
+    ("Acme's auditor resigns citing disagreements", ["auditor_change"]),
+    ("Acme dismisses its auditor after review", ["auditor_change"]),
+    ("Acme replaces independent auditor", ["auditor_change"]),
+    ("Ernst & Young resigns as Super Micro's auditor", ["auditor_change"]),
+])
+def test_other_classes(title, expected):
+    assert red_flag.classes(title) == expected
+
+
+@pytest.mark.parametrize("title", [
+    "Nvidia files 10-Q with record data-center revenue",
+    "Microsoft stock rises after earnings beat",
+    "Arista's CEO Is Selling Shares",
+    "Analyst says Nvidia controls the AI chip market",
+    "CEO resigns amid probe by auditors",
+    "",
+    None,
+])
+def test_ordinary_titles_are_not_red_flags(title):
+    assert red_flag.classes(title) == []
+
+
+class _Redis:
+    def __init__(self, fail=False):
+        self.keys, self.fail = {}, fail
+
+    def set(self, k, v, nx=False, ex=None):
+        if self.fail:
+            raise ConnectionError("down")
+        if nx and k in self.keys:
+            return None
+        self.keys[k] = v
+        return True
+
+
+def test_queues_once_per_class_per_day(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "RED_FLAG_REVIEW_ENABLED", True)
+    r, sent = _Redis(), []
+    enq = lambda *a: sent.append(a)
+    rec = red_flag.maybe_queue("NVDA", NVDA_TITLES[0], True, enqueue=enq, redis=r)
+    assert rec["queued"] == "late_filing" and rec["classes_sha"] == red_flag.CLASSES_SHA
+    again = red_flag.maybe_queue("NVDA", NVDA_TITLES[1], True, enqueue=enq, redis=r)
+    assert again["queued"] is None and again["skipped"] == "already_reviewed_today"
+    # A new class the same day gets its own review.
+    third = red_flag.maybe_queue("NVDA", NVDA_TITLES[4], True, enqueue=enq, redis=r)
+    assert third["queued"] == "internal_controls"
+    assert [a[1] for a in sent] == ["late_filing", "internal_controls"]
+
+
+def test_nothing_when_off_unheld_or_unmatched(monkeypatch):
+    import config
+    sent = []
+    enq = lambda *a: sent.append(a)
+    monkeypatch.setattr(config, "RED_FLAG_REVIEW_ENABLED", False)
+    assert red_flag.maybe_queue("NVDA", NVDA_TITLES[0], True, enqueue=enq, redis=_Redis()) is None
+    monkeypatch.setattr(config, "RED_FLAG_REVIEW_ENABLED", True)
+    assert red_flag.maybe_queue("NVDA", NVDA_TITLES[0], False, enqueue=enq, redis=_Redis()) is None
+    assert red_flag.maybe_queue("NVDA", "Nvidia rises", True, enqueue=enq, redis=_Redis()) is None
+    assert sent == []
+
+
+def test_redis_or_enqueue_failure_queues_nothing_and_never_raises(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "RED_FLAG_REVIEW_ENABLED", True)
+    rec = red_flag.maybe_queue("NVDA", NVDA_TITLES[0], True, enqueue=lambda *a: None,
+                               redis=_Redis(fail=True))
+    assert rec["skipped"] == "redis_unavailable" and rec["queued"] is None
+
+    def boom(*a):
+        raise RuntimeError("broker")
+    rec = red_flag.maybe_queue("NVDA", NVDA_TITLES[0], True, enqueue=boom, redis=_Redis())
+    assert rec["skipped"] == "enqueue_failed" and rec["queued"] is None
+
+
+def test_review_event_asks_hold_trim_exit():
+    ev = red_flag.review_event("NVDA", "internal_controls", NVDA_TITLES[4])
+    assert ev["source"] == "red_flag" and ev["type"] == "red flag review"
+    assert "hold, trim or exit" in ev["text"] and "pass_to_risk" in ev["text"]
+    assert NVDA_TITLES[4] in ev["text"]
+
+
+def test_task_registered_and_beat_unchanged():
+    import tasks
+    assert "tasks.review_red_flag_hit" in tasks.app.tasks
+    assert not any("red_flag" in k for k in tasks.app.conf.beat_schedule)
+
+
+def _review_stubs(monkeypatch, verdict):
+    from agents import crew, trim_exit
+    import ibkr
+    import agents.market_regime as mr
+    calls = {"routed": [], "unrouted": [], "apply_path": None, "event": None}
+    monkeypatch.setattr(ibkr, "IBKRClient", lambda: object())
+    monkeypatch.setattr(crew, "_get_positions", lambda c, strict=False: {"NVDA": {"qty": 2}})
+    monkeypatch.setattr(mr, "get_cached_regime", lambda: {"regime": "Neutral"})
+
+    def analyze(t, c, p, r, event=None, path=None, held_review=False):
+        calls["event"], calls["path"] = event, path
+        return dict(verdict)
+    monkeypatch.setattr(crew, "_analyze_held_position", analyze)
+    monkeypatch.setattr(crew, "_capture_latest_thesis", lambda t, r: None)
+
+    def apply(result, path, **k):
+        calls["apply_path"] = path
+        return result
+    monkeypatch.setattr(trim_exit, "apply", apply)
+    monkeypatch.setattr(crew, "_route_guarded", lambda r, g, c: calls["routed"].append(r))
+    monkeypatch.setattr(crew, "_c6_bar_unrouted", lambda r, g, c: calls["unrouted"].append(r))
+    return crew, calls
+
+
+def test_review_routes_a_flagged_trim(monkeypatch):
+    crew, calls = _review_stubs(monkeypatch, {"ticker": "NVDA", "action": "TRIM", "conviction": 6,
+                                              "pass_to_risk": True})
+    out = crew.review_red_flag("NVDA", "late_filing", NVDA_TITLES[0])
+    assert out["action"] == "TRIM"
+    assert calls["path"] == "red_flag_review" and calls["apply_path"] == "red_flag_review"
+    assert calls["event"]["red_flag_class"] == "late_filing"
+    assert len(calls["routed"]) == 1 and calls["unrouted"] == []
+
+
+def test_review_holds_without_routing(monkeypatch):
+    crew, calls = _review_stubs(monkeypatch, {"ticker": "NVDA", "action": "HOLD", "conviction": 6,
+                                              "pass_to_risk": False})
+    crew.review_red_flag("NVDA", "late_filing", NVDA_TITLES[0])
+    assert calls["routed"] == [] and len(calls["unrouted"]) == 1
+
+
+def test_review_skipped_when_not_held(monkeypatch):
+    crew, calls = _review_stubs(monkeypatch, {"action": "HOLD"})
+    monkeypatch.setattr(crew, "_get_positions", lambda c, strict=False: {"MSFT": {"qty": 1}})
+    assert crew.review_red_flag("NVDA", "late_filing", NVDA_TITLES[0]) is None
+    assert calls["event"] is None
+
+
+def test_red_flag_review_is_a_held_review_path():
+    from agents import crew, analyst
+    import config
+    assert "red_flag_review" in crew._HELD_REVIEW_PATHS
+    assert "red_flag_review" in analyst._PRIOR_VERDICTS_REVIEW_PATHS
+    assert "red_flag_review" in config.NEWS_TIMELINE_PATHS
+
+
+def test_prompt_lets_a_sell_at_conviction_5_route():
+    from agents import analyst
+    import inspect
+    src = inspect.getsource(analyst)
+    assert "At conviction 5 or above, set pass_to_risk to true on a TRIM or EXIT" in src
+    assert "Set pass_to_risk to true ONLY if action is OPEN or ADD" not in src
+
+
+def test_trim_exit_live_and_red_flag_default_on(monkeypatch):
+    import config
+    import dotenv
+    monkeypatch.setattr(dotenv, "load_dotenv", lambda *a, **k: False)
+    monkeypatch.delenv("TRIM_EXIT_LIVE", raising=False)
+    monkeypatch.delenv("RED_FLAG_REVIEW_ENABLED", raising=False)
+    try:
+        fresh = importlib.reload(config)
+        assert fresh.TRIM_EXIT_LIVE is True and fresh.RED_FLAG_REVIEW_ENABLED is True
+        assert fresh.TRIM_EXIT_LIVE_CONTEXTS == ("earnings_pre",)
+    finally:
+        importlib.reload(config)
+
+
+class _DelRedis(_Redis):
+    def delete(self, k):
+        self.keys.pop(k, None)
+
+
+def test_enqueue_failure_frees_the_key_for_a_retry(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "RED_FLAG_REVIEW_ENABLED", True)
+    r, sent = _DelRedis(), []
+
+    def boom(*a):
+        raise RuntimeError("broker")
+    assert red_flag.maybe_queue("NVDA", NVDA_TITLES[0], True, enqueue=boom, redis=r)["skipped"] == "enqueue_failed"
+    assert r.keys == {}
+    rec = red_flag.maybe_queue("NVDA", NVDA_TITLES[0], True, enqueue=lambda *a: sent.append(a), redis=r)
+    assert rec["queued"] == "late_filing" and len(sent) == 1
+
+
+def test_a_title_about_another_company_queues_nothing(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "RED_FLAG_REVIEW_ENABLED", True)
+    sent = []
+    rec = red_flag.maybe_queue("NVDA", "SMCI delays 10-K filing", True, enqueue=lambda *a: sent.append(a),
+                               redis=_Redis(), names_ticker=False)
+    assert rec["skipped"] == "title_names_another_company" and sent == []
+
+
+def test_off_hours_review_waits_for_the_open(monkeypatch):
+    from datetime import datetime, timezone
+    import market_data
+    import tasks
+    calls = []
+    monkeypatch.setattr(tasks.review_red_flag_hit, "apply_async", lambda args, **kw: calls.append(kw))
+    opens = datetime(2026, 12, 7, 14, 30, tzinfo=timezone.utc)
+    monkeypatch.setattr(market_data, "is_market_hours", lambda now=None: False)
+    monkeypatch.setattr(market_data, "next_market_open", lambda now=None: opens)
+    red_flag._enqueue("NVDA", "late_filing", NVDA_TITLES[0])
+    assert calls[0]["queue"] == tasks.LLM_QUEUE_HELD
+    assert calls[0]["eta"] == opens.replace(minute=35)
+    monkeypatch.setattr(market_data, "is_market_hours", lambda now=None: True)
+    red_flag._enqueue("NVDA", "late_filing", NVDA_TITLES[0])
+    assert "eta" not in calls[1] and calls[1]["expires"] == 6 * 3600
+
+
+def test_unreadable_positions_free_the_key(monkeypatch):
+    crew, calls = _review_stubs(monkeypatch, {"action": "HOLD"})
+    monkeypatch.setattr(crew, "_get_positions", lambda c, strict=False: None)
+    released = []
+    monkeypatch.setattr(red_flag, "release", lambda t, c, redis=None, day=None: released.append((t, c, day)))
+    assert crew.review_red_flag("NVDA", "late_filing", NVDA_TITLES[0], "2026-12-07") is None
+    assert released == [("NVDA", "late_filing", "2026-12-07")] and calls["event"] is None
+
+
+# ---- sales on the model's own flag ----
+
+def _guard(monkeypatch, pending=None, pending_raises=False, last=None, last_raises=False, cooldown=5):
+    from agents import crew, trim_exit
+    import config
+    import db
+
+    def pend(t, now):
+        if pending_raises:
+            raise ConnectionError("db")
+        return {"pending": bool(pending), "sources": pending or []}
+    monkeypatch.setattr(trim_exit, "_pending_sell", pend)
+
+    def since(t, s, until=None):
+        if last_raises:
+            raise ConnectionError("db")
+        return last
+    monkeypatch.setattr(db, "sell_trades_since", since)
+    monkeypatch.setattr(config, "TRIM_EXIT_COOLDOWN_DAYS", cooldown)
+    return crew
+
+
+def test_guard_passes_a_first_sale(monkeypatch):
+    crew = _guard(monkeypatch)
+    assert crew._model_sell_guard("NVDA", "TRIM") is None
+    assert crew._model_sell_guard("NVDA", "EXIT") is None
+
+
+def test_guard_stops_any_sale_while_one_is_pending(monkeypatch):
+    crew = _guard(monkeypatch, pending=["awaiting_fill"])
+    for action in ("TRIM", "EXIT"):
+        g = crew._model_sell_guard("NVDA", action)
+        assert g["reason"] == "pending_sell" and g["sources"] == ["awaiting_fill"]
+
+
+def test_guard_stops_a_second_trim_but_not_an_exit(monkeypatch):
+    crew = _guard(monkeypatch, last={"n": 1, "last_trade_id": 7, "last_recorded_at": "2026-12-07T14:40:00Z"})
+    g = crew._model_sell_guard("NVDA", "TRIM")
+    assert g["reason"] == "cooldown" and g["last_trade_id"] == 7
+    assert crew._model_sell_guard("NVDA", "EXIT") is None
+
+
+def test_guard_fails_closed_for_a_trim_only(monkeypatch):
+    crew = _guard(monkeypatch, pending_raises=True)
+    assert crew._model_sell_guard("NVDA", "TRIM")["reason"] == "read_error"
+    assert crew._model_sell_guard("NVDA", "EXIT") is None
+    crew = _guard(monkeypatch, last_raises=True)
+    assert crew._model_sell_guard("NVDA", "TRIM")["reason"] == "read_error"
+
+
+def test_guard_cooldown_zero_allows_a_second_trim(monkeypatch):
+    crew = _guard(monkeypatch, last={"n": 1}, cooldown=0)
+    assert crew._model_sell_guard("NVDA", "TRIM") is None
+
+
+def test_second_model_trim_is_not_routed(monkeypatch):
+    """Through _route_to_approval: a model-flag TRIM after a recorded SELL
+    writes SELL_GUARD_SKIPPED and creates no approval."""
+    from agents import crew
+    crew_mod = _guard(monkeypatch, last={"n": 1, "last_trade_id": 9})
+    rows, approvals = [], []
+    monkeypatch.setattr(crew_mod, "_log_route_exit", lambda t, k, r, why, extra=None: rows.append((k, extra)))
+    monkeypatch.setattr(crew_mod, "_get_positions", lambda c, strict=False: {"NVDA": {"qty": 2, "current_price": 1}})
+    import db
+    monkeypatch.setattr(db, "log_pending_approval", lambda *a, **k: approvals.append(a), raising=False)
+    monkeypatch.setattr(db, "has_active_approval", lambda *a, **k: False, raising=False)
+    result = {"ticker": "NVDA", "action": "TRIM", "conviction": 6, "pass_to_risk": True,
+              "thesis_bucket": "Compounder", "reasoning": "r"}
+    crew._route_to_approval(result, {"regime": "Neutral"}, object())
+    assert ("SELL_GUARD_SKIPPED" in [k for k, _ in rows]) and approvals == []
+
+
+def test_off_hours_items_share_the_next_session_key(monkeypatch):
+    from datetime import datetime, timezone
+    import market_data
+    opens = datetime(2026, 12, 7, 14, 30, tzinfo=timezone.utc)
+    monkeypatch.setattr(market_data, "is_market_hours", lambda now=None: False)
+    monkeypatch.setattr(market_data, "next_market_open", lambda now=None: opens)
+    assert red_flag._session_day(datetime(2026, 12, 5, 23, 0, tzinfo=timezone.utc)) == "2026-12-07"
+    monkeypatch.setattr(market_data, "is_market_hours", lambda now=None: True)
+    assert red_flag._session_day(datetime(2026, 12, 4, 16, 0, tzinfo=timezone.utc)) == "2026-12-04"
+
+
+def test_the_queued_day_reaches_the_task(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "RED_FLAG_REVIEW_ENABLED", True)
+    monkeypatch.setattr(red_flag, "_session_day", lambda now=None: "2026-12-07")
+    sent = []
+    red_flag.maybe_queue("NVDA", NVDA_TITLES[0], True, enqueue=lambda *a: sent.append(a), redis=_Redis())
+    assert sent == [("NVDA", "late_filing", NVDA_TITLES[0], "2026-12-07")]

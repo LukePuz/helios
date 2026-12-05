@@ -25,7 +25,7 @@ FALLBACK = {**T10Y2Y_OK, "T10Y2Y": {"label": "x", "value": None, "date": None}}
 NEITHER = {**FALLBACK, "DGS2": {"label": "x", "value": None, "date": None}}
 SIX = {"addon_template_sha": "ea7b89255103", "brief_template_full_sha": "a994de527dcd",
        "brief_template_sha": "2d7efec589d0", "prompt_db_queries_sha": "1ce9c6ccff32",
-       "prompt_template_full_sha": "c553694b23b4", "prompt_template_sha": "6b93fe2037b7"}
+       "prompt_template_full_sha": "9ff2d21497b2", "prompt_template_sha": "20741dbf0d97"}
 NEW = ("source", "as_of")
 AS_OF = datetime(2026, 11, 25, 15, 0, tzinfo=timezone.utc)
 
@@ -189,8 +189,8 @@ def test_six_template_shas_unchanged():
 
 def test_env_sha_unchanged():
     """config.py is not touched. Computed directly (not the per-process cache).
-    Under pytest the conftest's env gives 0692d2458f59; a plain process on the
-    shipped config gives 2eb6c34a426a. Both have n 55."""
+    Under pytest the conftest's env gives 861eac643026 with n 56 (55 before
+    RED_FLAG_REVIEW_ENABLED and the TRIM_EXIT_LIVE default change, sell-route)."""
     import config_env
     rec = config_env.env_record(analyst._config_env_names(), analyst._CONFIG_ENV_EXCLUDED)
-    assert rec["n"] == 55 and rec["env_sha"] == "0692d2458f59"
+    assert rec["n"] == 56 and rec["env_sha"] == "861eac643026"

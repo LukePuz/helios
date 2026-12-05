@@ -146,7 +146,9 @@ def test_config_defaults_are_off_and_shadow(monkeypatch):
         for k in FLAGS:
             monkeypatch.delenv(k, raising=False)
         importlib.reload(config)
-        assert config.TRIM_EXIT_ENABLED is False and config.TRIM_EXIT_LIVE is False
+        # TRIM_EXIT_LIVE defaults on from deploy-2026-12-07 (bus #516); the
+        # master switch still defaults off.
+        assert config.TRIM_EXIT_ENABLED is False and config.TRIM_EXIT_LIVE is True
         assert config.TRIM_EXIT_LIVE_CONTEXTS == ("earnings_pre",)
         assert config.TRIM_EXIT_EXEMPT_TICKERS == ()
         assert config.TRIM_EXIT_FRACTION == config.TRIM_FRACTION

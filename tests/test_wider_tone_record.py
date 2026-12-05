@@ -308,14 +308,17 @@ def test_down_is_whole_word_only():
 
 def test_the_candidates_sha_moved_with_the_new_terms():
     sha = _rec(ANET, ticker="ANET")["candidates_sha"]
-    assert sha == "5b5f067b7af1"         # hearing words, no bare "selling" (04gt)
-    assert sha not in ("557135302653",    # with bare "selling" (batch-1203 976c3a0f, never loaded)
+    assert sha == "e819ca37930d"         # insider regex with guards + planned label (04gw)
+    assert sha not in ("66e2941ad893",    # 99, unguarded insider regex (batch-1204 b17b2a83, never loaded)
+                       "89152d26b32f",    # 108 words, fixed insider phrases (batch-1204 0e9c8afe, never loaded)
+                       "5b5f067b7af1",    # 98 words, hearing words, no bare "selling" (live 12-04)
+                       "557135302653",    # with bare "selling" (batch-1203 976c3a0f, never loaded)
                        "f22095f55eed",    # 91 words, with the credit-rating words (live 12-03)
                        "59c175959789",    # the 59-word list (058c850)
                        "1c18d86519c4",    # 67 words, with the price-level terms (6d29b28)
                        "d31777f6ed6a",    # 79 words, with the selloff words (4911396)
                        "39938b3fd694")    # 86 words, with the legal words (e88df69)
-    assert len(config.TONE_NEG_WIDER_CANDIDATES) == 98
+    assert len(config.TONE_NEG_WIDER_CANDIDATES) == 100
     assert "selling" not in config.TONE_NEG_WIDER_CANDIDATES
 
 
@@ -444,3 +447,84 @@ def test_the_credit_negative_title_routes_exactly_as_before():
     r = _screen(MOODYS_NEG, ticker="NVDA")
     assert not r["relevant"] and r.get("override") is None
     assert r["provenance"]["would_override_wider_tone"]["would_override_wider_tone"] is True
+
+
+
+# Verbatim titles from logs/celery_screen_worker.log, 12-02/12-03 (the log
+# cuts each at 60 characters), not paraphrases.
+INSIDER_TITLES = [
+    "Arista\u2019s CEO Is Selling Another $60 Million of Stock - 24/7 ",
+    "A Palo Alto Networks Director Just Sold 30% of His Direct St",
+    "A Palo Alto Networks (PANW) director sold 47,500 shares on N",
+    "A Visa (V) officer proposes selling 6,902 shares from perfor",
+    "CEO Kevin K. Engel sold 1,000 Amkor Technology (AMKR) shares",
+    "Coherent (COHR) CTO Eng sold 607 shares for $152K at $250.00",
+    "CrowdStrike CEO Sold Stock\u2014but Just Missed the Quantum-Trigg",
+    "Insider Selling: Vertiv (NYSE:VRT) Director Sells 15,287 Sha",
+    "Oklo chief product officer sells $45,641 in common stock By ",
+    "Oklo co-founder Caroline Cochran sells $1.84 million in stoc",
+    "RKLB Stock Slips Overnight: Rocket Lab CFO Files To Sell $7.",
+    "Visa (NYSE:V) CEO Sells $2,517,437.50 in Stock - MarketBeat",
+]
+
+
+@pytest.mark.parametrize("title", INSIDER_TITLES)
+def test_real_insider_sale_titles_are_recorded(title):
+    assert "insider sale" in _rec(title)["matched"], title
+
+
+@pytest.mark.parametrize("title", [
+    "Amazon Is Selling Its First Convertible Bonds",
+    "Nvidia sells out of Blackwell chips",
+    "Investors keep selling chip stocks into the close",
+    # Verbatim screen-log titles the unguarded regex matched (audit 2026-12-04 01:23 #3).
+    "Binance founder CZ says crypto exchange didn't sell any Spac",
+    "CoreWeave (CRWV) CEO Cancels Plan to Sell Company Stock - Ti",
+    "CoreWeave Earnings Top Views. CEO Touts Pricing Power, Sold ",
+    "CoreWeave Outlook Spurs AI Stock Rally. CEO Touts Sold Out C",
+    "Ripple\u2019s CEO Says Investors Sold XRP and Bitcoin to Buy Anth",
+])
+def test_company_and_market_selling_is_not_an_insider_sale(title):
+    assert "insider sale" not in _rec(title)["matched"], title
+
+
+def test_the_label_is_recorded_once():
+    assert _rec("Insider Selling: Vertiv Director Sells shares")["matched"].count("insider sale") == 1
+
+
+@pytest.mark.parametrize("title", [
+    "KLA (KLAC) CEO sells shares at $149.02 under a prearranged t",
+    "Datadog (DDOG) CTO sells shares under a trading plan dated J",
+    "Oklo officer Ryan Webster sells $3,068 in stock to cover tax",
+    "A Visa (V) officer proposes selling 6,902 shares from perfor",
+    "RKLB Stock Slips Overnight: Rocket Lab CFO Files To Sell $7.",
+])
+def test_planned_sales_carry_both_labels(title):
+    m = _rec(title)["matched"]
+    assert "insider sale" in m and "insider sale (planned)" in m, title
+
+
+def test_a_discretionary_sale_is_not_planned():
+    m = _rec("Arista\u2019s CEO Is Selling Another $60 Million of Stock - 24/7 ")["matched"]
+    assert m == ["insider sale"]
+
+
+# insider_subject_match (audit 2026-12-04 03:23 #3): verbatim screen-log titles.
+_WL = {"NVDA": {"company": "NVIDIA"}, "ANET": {"company": "Arista Networks"}}
+
+
+@pytest.mark.parametrize("ticker,title,expected", [
+    ("NVDA", "Anthropic stock falls below IPO price; CEO sells $280 millio", False),
+    ("NVDA", "Nvidia director sold nearly $1B in stock weeks before the Je", True),
+    ("ANET", "Arista’s CEO Is Selling Another $60 Million of Stock - 24/7 ", True),
+    ("ANET", "Arista Networks (NYSE:ANET) CEO Sells 13,811 Shares of Stock", True),
+])
+def test_insider_subject_match(ticker, title, expected):
+    from unittest.mock import patch
+    with patch("knowledge_loader.load_watchlist", return_value=_WL):
+        r = _rec(title, ticker=ticker)
+    assert "insider sale" in r["matched"] and r["insider_subject_match"] is expected
+
+
+def test_no_subject_stamp_without_an_insider_match():
+    assert _rec("Nvidia shares slide on export curbs", ticker="NVDA")["insider_subject_match"] is None

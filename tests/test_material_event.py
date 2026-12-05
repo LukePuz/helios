@@ -75,7 +75,7 @@ def test_terms_sha_is_the_hash_of_the_terms():
                                         "class action", "restatement", "subpoena", "investigation",
                                         "whistleblower", "creditwatch", "rating cut",
                                         "credit warning", "credit negative",
-                                        "outlook to negative", "guidance change"]
+                                        "outlook to negative", "guidance change", "late filing"]
 
 
 @pytest.mark.parametrize("form, want", [

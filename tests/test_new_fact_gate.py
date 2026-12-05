@@ -17,6 +17,14 @@ import pytest
 from agents import c6_shadow, crew
 
 
+@pytest.fixture(autouse=True)
+def _no_model_sell_guard(monkeypatch):
+    """The model-flag sell guard (crew._model_sell_guard, tested in
+    test_red_flag_review.py) reads the DB; these routing tests stub it open."""
+    from agents import crew as _crew
+    monkeypatch.setattr(_crew, "_model_sell_guard", lambda *a, **k: None)
+
+
 def _cfg(scope="all_buys", window="same_run", on=True):
     return [patch("config.BUY_REQUIRES_NEW_FACT", on), patch("config.BUY_NEW_FACT_SCOPE", scope),
             patch("config.BUY_NEW_FACT_WINDOW", window)]

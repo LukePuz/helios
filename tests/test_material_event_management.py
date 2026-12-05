@@ -100,8 +100,8 @@ def test_existing_groups_unchanged():
     assert set(groups[9:19]) == {"management"}
     assert set(groups[19:30]) == {"legal"}
     assert set(groups[30:35]) == {"credit_rating"}
-    assert groups[35:] == ["guidance"]                # guidance change (04gn)
-    assert len(groups) == 36
+    assert groups[35:] == ["guidance", "late_filing"]  # guidance change (04gn), late filing (04hb)
+    assert len(groups) == 37
 
 
 def test_no_bare_role_terms():
@@ -124,6 +124,6 @@ def test_the_registry_card_names_management():
 
 def test_template_shas_unchanged():
     assert analyst._template_shas() == {
-        "prompt_template_sha": "6b93fe2037b7", "brief_template_sha": "2d7efec589d0",
-        "prompt_template_full_sha": "c553694b23b4", "brief_template_full_sha": "a994de527dcd",
+        "prompt_template_sha": "20741dbf0d97", "brief_template_sha": "2d7efec589d0",
+        "prompt_template_full_sha": "9ff2d21497b2", "brief_template_full_sha": "a994de527dcd",
         "prompt_db_queries_sha": "1ce9c6ccff32", "addon_template_sha": "ea7b89255103"}

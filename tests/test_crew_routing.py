@@ -13,6 +13,14 @@ from agents import crew
 
 
 @pytest.fixture(autouse=True)
+def _no_model_sell_guard(monkeypatch):
+    """The model-flag sell guard (crew._model_sell_guard, tested in
+    test_red_flag_review.py) reads the DB; these routing tests stub it open."""
+    from agents import crew as _crew
+    monkeypatch.setattr(_crew, "_model_sell_guard", lambda *a, **k: None)
+
+
+@pytest.fixture(autouse=True)
 def _no_earnings_nearby():
     """_route_to_approval checks the earnings calendar before OPEN/ADD
     (2026-10-27 earnings blackout). Default: nothing reporting soon."""

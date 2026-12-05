@@ -11,6 +11,14 @@ import pytest
 import risk_manager
 from agents import crew
 
+
+@pytest.fixture(autouse=True)
+def _no_model_sell_guard(monkeypatch):
+    """The model-flag sell guard (crew._model_sell_guard, tested in
+    test_red_flag_review.py) reads the DB; these routing tests stub it open."""
+    from agents import crew as _crew
+    monkeypatch.setattr(_crew, "_model_sell_guard", lambda *a, **k: None)
+
 MICRO_PV = 2_000.0          # under config.ACCOUNT_TIER_REDUCED_MIN
 
 

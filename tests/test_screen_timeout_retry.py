@@ -311,6 +311,6 @@ def test_the_screener_prompt_is_unchanged():
 
 def test_template_shas_unchanged():
     assert analyst._template_shas() == {
-        "prompt_template_sha": "6b93fe2037b7", "brief_template_sha": "2d7efec589d0",
-        "prompt_template_full_sha": "c553694b23b4", "brief_template_full_sha": "a994de527dcd",
+        "prompt_template_sha": "20741dbf0d97", "brief_template_sha": "2d7efec589d0",
+        "prompt_template_full_sha": "9ff2d21497b2", "brief_template_full_sha": "a994de527dcd",
         "prompt_db_queries_sha": "1ce9c6ccff32", "addon_template_sha": "ea7b89255103"}

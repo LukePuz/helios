@@ -110,6 +110,14 @@ TERMS = (
     ("guidance change", "guidance",
      r"^(?!.*\banalysts?\b)(?!.*\bratings?\s+outlook\b).*\b" + _GUIDANCE_VERB
      + r"\b(?:\s+\S+){0,4}?\s+(?:guidance|outlook|forecasts?)\b"),
+    # A delayed periodic filing (audit 2026-12-04 11:23 #1, roadmap 04hb):
+    # "Nvidia Reportedly Delays 10-Q Filing", "Nvidia's 10-Q Is Delayed",
+    # SEC Form 12b-25 (NT 10-Q / NT 10-K). A delay of anything else ("Report
+    # of Delay at Elon Musk's ...") doesn't match.
+    ("late filing", "late_filing",
+     r"\b(?:NT\s+10-[QK]|12b-25)\b"
+     r"|\b(?:delay\w*|postpon\w*)\b(?:\s+\S+){0,4}?\s+(?:10-[QK]|quarterly\s+(?:financial\s+)?(?:report|filing)|annual\s+report)\b"
+     r"|\b10-[QK]\b(?:\s+\S+){0,2}?\s+delayed\b"),
 )
 TERMS_SHA = hashlib.sha256("\n".join("\t".join(t) for t in TERMS).encode()).hexdigest()[:12]
 _TERM_RES = tuple((name, group, re.compile(p, re.I)) for name, group, p in TERMS)

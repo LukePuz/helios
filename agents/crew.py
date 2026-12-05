@@ -93,7 +93,7 @@ def screen_event_only(event: dict) -> dict:
                                                         screening.get("reason"))}
             except Exception as e:
                 log.debug(f"[{ticker}] own_ticker record failed: {e}")
-            # Record only: deal / offering / guidance-withdrawal / management-
+            # Record only: deal / offering / guidance (withdrawal or change) / management-
             # change / legal / credit-rating terms in the title, whatever the
             # reason says
             # (agents/material_event.py).
@@ -1269,6 +1269,43 @@ def review_plan_level(ticker: str, kind: str, level, price: float | None) -> dic
     return result
 
 
+def review_red_flag(ticker: str, cls: str, title: str, day: str | None = None) -> dict | None:
+    """Review one held position because a red-flag headline arrived
+    (agents/red_flag.py: late filing, internal controls, restatement, auditor
+    change; RED_FLAG_REVIEW_ENABLED). Same brief/analyze/route pipeline as
+    review_plan_level, with an event that names the red flag and asks hold,
+    trim or exit. None if the name is no longer held."""
+    from ibkr import IBKRClient
+    from agents.market_regime import get_cached_regime
+    from agents import red_flag
+
+    client = IBKRClient()
+    positions = _get_positions(client, strict=True)
+    if positions is None:
+        # Not "not held": free today's key so the next red-flag item retries.
+        log.warning(f"[{ticker}] Red-flag review not run: broker positions unreadable")
+        red_flag.release(ticker, cls, day=day)
+        return None
+    if ticker not in positions:
+        log.info(f"[{ticker}] Red-flag review skipped: not held")
+        return None
+    regime = get_cached_regime()
+    event = red_flag.review_event(ticker, cls, title)
+    log.info(f"[{ticker}] Red-flag position review ({cls})")
+    result = _analyze_held_position(ticker, client, positions, regime, event=event,
+                                    path="red_flag_review", held_review=True)
+    _capture_latest_thesis(ticker, result)
+    # Trim/exit rule, as in review_held_position (a red-flag review is the
+    # rule's general context).
+    from agents import trim_exit
+    routed = trim_exit.apply(result, path="red_flag_review", event=event, positions=positions)
+    if routed.get("pass_to_risk"):
+        _route_guarded(routed, regime, client)
+    else:
+        _c6_bar_unrouted(routed, regime, client)   # log-only
+    return result
+
+
 def log_review_skipped(symbol: str, reasoning: str, decision: dict) -> None:
     """Log-only REVIEW_SKIPPED row, so a held-position review that did not
     happen is on the record rather than indistinguishable from no review.
@@ -2144,9 +2181,44 @@ def _tighten_sizing_shadow(ticker: str) -> dict:
                  "event_type": e.get("event_type"), "ticker": e.get("ticker")}
                 for e in upcoming_events(ticker, days_ahead=_TIGHTEN_SIZING_LOOKAHEAD_DAYS)
                 if (e.get("action_flags") or {}).get("tighten_sizing")]
-        return {"lookahead_days": _TIGHTEN_SIZING_LOOKAHEAD_DAYS, "n": len(rows), "events": rows[:10]}
+        return {"lookahead_days": _TIGHTEN_SIZING_LOOKAHEAD_DAYS, "n": len(rows), "events": rows[:10],
+                "print_window": _macro_print_window(rows)}
     except Exception as e:
         return {"lookahead_days": _TIGHTEN_SIZING_LOOKAHEAD_DAYS, "n": None, "error": type(e).__name__}
+
+
+# Scheduled release times (ET) of the calendar's timed macro events: BLS
+# Employment Situation and CPI at 08:30, the FOMC statement at 14:00.
+_MACRO_PRINT_TIMES_ET = {"jobs_report": (8, 30), "cpi_release": (8, 30), "fomc_meeting": (14, 0)}
+
+
+def _macro_print_window(rows, now=None) -> dict | None:
+    """Record only (audit 2026-12-03 21:23 #1, roadmap 04gu): for today's
+    tighten_sizing events with a scheduled release time, the event type and
+    minutes since the release (negative before it), so verdicts made just
+    after a print can be told apart. Picks the most recent release at or
+    before now, else the next one today. None when no timed event is dated
+    today. Nothing reads it. Never raises."""
+    try:
+        from datetime import datetime as _dt
+        from zoneinfo import ZoneInfo
+        et = ZoneInfo("America/New_York")
+        now = (now or _dt.now(et)).astimezone(et)
+        today = now.date().isoformat()
+        prints = []
+        for r in rows or ():
+            hm = _MACRO_PRINT_TIMES_ET.get(r.get("event_type"))
+            if not hm or str(r.get("date"))[:10] != today:
+                continue
+            at = now.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0)
+            prints.append((round((now - at).total_seconds() / 60.0, 1), r.get("event_type")))
+        if not prints:
+            return None
+        past = [p for p in prints if p[0] >= 0]
+        mins, kind = min(past) if past else max(prints)
+        return {"event_type": kind, "minutes_since_print": mins, "n_today": len(prints)}
+    except Exception as e:
+        return {"error": type(e).__name__}
 
 
 def _udr_at_sizing(result: dict, price) -> dict | None:
@@ -2454,7 +2526,7 @@ def _record_risk_init_failed(ticker: str, result: dict, exc: Exception,
 NEW_FACT_SCOPES = ("all_buys", "news_only", "all_but_held_review_add")
 NEW_FACT_WINDOWS = {"same_run": 0, "24h": 24, "3d": 72}
 # Paths of a review of a held position (analyst.trigger_record's path).
-_HELD_REVIEW_PATHS = ("scheduled_review", "earnings_review", "plan_level_review")
+_HELD_REVIEW_PATHS = ("scheduled_review", "earnings_review", "plan_level_review", "red_flag_review")
 
 
 # Bad BUY_* new-fact settings already alerted in this process ("NAME=value").
@@ -5430,6 +5502,39 @@ def _price_source_buy_fresh(rec: dict | None, result: dict, price, price_info: d
     return out
 
 
+def _model_sell_guard(ticker: str, action: str, now=None) -> dict | None:
+    """None when a TRIM/EXIT on the model's own flag may route; otherwise a
+    record of why not: a SELL of the bot's own still open on the ticker
+    (any action), or, for a TRIM, a SELL trade recorded within
+    TRIM_EXIT_COOLDOWN_DAYS. A failed read stops a TRIM (fail closed); an
+    EXIT goes ahead (execution clamps it to the shares held). Never raises."""
+    from datetime import timedelta
+    from config import TRIM_EXIT_COOLDOWN_DAYS
+    now = now or datetime.now(timezone.utc)
+    try:
+        from agents import trim_exit
+        pend = trim_exit._pending_sell(ticker, now)
+        if pend.get("pending"):
+            return {"why": f"a sell is already pending ({', '.join(pend.get('sources') or [])})",
+                    "reason": "pending_sell", "sources": pend.get("sources")}
+    except Exception as e:
+        if action == "TRIM":
+            return {"why": f"pending-sell read failed ({type(e).__name__})", "reason": "read_error"}
+    if action != "TRIM" or TRIM_EXIT_COOLDOWN_DAYS <= 0:
+        return None
+    try:
+        import db
+        last = db.sell_trades_since(ticker, now - timedelta(days=TRIM_EXIT_COOLDOWN_DAYS))
+    except Exception as e:
+        return {"why": f"recent-sell read failed ({type(e).__name__})", "reason": "read_error"}
+    if last:
+        return {"why": f"a SELL was recorded within {TRIM_EXIT_COOLDOWN_DAYS} days "
+                       f"(last {last.get('last_recorded_at')})",
+                "reason": "cooldown", "last_trade_id": last.get("last_trade_id"),
+                "cooldown_days": TRIM_EXIT_COOLDOWN_DAYS}
+    return None
+
+
 def _route_to_approval(result: dict, regime: dict, trading_client) -> None:
     """
     Run risk sizing on an analyst recommendation and auto-execute it (paper
@@ -5561,6 +5666,17 @@ def _route_to_approval(result: dict, regime: dict, trading_client) -> None:
             except Exception as e:
                 log.warning(f"[{ticker}] SELL_NO_POSITION signal log failed: {e}")
             return
+
+        if not result.get("trim_exit"):
+            # A sale on the model's own flag (any path): no second sale while
+            # one is pending, and no TRIM within the cooldown after a SELL, so
+            # repeated TRIM verdicts can't sell a 1-2 share position whole
+            # (the trim/exit rule has the same guards for the sales it routes).
+            guard = _model_sell_guard(ticker, action)
+            if guard is not None:
+                log.info(f"[{ticker}] {action} not routed: {guard['why']}")
+                _log_route_exit(ticker, "SELL_GUARD_SKIPPED", result, guard["why"], {"sell_guard": guard})
+                return
 
         try:
             from config import TRIM_FRACTION

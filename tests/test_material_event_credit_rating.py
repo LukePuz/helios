@@ -102,8 +102,9 @@ def test_the_group_is_last_and_has_five_terms():
 
 
 def test_the_terms_sha_moved():
-    assert me.TERMS_SHA == "5fcc5c78ade3"         # with the guidance-change term (04gn)
-    assert me.TERMS_SHA not in ("8d0296c7116f",   # with the credit_rating group (live 12-03)
+    assert me.TERMS_SHA == "ae8d3cd99fdb"         # with the late-filing term (04hb)
+    assert me.TERMS_SHA not in ("5fcc5c78ade3",   # with the guidance-change term (live 12-04)
+                                "8d0296c7116f",   # with the credit_rating group (live 12-03)
                                 "37c3095f34f4",   # with the legal group (04b8f19)
                                 "3e76f9eda926")   # live 11-26 (deploy-2026-11-26)
 
@@ -122,6 +123,6 @@ def test_the_registry_card_names_credit_rating():
 
 def test_template_shas_unchanged():
     assert analyst._template_shas() == {
-        "prompt_template_sha": "6b93fe2037b7", "brief_template_sha": "2d7efec589d0",
-        "prompt_template_full_sha": "c553694b23b4", "brief_template_full_sha": "a994de527dcd",
+        "prompt_template_sha": "20741dbf0d97", "brief_template_sha": "2d7efec589d0",
+        "prompt_template_full_sha": "9ff2d21497b2", "brief_template_full_sha": "a994de527dcd",
         "prompt_db_queries_sha": "1ce9c6ccff32", "addon_template_sha": "ea7b89255103"}

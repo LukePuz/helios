@@ -701,6 +701,35 @@ app.conf.beat_schedule = {
         "schedule": 3600,
         "options":  {"queue": INGESTION_QUEUE, "expires": 3600},
     },
+    # Record only (audit 2026-12-04 01:23 #1, roadmap 04gw): on jobs-report
+    # and CPI days, the print's headline FRED series shortly after 08:30 ET
+    # into activity_feed (stage macro_print_outcome). No-op on other days.
+    "macro-print-outcome": {
+        "task":     "tasks.record_macro_print_outcome",
+        "schedule": crontab(hour=8, minute="35,50", day_of_week="mon-fri"),
+        "options":  {"queue": INGESTION_QUEUE, "expires": 600},
+    },
+    # Again at 09:20, writing only if a series was still unreleased (FRED
+    # often posts after 08:30; audit 2026-12-04 03:23 #1).
+    "macro-print-outcome-late": {
+        "task":     "tasks.record_macro_print_outcome",
+        "schedule": crontab(hour=9, minute=20, day_of_week="mon-fri"),
+        "kwargs":   {"only_if_incomplete": True},
+        "options":  {"queue": INGESTION_QUEUE, "expires": 600},
+    },
+    # Record only (audit 2026-12-04 03:23 #2, roadmap 04gx): the market's
+    # +5/+15 min move after a jobs/CPI (08:30) or FOMC (14:00) print.
+    "macro-print-reaction-am": {
+        "task":     "tasks.record_macro_print_reaction",
+        "schedule": crontab(hour=8, minute=50, day_of_week="mon-fri"),
+        "options":  {"queue": INGESTION_QUEUE, "expires": 600},
+    },
+    # FOMC: after the +90 window (14:00 statement, 14:30 press conference).
+    "macro-print-reaction-pm": {
+        "task":     "tasks.record_macro_print_reaction",
+        "schedule": crontab(hour=15, minute=35, day_of_week="mon-fri"),
+        "options":  {"queue": INGESTION_QUEUE, "expires": 600},
+    },
     # arXiv papers — once per day at 9 AM ET
     "poll-arxiv": {
         "task":     "tasks.poll_arxiv",
@@ -1872,6 +1901,51 @@ def _deferred_entry_gate(approval: dict) -> bool:
     return True
 
 
+def _pending_entry_news(approval: dict) -> dict | None:
+    """Record only (audit 2026-12-04 09:23 #1, roadmap 04ha): what the
+    screener saw for a deferred entry's ticker between its approval and
+    this retry: items screened, passed (SCREENED_IN), and judged new_fact.
+    A pending name counts as unheld, so nothing overnight can reach the 72B;
+    this makes that visible. Written at the first retry after each market-
+    closed deferral (a retry that finds the market still closed re-defers
+    and writes again; readouts dedupe on approval_id), only for a FAILED
+    approval that is about to be retried, as an activity_feed row (stage
+    pending_entry_news). The read has a 5 s statement timeout. Never raises."""
+    try:
+        from datetime import datetime, timezone
+        import db
+        ticker, ts = approval.get("ticker"), approval.get("timestamp")
+        if not ticker or not isinstance(ts, datetime):
+            return None
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        conn = db._get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL statement_timeout = 5000")
+                cur.execute(
+                    "SELECT count(*), count(*) FILTER (WHERE signal = 'SCREENED_IN'), "
+                    "count(*) FILTER (WHERE decision->>'new_fact' = 'true') "
+                    "FROM signals WHERE symbol = %s AND trading_env = %s "
+                    "AND signal IN ('SCREENED_IN', 'SCREENED_OUT') AND timestamp > %s",
+                    (ticker, db.TRADING_ENV, ts))
+                n, passed, new_fact = cur.fetchone()
+        finally:
+            db._put_conn(conn)
+        rec = {"approval_id": approval.get("id"), "action": approval.get("action"),
+               "hours_since_approval": round((datetime.now(timezone.utc) - ts).total_seconds() / 3600, 1),
+               "status": approval.get("status"), "screened": int(n or 0), "passed": int(passed or 0), "new_fact": int(new_fact or 0),
+               "env": db.TRADING_ENV}
+        db.log_activity("pending_entry_news", ticker,
+                        f"#{rec['approval_id']} {rec['hours_since_approval']}h since approval: "
+                        f"{rec['screened']} screened, {rec['passed']} passed, {rec['new_fact']} new_fact",
+                        "neutral", extra=rec)
+        return rec
+    except Exception as e:
+        log.debug(f"pending entry news record failed: {type(e).__name__}")
+        return None
+
+
 @app.task(name="tasks.retry_deferred_entry", bind=True, max_retries=0)
 def retry_deferred_entry(self, approval_id: int, gap_retry_attempt: int = 1, price_retry_attempt: int = 1,
                          recheck_attempt: int = 1):
@@ -1933,6 +2007,8 @@ def retry_deferred_entry(self, approval_id: int, gap_retry_attempt: int = 1, pri
 
     ticker = approval.get("ticker", "?")
     _note_deferred_retry_ran(approval_id)
+    if gap_retry_attempt == 1 and price_retry_attempt == 1 and recheck_attempt == 1:
+        _pending_entry_news(approval)   # record only; first retry after each deferral
 
     # Stale decisions get re-analysed instead of executed (2026-10-27,
     # limitations audit finding 13). A Friday-evening approval used to fill at
@@ -5199,6 +5275,17 @@ def _session_move_pct(bars: list[dict], today: str) -> float | None:
     return round((last - prev) / prev * 100, 2) if prev > 0 else None
 
 
+def _cum_move_pct(bars: list[dict], today: str, sessions: int) -> float | None:
+    """Close-to-close move over the last `sessions` sessions ending on the
+    session dated `today` (ET), in percent, or None when today's bar or
+    enough prior closes are missing (record only, audit 2026-12-04 05:23 #5)."""
+    done = [b for b in bars or [] if b.get("close")]
+    if len(done) < sessions + 1 or str(done[-1].get("time"))[:10] != today:
+        return None
+    base, last = float(done[-1 - sessions]["close"]), float(done[-1]["close"])
+    return round((last - base) / base * 100, 2) if base > 0 else None
+
+
 def _exit_frame(stop: dict, bars: list[dict]) -> dict:
     """One held position's exit frame from its position_stops row and its
     cached daily bars (oldest first): the last close, the highest close since
@@ -7185,12 +7272,17 @@ def held_move_shadow(today: str | None = None):
         read["stops"] = False
         log.warning(f"held move shadow: position stops unreadable ({e})")
     no_reading = []
+    runs = {}   # every held name, under the threshold too (record only, 05:23 #5)
     for ticker in sorted(broker | stops):
+        bars = []
         try:
-            move = _session_move_pct(market_data.get_bars(ticker, days=5), today)
+            bars = market_data.get_bars(ticker, days=21)
+            move = _session_move_pct(bars, today)
         except Exception as e:
             log.debug(f"[{ticker}] held move shadow: bars read raised {type(e).__name__}")
             move = None
+        cum5, cum10 = _cum_move_pct(bars, today, 5), _cum_move_pct(bars, today, 10)
+        runs[ticker] = {"move_pct": move, "cum_move_5s_pct": cum5, "cum_move_10s_pct": cum10}
         if move is None:   # get_historical_bars returns [] on error (m543)
             no_reading.append(ticker)
             continue
@@ -7201,11 +7293,23 @@ def held_move_shadow(today: str | None = None):
             db.log_signal(ticker, "HELD_MOVE_SHADOW", 0.0,
                           f"held, moved {move:+.1f}% today; risk_rules.md asks for a review (not triggered)",
                           provenance={"move_pct": move, "session": today, "held_source": source,
+                                      "cum_move_5s_pct": cum5, "cum_move_10s_pct": cum10,
                                       "sources_read": dict(read),
                                       "threshold_pct": HELD_MOVE_SHADOW_PCT,
                                       "rule": "risk_rules.md: review after 5%+ single-session move"})
         except Exception as e:
             log.warning(f"[{ticker}] held move shadow: signal log failed ({e})")
+    # Multi-session runs on every held name, whatever today's move (record
+    # only; activity_feed, not signals). No threshold is applied.
+    if runs:
+        try:
+            db.log_activity("held_run_record", "", "; ".join(
+                f"{t} {v['move_pct']}% / 5s {v['cum_move_5s_pct']}% / 10s {v['cum_move_10s_pct']}%"
+                for t, v in runs.items())[:500], "neutral",
+                extra={"session": today, "names": runs, "sources_read": dict(read),
+                       "env": getattr(db, "TRADING_ENV", None)})
+        except Exception as e:
+            log.warning(f"held move shadow: run record failed ({type(e).__name__})")
     log.info(f"held move shadow: {len(broker | stops)} held names checked, "
              f"{len(no_reading)} with no reading for {today}"
              + (f": {', '.join(no_reading)}" if no_reading else ""))
@@ -8619,6 +8723,26 @@ def cache_live_vix():
     except Exception as e:
         log.warning(f"cache_live_vix failed: {e}")
         return None
+
+
+@app.task(name="tasks.record_macro_print_reaction")
+def record_macro_print_reaction():
+    """Record only (roadmap 04gx): see ingestion/macro_reaction.py. Never raises."""
+    try:
+        from ingestion import macro_reaction
+        macro_reaction.record()
+    except Exception as e:
+        log.warning(f"record_macro_print_reaction failed: {type(e).__name__}")
+
+
+@app.task(name="tasks.record_macro_print_outcome")
+def record_macro_print_outcome(only_if_incomplete=False):
+    """Record only (roadmap 04gw): see ingestion/macro_outcome.py. Never raises."""
+    try:
+        from ingestion import macro_outcome
+        macro_outcome.record(only_if_incomplete=only_if_incomplete)
+    except Exception as e:
+        log.warning(f"record_macro_print_outcome failed: {type(e).__name__}")
 
 
 @app.task(name="tasks.poll_macro", bind=True, max_retries=3)
@@ -10361,6 +10485,19 @@ def review_plan_level_hit(ticker: str, kind: str, level: str, price: float | Non
         return (result or {}).get("action")
     except Exception as e:
         log.error(f"[{ticker}] review_plan_level_hit failed: {e}")
+        return None
+
+
+@app.task(name="tasks.review_red_flag_hit")
+def review_red_flag_hit(ticker: str, cls: str, title: str, day: str | None = None):
+    """A held name had a red-flag headline; review it now
+    (RED_FLAG_REVIEW_ENABLED). See agents.crew.review_red_flag."""
+    try:
+        from agents.crew import review_red_flag
+        result = review_red_flag(ticker, cls, title, day)
+        return (result or {}).get("action")
+    except Exception as e:
+        log.error(f"[{ticker}] review_red_flag_hit failed: {e}")
         return None
 
 

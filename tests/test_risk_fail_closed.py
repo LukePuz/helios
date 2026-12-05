@@ -244,4 +244,4 @@ def test_knowledge_loader_source_untouched():
     """knowledge_loader's source feeds the analyst's prompt_template_full_sha."""
     from agents import analyst
     import hashlib
-    assert hashlib.sha256(analyst._prompt_template_full_text().encode()).hexdigest()[:12] == "c553694b23b4"
+    assert hashlib.sha256(analyst._prompt_template_full_text().encode()).hexdigest()[:12] == "9ff2d21497b2"

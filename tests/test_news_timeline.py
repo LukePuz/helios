@@ -498,7 +498,8 @@ def test_shipped_on_for_event_scan_and_held_reviews():
     node = next(n for n in ast.parse(src).body if isinstance(n, ast.Assign)
                 and getattr(n.targets[0], "id", None) == "NEWS_TIMELINE_PATHS")
     assert ast.literal_eval(node.value) == ("event", "daily_scan", "scheduled_review",
-                                            "earnings_review", "plan_level_review")
+                                            "earnings_review", "plan_level_review",
+                                            "red_flag_review")
     importlib.import_module("agents.news_timeline")
 
 

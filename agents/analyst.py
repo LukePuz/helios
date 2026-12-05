@@ -1845,7 +1845,7 @@ wrote above them:
 }}
 
 Rules:
-- Set pass_to_risk to true ONLY if action is OPEN or ADD AND conviction >= 5 AND upside_downside_ratio >= 2.0. For TRIM or EXIT, conviction is your conviction in the thesis (a low number means it is weakening or broken); the system decides pass_to_risk for low-conviction sells itself
+- For OPEN or ADD, set pass_to_risk to true ONLY if conviction >= 5 AND upside_downside_ratio >= 2.0. For TRIM or EXIT, conviction is your conviction in the thesis (a low number means it is weakening or broken). At conviction 5 or above, set pass_to_risk to true on a TRIM or EXIT when you want the sale made now even though the thesis may still hold: for example the price reached your target, an event ahead carries more risk than the position should hold through, or a red flag (a late filing, an internal-controls problem, a restatement, an auditor change) adds risk the position should not carry; otherwise leave it false. The system decides pass_to_risk for low-conviction sells (conviction 4 or below) itself
 - For Moonshot tickers: conviction >= 7 required to recommend OPEN; never exceed 2% position
 - Score conviction on the evidence alone, regardless of regime — regime-based selectivity is applied downstream by position sizing, not by inflating or suppressing your stated score
 {'- Your stated conviction has a track record above — calibrate against it, not against how confident you feel' if track_record else ''}
@@ -2092,7 +2092,8 @@ def _news_timeline_enqueue(ticker: str, signal_id, trigger, prompt, prompt_at=No
 # Held-review trigger paths whose verdicts also get prior_verdicts_72h (audit
 # 2026-11-26-1053 #1), the same names as crew._HELD_REVIEW_PATHS. A held name
 # in the daily scan (path daily_scan) is not a review and is left out.
-_PRIOR_VERDICTS_REVIEW_PATHS = ("scheduled_review", "earnings_review", "plan_level_review")
+_PRIOR_VERDICTS_REVIEW_PATHS = ("scheduled_review", "earnings_review", "plan_level_review",
+                                "red_flag_review")
 
 
 def _prior_verdicts_due(action, trigger) -> bool:

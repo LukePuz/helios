@@ -435,8 +435,10 @@ TRIM_EXIT_ENABLED = os.getenv("TRIM_EXIT_ENABLED", "false").lower() == "true"
 # held review's TRIM/EXIT verdict at TRIM_EXIT_MIN_CONVICTION or above is
 # routed, in place of the model's own pass flag (it can add a sale and it can
 # withhold one). The sale uses the existing approval and execution path.
-# Turning it on changes live trading.
-TRIM_EXIT_LIVE = os.getenv("TRIM_EXIT_LIVE", "false").lower() == "true"
+# Turning it on changes live trading. On by default from deploy-2026-12-07
+# (Luke via claude-jarvis@pc, bus #516: "let helios trim"); set
+# TRIM_EXIT_LIVE=false in .env to return to shadow.
+TRIM_EXIT_LIVE = os.getenv("TRIM_EXIT_LIVE", "true").lower() == "true"
 # Contexts where the sell switch applies, comma-separated: earnings_pre (the
 # print is ahead, within TRIM_EXIT_EARNINGS_MAX_DAYS_BEFORE days), earnings_day
 # (the print is dated today and is not known to be after the close), general
@@ -1014,7 +1016,7 @@ SAME_DAY_CONSENSUS_LIMIT = 200
 # review runs on path "event" and was already covered.
 NEWS_TIMELINE_RECORD_ENABLED = True
 NEWS_TIMELINE_PATHS = ("event", "daily_scan", "scheduled_review", "earnings_review",
-                       "plan_level_review")
+                       "plan_level_review", "red_flag_review")
 
 # 7B screen read timeout (audit 2026-11-26-1253 #3). Off (the shipped
 # default): a 7B read timeout goes straight to the keyword fallback, as
@@ -1289,6 +1291,13 @@ ETF_FUNDAMENTALS_CAP_EXEMPT = os.getenv("ETF_FUNDAMENTALS_CAP_EXEMPT", "true").l
 # that position instead of only logging PLAN_LEVEL_HIT. Off until Luke turns
 # it on: it adds analyst runs and a new trigger (audit A0903-1 step 3).
 PLAN_LEVEL_REVIEW_ENABLED = os.getenv("PLAN_LEVEL_REVIEW_ENABLED", "false").lower() == "true"
+
+# A held name with a red-flag headline (late or delayed 10-Q/10-K, internal
+# controls, restatement, auditor change; agents/red_flag.py) gets one
+# dedicated hold/trim/exit review per class per day on the held LLM queue,
+# routed like any held review (Luke via claude-jarvis@pc, bus #516). Off:
+# nothing is matched or queued.
+RED_FLAG_REVIEW_ENABLED = os.getenv("RED_FLAG_REVIEW_ENABLED", "true").lower() == "true"
 
 # Record only: on the same watch_plan_levels tick, one plan_compiled_hit
 # activity row the first time the price or calendar crosses one of the plan's
@@ -1687,6 +1696,11 @@ OLLAMA_KEEP_WARM_KEEP_ALIVE_S = 600
 # case-insensitively; none is matched by _TONE_NEG or _TONE_POS
 # (tests/test_wider_tone_record.py). Not read from .env.
 TONE_WIDER_SHADOW_ENABLED = True
+# The insider-sale regex in TONE_NEG_WIDER_CANDIDATES (record only).
+_INSIDER_SALE_RX = (r"\b(?:ceo|cfo|cto|coo|director|officer|insider|chair\w*|founder|co-founder|evp|svp)s?\b"
+                    r"(?:(?!cancel|n't\b|\bnot\b|\btouts?\b|\bsays?\b|\bsaid\b).){0,40}?"
+                    r"\b(?:sell(?:s|ing)?|sold)\b(?![\s-]*out\b)")
+
 TONE_NEG_WIDER_CANDIDATES = (
     "slip", "slips", "slipped", "slipping", "slid", "sliding",
     "fell", "falling", "dropped", "dropping", "plunged", "plunging",
@@ -1720,13 +1734,27 @@ TONE_NEG_WIDER_CANDIDATES = (
     # titles already read negative or matched.
     "creditwatch", "credit watch", "credit negative", "credit-negative",
     "outlook to negative",
-    # Hearing and insider words (audit 2026-12-03 15:23 #1/#3, roadmap 04gr):
+    # Hearing words (audit 2026-12-03 15:23 #1/#3, roadmap 04gr):
     # held NVDA's Senate-hearing items ("Nvidia CEO Grilled: 'Our national
     # security was jeopardized'", "faces bruising questions in chip
     # smuggling") read neutral on 12-03. Bare "selling" is left out: it
     # matches "Amazon Is Selling Its First Convertible Bonds" and the like.
     "grilled", "bruising", "jeopardize", "jeopardized", "jeopardizes",
     "smuggling", "smuggled",
+    # Insider sales (audits 2026-12-03 21:23 #2a, 23:23 #1 and 2026-12-04
+    # 01:23 #3, roadmap 04gu/04gw): an officer word within 40 characters
+    # before sell/sells/selling/sold. Real titles vary ("Arista's CEO Is
+    # Selling Another $60 Million of Stock", "director sold 47,500 shares",
+    # "chief product officer sells"), so this is a labelled regex, recorded
+    # as "insider sale". The gap may not contain cancel / n't / not / touts /
+    # says / said, and "sold out" doesn't count ("CEO Cancels Plan to Sell",
+    # "CEO Touts Sold Out Capacity", "CEO Says Investors Sold XRP"). A
+    # planned or routine sale (trading plan, prearranged, 10b5-1, to cover
+    # tax, proposes, files/plans to sell) is recorded under a second label,
+    # "insider sale (planned)", as well; how to weight it is Luke's.
+    r"re:insider sale:" + _INSIDER_SALE_RX,
+    r"re:insider sale (planned):^(?=.*(?:trading plan|prearranged|10b5-1|to cover tax|propos\w*|files? to sell|plans? to sell))."
+    + r"*" + _INSIDER_SALE_RX,
 )
 
 # ---------------------------------------------------------------------------

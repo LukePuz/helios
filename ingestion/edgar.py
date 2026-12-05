@@ -634,6 +634,55 @@ def _note_aged_out(ticker: str, data: dict, tz) -> None:
         log.debug(f"EDGAR: aged-out count failed for {ticker}: {e}")
 
 
+# Form 12b-25 notices of a late periodic filing. Not in FILING_FORMS: the
+# prefix match never caught them ("NT 10-Q" doesn't start with "10-Q").
+LATE_FILING_FORMS = ("NT 10-Q", "NT 10-K")
+_LATE_FILING_KEY = "helios:late_filing_notice:{accession}"
+
+
+def _late_filing_notices(ticker: str, data: dict, tz=None, write=None, seen=None) -> list:
+    """Record only (audit 2026-12-04 11:23 #1, roadmap 04hb): NT 10-Q / NT
+    10-K filings accepted within _MAX_AGE_HOURS, one activity_feed row each
+    (stage late_filing_notice: form, accession, accepted_at, held), once
+    per accession (a Redis key, 30 days). Not routed to the screener or the
+    analyst; whether they should be is Luke's (04hb b/c). Never raises."""
+    out = []
+    try:
+        rows = _parse_submissions(data, wanted=LATE_FILING_FORMS, tz=tz)
+        if not rows:
+            return out
+        if seen is None:
+            def seen(accession):
+                import stop_lock
+                return not stop_lock._redis().set(_LATE_FILING_KEY.format(accession=accession), "1",
+                                                  nx=True, ex=30 * 86400)
+        if write is None:
+            import db
+            write = db.log_activity
+        for r in rows:
+            try:
+                if seen(r["accession"]):
+                    continue
+            except Exception:
+                pass            # Redis down: record anyway (a repeat row beats a missed notice)
+            held = None
+            try:
+                import db
+                held = db.get_position_stop(ticker) is not None
+            except Exception:
+                pass
+            rec = {"form": r["actual_form"], "accession": r["accession"],
+                   "accepted_at": r["accepted_at"].isoformat() if r["accepted_at"] else None,
+                   "held": held}
+            write("late_filing_notice", ticker, f"{r['actual_form']} filed ({'held' if held else 'not held'})",
+                  "negative", extra=rec)
+            log.info(f"[{ticker}] late filing notice: {r['actual_form']} {r['accession']} (record only)")
+            out.append(rec)
+    except Exception as e:
+        log.debug(f"EDGAR: late filing notice record failed for {ticker}: {type(e).__name__}")
+    return out
+
+
 def _get_recent_filings(ticker: str, cik: str) -> list[dict] | None:
     """New filings for a ticker, every form in FILING_FORMS, from one
     submissions request. None when the request failed, so the pass can tell
@@ -643,6 +692,7 @@ def _get_recent_filings(ticker: str, cik: str) -> list[dict] | None:
         return None
     data, tz = fetched
     _note_aged_out(ticker, data, tz)
+    _late_filing_notices(ticker, data, tz)     # record only (04hb)
     filings = []
     for row in _parse_submissions(data, tz=tz):
         filing_id = _seen_key(row["accession"])

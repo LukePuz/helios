@@ -1671,7 +1671,7 @@ _VERDICT_COPY_KEY = "route_exit"
 
 # Signal types crew.py logs for routing decisions, not analyst verdicts.
 _NON_ANALYST_SIGNALS = ("SCREENED_OUT", "CATALYST_BLOCKED", "COOLDOWN_SKIPPED", "SELL_NO_POSITION",
-                        "SELL_POSITION_UNREADABLE", "ROUTE_GUARD_UNREADABLE",
+                        "SELL_POSITION_UNREADABLE", "ROUTE_GUARD_UNREADABLE", "SELL_GUARD_SKIPPED",
                         "EARNINGS_BLOCKED", "ROUTE_APPROVAL_PENDING", "ROUTE_NO_PRICE",
                         "ROUTE_ZERO_SHARES", "ROUTE_CONCENTRATION_ZERO", "ROUTE_NO_BROKER", "NO_VERDICT",
                         # Written at 0.0: read as a verdict it made a healthy

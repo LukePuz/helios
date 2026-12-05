@@ -74,7 +74,7 @@ sys.path.insert(0, ROOT)
 NY = ZoneInfo("America/New_York")
 REQUIRED_PORT = "6543"
 SESSIONS = 5
-BATCH_LOAD_DEFAULT = "2026-12-03 05:00"    # deploy-2026-12-03 load (fca7bb1, the 1130-1136 stack)
+BATCH_LOAD_DEFAULT = "2026-11-23"          # batch-1124 load day (Mon evening restart)
 STATEMENT_TIMEOUT_MS = 15000
 
 # Row sources. Each is (table, condition); the table fixes the time column
@@ -340,7 +340,8 @@ STAGES = (
      "switch": "NEWS_TIMELINE_RECORD_ENABLED", "expect_rows": "conditional",
      "trigger": (_SIG, "decision ? 'model_output' "
                        "AND provenance->'trigger'->>'path' IN ('event', 'daily_scan', "
-                       "'scheduled_review', 'earnings_review', 'plan_level_review')"),
+                       "'scheduled_review', 'earnings_review', 'plan_level_review', "
+                       "'red_flag_review')"),
      "sources": (_stage("news_timeline"),)},
     # On the plan observation (signals provenance.plan) of a verdict that
     # writes a NEW_PLAN or SEEDED plan; the trigger is those verdicts.

@@ -95,3 +95,21 @@ def test_retry_dedupes_against_the_poll():
          patch("ingestion.news.time.sleep"):
         news._retry_rate_limited({}, keys, items)
     assert items == []
+
+
+def test_retry_fetches_are_booked_apart_and_take_no_part_in_outage(caplog):
+    with patch("ingestion.news._track_feed_outage") as outage:
+        out, get = _poll([_429(), _429(), _429(), _429()], True, caplog)
+    st = news._FEED_STATS
+    assert st["google_news"]["tickers"] == 2 and st["google_news"]["failed"] == 2
+    assert st["google_news_retry"]["tickers"] == 2 and st["google_news_retry"]["failed"] == 2
+    assert [c.args[0] for c in outage.call_args_list] == ["google_news"]
+    assert "News feed google_news_retry failed for all" not in caplog.text
+    assert "google_news_retry tickers 2" in caplog.text
+    assert news._RETRY_PASS is False
+
+
+def test_off_books_nothing_under_retry(caplog):
+    _poll([_ok("Arista Networks wins a cloud order"), _429()], False, caplog)
+    assert "google_news_retry" not in news._FEED_STATS
+    assert news._FEED_STATS["google_news"]["tickers"] == 2

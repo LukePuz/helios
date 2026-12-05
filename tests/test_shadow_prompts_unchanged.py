@@ -15,15 +15,15 @@ def _sha(s: str) -> str:
 
 
 def test_analyst_prompt_template_unchanged():
-    assert _sha(analyst._prompt_template_full_text())[:12] == "c553694b23b4"
-    assert analyst._template_shas()["prompt_template_sha"] == "6b93fe2037b7"
+    assert _sha(analyst._prompt_template_full_text())[:12] == "9ff2d21497b2"
+    assert analyst._template_shas()["prompt_template_sha"] == "20741dbf0d97"
 
 
 def test_analyst_rendered_prompt_unchanged():
     with patch.object(analyst, "_build_track_record_text", return_value="TRACK RECORD"):
         p = analyst._build_prompt(_CAND, "Current Price: $100.00\nBRIEF", "THESIS",
                                   {"regime": "Neutral", "score": 50}, "PHILO")
-    assert _sha(p) == "fe15dc437b317cf83064a1b5cc89ea7bd375812430d206800a2b8fb6a3215f34"
+    assert _sha(p) == "afaea214e8889a441571664394097763fdcb42fe2dffcba5dfa3c21a9a27397d"
 
 
 def test_screener_prompt_template_unchanged():

@@ -714,15 +714,24 @@ _WIDER_TONE_CACHE: dict = {}
 
 
 def _wider_tone_pattern(words) -> tuple:
-    """(compiled whole-word pattern, 12-hex sha) of the candidate list, cached
-    per list. A space in a phrase matches any whitespace."""
+    """(compiled whole-word pattern, 12-hex sha, labelled regexes) of the
+    candidate list, cached per list. A space in a phrase matches any
+    whitespace. An entry "re:<label>:<regex>" is a case-insensitive regex
+    recorded under <label> when it matches (insider-sale wording varies too
+    much for fixed phrases)."""
     words = tuple(str(w) for w in (words or ()))
     if words not in _WIDER_TONE_CACHE:
         import hashlib
-        alts = [re.escape(w).replace(r"\ ", r"\s+") for w in words if w.strip()]
+        plain = [w for w in words if w.strip() and not w.startswith("re:")]
+        regexes = []
+        for w in words:
+            if w.startswith("re:"):
+                label, _, rx = w[3:].partition(":")
+                regexes.append((label, re.compile(rx, re.I)))
+        alts = [re.escape(w).replace(r"\ ", r"\s+") for w in plain]
         pat = re.compile(r"\b(" + "|".join(alts) + r")\b", re.I) if alts else None
         sha = hashlib.sha256(json.dumps(list(words)).encode()).hexdigest()[:12]
-        _WIDER_TONE_CACHE[words] = (pat, sha)
+        _WIDER_TONE_CACHE[words] = (pat, sha, tuple(regexes))
     return _WIDER_TONE_CACHE[words]
 
 
@@ -754,13 +763,16 @@ def _wider_tone_record(result: dict, ticker: str, source: str, title: str,
             return None
         if not held or result.get("relevant"):
             return None
-        pat, sha = _wider_tone_pattern(getattr(config, "TONE_NEG_WIDER_CANDIDATES", ()))
+        pat, sha, regexes = _wider_tone_pattern(getattr(config, "TONE_NEG_WIDER_CANDIDATES", ()))
         tone = title_tone(title)
         matched = []
         for m in (pat.finditer(title or "") if pat else ()):
             w = re.sub(r"\s+", " ", m.group(1).lower())
             if w not in matched:
                 matched.append(w)
+        for label, rx in regexes:
+            if label not in matched and rx.search(title or ""):
+                matched.append(label)
         pos = bool(_TONE_POS.search(title or ""))
         neg = bool(_TONE_NEG.search(title or "")) or bool(matched)
         wider = "mixed" if pos and neg else "pos" if pos else "neg" if neg else "neutral"
@@ -773,10 +785,23 @@ def _wider_tone_record(result: dict, ticker: str, source: str, title: str,
                 cooldown = bool(stop_lock._redis().exists(f"helios:held_override:{ticker}:headline"))
             except Exception:
                 cooldown = None
+        # Insider sales: does the title name this ticker's company? Another
+        # company's sale filed under the held name ("Anthropic ... CEO sells"
+        # under NVDA) is kept but marked (audit 2026-12-04 03:23 #3). None
+        # without an insider match or when it can't be told.
+        subject = None
+        if any(m.startswith("insider sale") for m in matched):
+            try:
+                from ingestion.news import mentions_company
+                from knowledge_loader import load_watchlist
+                company = (load_watchlist().get(ticker) or {}).get("company", "")
+                subject = bool(mentions_company(ticker, company, title or ""))
+            except Exception:
+                subject = None
         return {"version": WIDER_TONE_VERSION, "title_tone": tone, "matched": matched,
                 "wider_tone": wider, "would_override_wider_tone": would,
                 "cooldown_active": cooldown, "override_skipped": result.get("override_skipped"),
-                "source": source, "candidates_sha": sha}
+                "source": source, "candidates_sha": sha, "insider_subject_match": subject}
     except Exception as e:
         log.debug(f"[{ticker}] wider tone record failed: {e}")
         return {"error": type(e).__name__}
@@ -1178,6 +1203,13 @@ def screen(event: dict) -> dict:
     _held_negative_override(result, ticker, source, title, held)
     held_negative_shadow = _would_pass_held_negative(result, event, source, title, held)
     wider_tone_shadow = _wider_tone_record(result, ticker, source, title, held)   # record only
+    # Held name + red-flag title (late filing, internal controls, restatement,
+    # auditor change): one hold/trim/exit review per class per day
+    # (agents/red_flag.py). None unless held and matched.
+    from agents import red_flag
+    red_flag_rec = red_flag.maybe_queue(
+        ticker, title, held,
+        names_ticker=_title_names_ticker(ticker, title) if held and red_flag.classes(title) else None)
     _log_would_bypass_post_print(result, event, ticker, source, title, held)   # log-only
     # Log-only: would a deterministic opinion-headline check have dropped
     # what the screener passed? Changes nothing in result.
@@ -1229,6 +1261,7 @@ def screen(event: dict) -> dict:
             # tone words added (config.TONE_NEG_WIDER_CANDIDATES)? None
             # unless held and still screened out.
             "would_override_wider_tone": wider_tone_shadow,
+            "red_flag": red_flag_rec,
             "opinion_shadow": opinion_shadow,
             "catalyst_shadow": catalyst_shadow,
             # How much of the event text the 7B saw (audit 2026-11-05-0725 #10;

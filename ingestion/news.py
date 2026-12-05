@@ -197,6 +197,12 @@ _FEED_STATS: dict[str, dict] = {}
 # Tickers whose Google News fetch got HTTP 429 this poll, in poll order
 # (config.NEWS_429_RETRY_ENABLED, roadmap 04gq).
 _RATE_LIMITED: list[str] = []
+# True while _retry_rate_limited runs: _note_feed books its fetches under
+# "google_news_retry", so the poll's google_news counts stay one fetch per
+# ticker. The retry feed takes no part in the outage WARNING, the outage
+# alert or source_health (only first-pass fetches decide those).
+_RETRY_PASS = False
+_RETRY_FEED = "google_news_retry"
 
 
 def _is_429(error) -> bool:
@@ -207,6 +213,8 @@ def _is_429(error) -> bool:
 
 
 def _note_feed(feed: str, ticker: str, raw: int = 0, returned: int = 0, error=None) -> None:
+    if _RETRY_PASS and feed == "google_news":
+        feed = _RETRY_FEED
     st = _FEED_STATS.setdefault(feed, {"tickers": 0, "raw": 0, "returned": 0,
                                        "failed": 0, "first_error": None, "by_type": {}})
     st["tickers"] += 1
@@ -292,6 +300,8 @@ def _log_feed_stats() -> None:
                  for f, st in sorted(_FEED_STATS.items())]
         log.info(f"News feeds this poll (log-only): {'; '.join(parts)}{_poll_timing()}")
         for f, st in sorted(_FEED_STATS.items()):
+            if f == _RETRY_FEED:
+                continue
             down = False
             if st["tickers"] and st["failed"] == st["tickers"]:
                 down = True
@@ -485,7 +495,9 @@ def _google_news_rss(ticker: str, company: str = "") -> list[dict]:
 def _retry_rate_limited(companies: dict, batch_keys: set, all_items: list) -> None:
     """Log this poll's 429'd Google tickers; with config.NEWS_429_RETRY_ENABLED
     on, fetch each once more after a short wait and add its items to the
-    poll through the same batch dedupe. Never raises."""
+    poll through the same batch dedupe. Retry fetches are booked under
+    google_news_retry (_RETRY_PASS). Never raises."""
+    global _RETRY_PASS
     try:
         limited = list(dict.fromkeys(_RATE_LIMITED))
         if not limited:
@@ -499,9 +511,10 @@ def _retry_rate_limited(companies: dict, batch_keys: set, all_items: list) -> No
         time.sleep(float(getattr(config, "NEWS_429_RETRY_WAIT_S", 5.0)))
         gap = float(getattr(config, "NEWS_429_RETRY_GAP_S", 1.0))
         recovered, still, items = [], [], 0
+        _RETRY_PASS = True
         for ticker in limited:
             before = len(_RATE_LIMITED)
-            fetched = _timed_fetch("google_news", ticker, _google_news_rss, ticker,
+            fetched = _timed_fetch(_RETRY_FEED, ticker, _google_news_rss, ticker,
                                    companies.get(ticker, ""))
             (still if len(_RATE_LIMITED) > before else recovered).append(ticker)
             for it in fetched:
@@ -516,6 +529,8 @@ def _retry_rate_limited(companies: dict, batch_keys: set, all_items: list) -> No
                  f"{len(recovered)} recovered ({items} new item(s)), {len(still)} still 429: {still}")
     except Exception as e:
         log.warning(f"News Google 429 retry failed: {e}")
+    finally:
+        _RETRY_PASS = False
 
 
 def poll_once() -> list[dict]:

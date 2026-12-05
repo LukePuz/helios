@@ -369,6 +369,73 @@ def _reseed_record(ticker: str, plan: dict, stop: dict | None, held: bool, now) 
                 "reseed": {"status": f"error:{type(e).__name__}"}}
 
 
+def _breach_context_record(ticker: str, price, stop: dict | None, held: bool, now) -> dict:
+    """Record only (config PLAN_BREACH_CONTEXT_RECORD_ENABLED; off or not
+    held: {}), on a held name's relation row: whether the price is at or
+    below the invalidation of the ticker's newest plan closed by a breach
+    while this position was open (audit 2026-12-05-1123 #2). A breach closes
+    the plan and the next verdict is judged against a lower one, so
+    plan_required alone reads "none" below a line that already broke. One
+    read (db.last_closed_plan, close_reason = the breach, capped at 500 ms).
+    Changes nothing. Never raises.
+
+    below_breached_level: True / False; None when there is no such breach in
+    this position, the position's opened_at is unknown, or the read failed.
+    breached_level_gap_pct: price over that invalidation, less 1, in percent.
+    breach_context: status ("ok", "no_breach", "breach_before_position",
+    "no_opened_at", "no_price", "error:<class>"), breached_plan_id,
+    breach_at, hours_since_breach, read_ms."""
+    try:
+        import time
+        import config
+        import db
+        if not held or not getattr(config, "PLAN_BREACH_CONTEXT_RECORD_ENABLED", False):
+            return {}
+        rec = {"status": "ok", "breached_plan_id": None, "breach_at": None,
+               "hours_since_breach": None, "read_ms": None}
+        out = {"below_breached_level": None, "breached_level_gap_pct": None, "breach_context": rec}
+        t0 = time.monotonic()
+        try:
+            prev = db.last_closed_plan(ticker, timeout_ms=_RESEED_READ_TIMEOUT_MS,
+                                       close_reason=_BREACH_REASON)
+        except Exception as e:
+            rec.update(status=f"error:{type(e).__name__}",
+                       read_ms=round((time.monotonic() - t0) * 1000, 1))
+            return out
+        rec["read_ms"] = round((time.monotonic() - t0) * 1000, 1)
+        if prev is None or prev.get("closed_at") is None:
+            rec["status"] = "no_breach"
+            return out
+        breach = prev["closed_at"]
+        rec.update(breached_plan_id=prev.get("id"), breach_at=_iso(breach),
+                   hours_since_breach=round((now - breach).total_seconds() / 3600, 2))
+        opened = (stop or {}).get("opened_at")
+        if opened is None:
+            rec["status"] = "no_opened_at"
+            return out
+        if breach < opened:
+            rec["status"] = "breach_before_position"
+            return out
+        inv, px = _num(prev.get("invalidation_price")), _num(price)
+        if not inv or inv <= 0 or px is None:
+            rec["status"] = "no_price"
+            return out
+        out["below_breached_level"] = px <= inv
+        out["breached_level_gap_pct"] = round((px / inv - 1) * 100, 2)
+        return out
+    except Exception as e:
+        log.debug(f"[{ticker}] breach context record failed: {e}")
+        return {"below_breached_level": None, "breached_level_gap_pct": None,
+                "breach_context": {"status": f"error:{type(e).__name__}"}}
+
+
+# "plan expired: review" has no entry: observe() closes an expired plan before
+# classify runs, so that reason never reaches a live relation (audit
+# 2026-12-05-1123 #2). "target reached" means a trim only on a held name.
+_PLAN_REQUIRED = {"price at or below invalidation": "exit_review",
+                  "target reached": "trim_review"}
+
+
 def classify(plan: dict, action: str, new: dict | None, price: float | None,
              today: date, held: bool) -> dict:
     """Relation of one verdict to an active plan. `new` is the plan this
@@ -377,7 +444,12 @@ def classify(plan: dict, action: str, new: dict | None, price: float | None,
     relation; a failure there drops them, never the relation."""
     says, why = plan_says(plan, price, today, held)
     out = {"plan_id": plan["id"], "plan_says": says, "plan_why": why,
-           "verdict_dir": _DIRECTION.get(action, _HOLD)}
+           "verdict_dir": _DIRECTION.get(action, _HOLD),
+           # Record only (audit 2026-12-05-0923 #2): whether the plan called
+           # for an action at all, so FOLLOW inside the band (the default)
+           # can be told from following a required exit, trim or review.
+           "plan_required": ("none" if why == "target reached" and not held
+                             else _PLAN_REQUIRED.get(why, "none"))}
     if action in ("OPEN", "ADD"):
         try:   # log-only: a surprise here must not cost the observation
             out.update(_add_plan_record(plan, action, says, price))
@@ -405,6 +477,12 @@ def classify(plan: dict, action: str, new: dict | None, price: float | None,
              or (says == _BUY and out["verdict_dir"] == _HOLD)   # waiting is allowed
              or (says == _HOLD and out["verdict_dir"] == _BUY and held))  # adding within plan
     out["relation"] = "FOLLOW" if agree else "DIVERGE"
+    if agree:   # record only: which rule made it FOLLOW
+        d = out["verdict_dir"]
+        out["follow_basis"] = ("default_hold" if d == says == _HOLD
+                               else "exact" if d == says
+                               else "wait_allowed" if says == _BUY
+                               else "add_within")
     return out
 
 
@@ -941,10 +1019,18 @@ def _observe(ticker: str, parsed: dict, action: str, conviction: int, brief: str
                 # every seed field, so invalidation_price stays the stop and
                 # source held_seed. The record below reads the seed itself.
                 lv_seen = {}
+                # Record only (audit 2026-12-05-0723 #5, R50): the seed takes
+                # the stop as its invalidation with no check, so it can be
+                # born at or below it (NVDA plans 6 and 7 on 11-05) and close
+                # as INVALIDATE on its next verdict. None without a usable stop.
+                try:
+                    born_breached = float(price) <= float(stop["stop_price"])
+                except (TypeError, ValueError, KeyError):
+                    born_breached = None
                 return {"relation": "SEEDED",
                         "plan_id": db.insert_plan(_with_levels(seed, parsed, price, ticker, today,
                                                                seen=lv_seen, now=now)),
-                        "price": price,
+                        "price": price, "seed_born_breached": born_breached,
                         "held": held, "plan_live": True, **held_info,
                         **_horizon_record(seed, today), **_reseed_record(ticker, seed, stop, held, now),
                         **{k: lv_seen[k] for k in _LADDER_SNAPSHOT_KEYS if k in lv_seen}}
@@ -962,7 +1048,7 @@ def _observe(ticker: str, parsed: dict, action: str, conviction: int, brief: str
         # not a live plan: WATCH/HOLD on it reads as FOLLOW (audit A0100-4).
         # Count FOLLOW/DIVERGE on plan_live rows only.
         out.update(held=held, plan_source=plan.get("source"), plan_live=held, **held_info,
-                   **close_check)
+                   **close_check, **_breach_context_record(ticker, price, stop, held, now))
         out["plan_age_days"] = ((today - plan["created_at"].astimezone(et).date()).days
                                 if plan.get("created_at") else None)
         # The plan's invalidation beside the stop record (audit 11-06 03:34

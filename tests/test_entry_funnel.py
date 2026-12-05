@@ -136,7 +136,7 @@ def test_readout_has_counts_and_percentages_only():
     assert "| all | 8 (7/1) | 5 | 4 | 2 | 3 | 38% | 1 | 2 | 1 |" in text
     assert "| entry_gate:trend | 2 | 0 | 0 | 0 | 0 | 2 | 25% |" in text
     assert "| retry:stopout | 1 | 1 | 0 | 0 | 0 | 2 | 25% |" in text
-    assert "| add_loser would_block | 1 | 0 | 1 | 0 | 0 | 2 |" in text
+    assert "| add_loser would_block (at approval) | 1 | 0 | 1 | 0 | 0 | 2 |" in text
     assert "| STOPOUT_REENTRY_SHADOW rows | 1 | 0 | 0 | 0 | 0 | 1 |" in text
     assert "$" not in text
 
@@ -206,3 +206,20 @@ def test_reads_only():
     assert "SET TRANSACTION READ ONLY" in fetch and "statement_timeout" in fetch
     assert "conn.rollback()" in fetch
     assert fetch.count("trading_env = %s") == 4        # signals x2, approvals, orders
+
+
+def test_add_to_loser_rule_on_adds_stopped_in_routing():
+    """An ADD that broke the add-to-loser rule and died at ROUTE_ZERO_SHARES
+    never reaches an approval; it is counted on its own row (audit 05:23 #15)."""
+    routes = [_route(MON, "ROUTE_ZERO_SHARES", "ADD", add_to_loser={"breaks_rule": True}),
+              _route(MON, "ROUTE_ZERO_SHARES", "ADD", add_to_loser={"breaks_rule": False}),
+              _route(TUE, "ROUTE_MICRO_NAME_CAP", "ADD", add_to_loser={"breaks_rule": True}),
+              _route(TUE, "ROUTE_ZERO_SHARES", "ADD", add_to_loser=None),
+              _route(WED, "VOTE_SHADOW", "ADD", add_to_loser={"breaks_rule": True})]
+    f = ef.build_funnel(SESSIONS, [], routes, [], [], [])
+    assert f[MON]["add_loser_rule_routed_out"] == 1
+    assert f[TUE]["add_loser_rule_routed_out"] == 1
+    assert f[WED]["add_loser_rule_routed_out"] == 0                      # shadow kinds are not stops
+    assert f[MON]["add_loser_would_block"] == 0
+    text = ef.readout(f, SESSIONS, "live", "abc1234")
+    assert "| add_to_loser rule broken, ADD stopped in routing | 1 | 1 | 0 | 0 | 0 | 2 |" in text

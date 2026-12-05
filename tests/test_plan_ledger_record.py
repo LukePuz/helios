@@ -159,7 +159,10 @@ def test_reseed_is_read_only_on_new_plans():
          patch("db.last_closed_plan") as read:
         r = plans.observe("ANET", PARSED, "HOLD", 6, "Current Price: $540.00", now=NOW)
     assert r["relation"] == "FOLLOW" and "reseed" not in r
-    read.assert_not_called()
+    # The only read on a relation row is the breach-context one (filtered to
+    # breach closes, plans._breach_context_record), never the reseed read.
+    assert all(c.kwargs.get("close_reason") == "price at or below invalidation"
+               for c in read.call_args_list)
 
 
 def test_reseed_record_never_raises():

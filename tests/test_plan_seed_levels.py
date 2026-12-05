@@ -269,3 +269,23 @@ def test_nothing_reads_the_derived_keys():
         if "brief_price_stale_derived" in s or "brief_price_session_open" in s:
             hits.append(p.relative_to(root).as_posix())
     assert hits == ["agents/crew.py"]
+
+
+# --- seed_born_breached (audit 2026-12-05-0723 #5, R50), record only ---------------
+
+def test_a_seed_above_its_stop_is_not_born_breached():
+    rec, row = _seed()
+    assert rec["relation"] == "SEEDED" and rec["seed_born_breached"] is False
+    assert row["invalidation_price"] == STOP["stop_price"]
+
+
+def test_a_seed_at_or_below_its_stop_is_born_breached_and_still_seeded():
+    for stop_price in (540.0, 560.0):
+        rec, row = _seed(stop={**STOP, "stop_price": stop_price})
+        assert rec["relation"] == "SEEDED" and rec["seed_born_breached"] is True
+        assert row["invalidation_price"] == stop_price       # the seed is unchanged
+
+
+def test_an_unusable_stop_price_records_none():
+    rec, _ = _seed(stop={**STOP, "stop_price": None})
+    assert rec["relation"] == "SEEDED" and rec["seed_born_breached"] is None

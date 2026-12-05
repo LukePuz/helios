@@ -207,6 +207,13 @@ def _drain_on_child_exit(**_):
     except Exception as e:
         log.debug(f"activity drain at child exit failed: {e}")
     try:
+        import sys
+        cl = sys.modules.get("agents.commit_log")
+        if cl is not None:
+            cl.drain_now()
+    except Exception as e:
+        log.debug(f"commit log drain at child exit failed: {e}")
+    try:
         import ibkr
         ibkr.drain_commission_queue()
     except Exception as e:
@@ -2025,6 +2032,16 @@ def retry_deferred_entry(self, approval_id: int, gap_retry_attempt: int = 1, pri
             log.info(f"retry_deferred_entry: [{ticker}] approval #{approval_id} already expired "
                      f"or claimed — no re-analysis")
             return
+        try:
+            ac = _deferred_age_class(approval.get("timestamp"))
+            db.log_activity("stale_entry_age", ticker,
+                            f"deferred {approval.get('action', 'BUY')} #{approval_id} expired at "
+                            f"{age_h:.0f}h: {ac.get('age_class', 'unknown')}", "neutral",
+                            {"approval_id": approval_id, "age_h": round(age_h, 2),
+                             "max_age_h": DEFERRED_ENTRY_MAX_AGE_HOURS,
+                             "expire_only": bool(STALE_ENTRY_EXPIRE_ONLY), **ac})
+        except Exception:
+            pass
         if STALE_ENTRY_EXPIRE_ONLY:
             log.info(f"retry_deferred_entry: [{ticker}] approval #{approval_id} is {age_h:.0f}h old "
                      f"(> {DEFERRED_ENTRY_MAX_AGE_HOURS}h) — expired, no re-analysis")
@@ -2314,6 +2331,56 @@ def _approval_age_hours(approval: dict) -> float | None:
         ts = ts.replace(tzinfo=timezone.utc)
     return (datetime.now(timezone.utc) - ts).total_seconds() / 3600
 
+
+
+def _deferred_age_class(approved_at, now=None) -> dict:
+    """Record-only (roadmap 04hg #2): where a deferred entry's age came from,
+    for the stale_entry_age row written when the age rule expires it.
+    approved_session is market_data.market_session at approval; opens_passed
+    counts regular-session opens strictly after approval and at or before
+    now; non_trading_days counts weekend and holiday dates strictly between
+    the two New York dates. age_class, first match: multi_session (2+ opens
+    passed), weekend_holiday (a non-trading date in between), overnight
+    (approved after the close or before the open, one open passed),
+    prior_session (approved in a session, one open passed), same_session (no
+    open passed). Nothing reads it. Never raises; {} on bad input."""
+    from datetime import datetime, timedelta, timezone
+    try:
+        import market_data
+        from zoneinfo import ZoneInfo
+        if not isinstance(approved_at, datetime):
+            return {}
+        if approved_at.tzinfo is None:
+            approved_at = approved_at.replace(tzinfo=timezone.utc)
+        now = now or datetime.now(timezone.utc)
+        et = ZoneInfo("America/New_York")
+        opens, t = 0, approved_at
+        for _ in range(30):
+            nxt = market_data.next_market_open(t + timedelta(seconds=1))
+            if nxt > now:
+                break
+            opens, t = opens + 1, nxt
+        d0, d1 = approved_at.astimezone(et).date(), now.astimezone(et).date()
+        closed, d = 0, d0 + timedelta(days=1)
+        while d < d1 and closed < 30:
+            if market_data._session(d) is None:
+                closed += 1
+            d += timedelta(days=1)
+        sess = market_data.market_session(approved_at)
+        if opens >= 2:
+            cls = "multi_session"
+        elif closed:
+            cls = "weekend_holiday"
+        elif opens == 1:
+            cls = "prior_session" if sess == "rth" else "overnight"
+        else:
+            cls = "same_session"
+        return {"age_class": cls, "approved_session": sess,
+                "approved_weekday": approved_at.astimezone(et).strftime("%a"),
+                "opens_passed": opens, "non_trading_days": closed,
+                "now_session": market_data.market_session(now)}
+    except Exception:
+        return {}
 
 _DONE_UNFILLED = {"Cancelled", "ApiCancelled", "Inactive"}
 

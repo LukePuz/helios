@@ -52,6 +52,21 @@ def _switch_off(monkeypatch, config, name, value):
         monkeypatch.setattr(config, name, value)
 
 
+_SESSION_COMMIT_LOG_DIR = os.path.join(tempfile.mkdtemp(prefix="helios-test-commitlog-"), "commitlog")
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _commit_log_dir_session_temp():
+    """config.HASH_COMMIT_LOG_DIR defaults to ~/helios-private/commitlog, the
+    real private store. Set once for the session and never undone (both
+    modes), so the commit log's writer thread lands on a temp dir even after a
+    test's own monkeypatch of the dir is undone; a test that patches it gets
+    this value back, not the real path."""
+    import config
+    config.HASH_COMMIT_LOG_DIR = _SESSION_COMMIT_LOG_DIR
+    yield
+
+
 def pytest_report_header(config):
     return ("config switches: SHIPPED DEFAULTS (HELIOS_TEST_SHIPPED_DEFAULTS=1)"
             if SHIPPED_DEFAULTS else "config switches: conftest switch-off defaults")

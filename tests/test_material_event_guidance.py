@@ -50,6 +50,7 @@ def test_withdraws_guidance_still_matches_alone():
     assert _guidance("Acme withdraws its full-year guidance") == ["withdraws guidance"]
 
 
-def test_the_term_is_last_and_record_only():
-    assert me.TERMS[-1][:2] == ("guidance change", "guidance")
+def test_the_term_is_present_and_record_only():
+    # Last when added (batch-1203); the late-filing term (batch-1204) now follows it.
+    assert ("guidance change", "guidance") in [t[:2] for t in me.TERMS]
     assert "material_event" not in " ".join(analyst._BRIEF_MODULES)

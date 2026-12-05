@@ -82,6 +82,8 @@ class TestBuild:
         assert [i["date_et"] for i in items] == ["2026-11-18", "2026-11-17", "2026-11-17",
                                                  "2026-11-13", "2026-11-13"]
         trig, dil = items[0], items[1]
+        first = trig.pop("first_logged_at")
+        assert first.endswith("+00:00") and datetime.fromisoformat(first) < VERDICT_AT
         assert trig == {"date_et": "2026-11-18",
                         "title": "How Could IonQ Change Critical Communications Security?",
                         "source": "finance.yahoo.com", "screen": "passed",
@@ -94,6 +96,8 @@ class TestBuild:
     def test_a_story_folds_its_copies_and_their_screens(self):
         cfo = next(i for i in _rec()["items"] if "Inder Singh" in i["title"])
         assert cfo["n_copies"] == 2 and cfo["n_screens"] == 2      # by url and by title
+        # first_logged_at is the older copy's time (121 h before the verdict), date_et the newest's
+        assert cfo["first_logged_at"] == (VERDICT_AT - timedelta(hours=121)).isoformat(timespec="seconds")
         assert cfo["screen"] == "rejected"
         assert cfo["screen_reason"] == "generic management change"   # the newest screen
         assert cfo["title"].endswith("Effective Immediately")      # the newest copy (yahoo)

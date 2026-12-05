@@ -251,6 +251,10 @@ def test_classify_unchanged_apart_from_the_new_keys():
                                                              "catalyst_month_only_pair",
                                                              "catalyst_month_only_cluster_excluded")
                                      if k in got}
+                            # Record-only keys (audit 2026-12-05-0923 #2)
+                            rec = {k: got.pop(k) for k in ("plan_required", "follow_basis") if k in got}
+                            assert "plan_required" in rec
+                            assert ("follow_basis" in rec) == (want["relation"] == "FOLLOW")
                             # OPEN/ADD-only log keys (_add_plan_record)
                             add = {k: got.pop(k) for k in ("add_under_hold_plan", "add_trigger",
                                                            "price_vs_add_trigger_pct") if k in got}

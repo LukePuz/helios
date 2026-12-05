@@ -22,7 +22,10 @@ toward the next session), from rows the bot already writes:
   filled        approvals with a BUY order whose filled_qty is above 0.
 Shadows, would_block only (they never block): the add-to-loser check
 (risk_json.add_loser_gate on approvals, activity add_loser_gate_shadow on
-deferred retries) and the recheck-contradiction record
+deferred retries: "at approval", so an ADD that never reached an approval is
+not in it), the crew add-to-loser rule record on ADDs stopped in routing
+(decision.add_to_loser.breaks_rule true on a stop row, e.g.
+ROUTE_ZERO_SHARES; crew._add_guard_record) and the recheck-contradiction record
 (risk_json.recheck_contradiction on approvals, decision.recheck_contradiction
 on routing rows), plus the row counts of the …SHADOW… routing kinds.
 
@@ -146,7 +149,8 @@ def _empty() -> dict:
     return {"verdicts": Counter(), "stopped": Counter(), "stopped_rows": 0, "routed": 0,
             "retry_blocked": 0, "retry_gate": Counter(), "passed": 0, "status": Counter(),
             "approved": 0, "ordered": 0, "filled": 0, "shadow_rows": Counter(),
-            "add_loser_would_block": 0, "recheck_would_block": 0}
+            "add_loser_would_block": 0, "add_loser_rule_routed_out": 0,
+            "recheck_would_block": 0}
 
 
 def build_funnel(sessions, verdicts, routes, approvals, orders, activity) -> dict:
@@ -197,6 +201,8 @@ def build_funnel(sessions, verdicts, routes, approvals, orders, activity) -> dic
             f["shadow_rows"][kind] += 1
             continue
         f["stopped_rows"] += 1
+        if _as_dict(dec.get("add_to_loser")).get("breaks_rule") is True:
+            f["add_loser_rule_routed_out"] += 1
         if kind == "ENTRY_GATE_BLOCKED":
             for h in _gate_halves(dec):
                 f["stopped"][f"entry_gate:{h}"] += 1
@@ -288,7 +294,8 @@ def readout(funnel: dict, sessions: list[date], env: str, head: str) -> str:
         for k in ("verdicts", "stopped", "retry_gate", "status", "shadow_rows"):
             tot[k].update(f[k])
         for k in ("stopped_rows", "routed", "retry_blocked", "passed", "approved", "ordered",
-                  "filled", "add_loser_would_block", "recheck_would_block"):
+                  "filled", "add_loser_would_block", "add_loser_rule_routed_out",
+                  "recheck_would_block"):
             tot[k] += f[k]
     v = sum(tot["verdicts"].values())
     lines.append(f"| all | {v} ({tot['verdicts']['OPEN']}/{tot['verdicts']['ADD']}) "
@@ -314,7 +321,10 @@ def readout(funnel: dict, sessions: list[date], env: str, head: str) -> str:
     lines += ["", "## Shadows (would_block only; they never block)", "",
               "| record | " + " | ".join(str(s) for s in sessions) + " | all |",
               "|---|" + "---|" * (len(sessions) + 1)]
-    rows = [("add_loser would_block", [funnel[s]["add_loser_would_block"] for s in sessions]),
+    rows = [("add_loser would_block (at approval)",
+             [funnel[s]["add_loser_would_block"] for s in sessions]),
+            ("add_to_loser rule broken, ADD stopped in routing",
+             [funnel[s]["add_loser_rule_routed_out"] for s in sessions]),
             ("recheck_contradiction would_block",
              [funnel[s]["recheck_would_block"] for s in sessions])]
     rows += [(f"{k} rows", [funnel[s]["shadow_rows"][k] for s in sessions])

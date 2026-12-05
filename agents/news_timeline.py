@@ -28,7 +28,8 @@ so headlines logged during inference are in it, flagged after_prompt, with
 n_items_before_prompt, n_negative_before_prompt and
 n_negative_rejected_before_prompt counting the rest), window_days, cap, read ("ok" or "error: <class>"), the counts below over
 every story in the window, and items: the newest `cap` stories, newest
-first, each {date_et, title (160 chars), source, screen ("passed": a
+first, each {date_et (New York date of the newest copy), first_logged_at
+(UTC ISO time the first copy was logged; from the 12-07 load), title (160 chars), source, screen ("passed": a
 SCREENED_IN row; "rejected": SCREENED_OUT rows and no SCREENED_IN; or
 "no_screen_row": none found; screener rows carry the item's url and title
 only from 2026-11-09), screen_reason (the newest matching row's, 160 chars),
@@ -165,6 +166,8 @@ def build_record(news_rows, screen_rows, prompt, trigger=None, cap: int = CAP,
             items.append({
                 "ts": s["ts"],
                 "date_et": s["ts"].astimezone(_ET).date().isoformat() if s["ts"] else None,
+                "first_logged_at": (s["first"].astimezone(timezone.utc).isoformat(timespec="seconds")
+                                    if s["first"] else None),
                 "title": title[:TITLE_CHARS], "source": story_domain(s["url"], title, None),
                 "screen": decision,
                 "screen_reason": (str(newest[2])[:TITLE_CHARS] if newest and newest[2] else None),

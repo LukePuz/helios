@@ -1018,6 +1018,16 @@ NEWS_TIMELINE_RECORD_ENABLED = True
 NEWS_TIMELINE_PATHS = ("event", "daily_scan", "scheduled_review", "earnings_review",
                        "plan_level_review", "red_flag_review")
 
+# Hash-commitment log (record only; agents/commit_log.py, design in
+# helios-research 09 Research Site/hash-log-design.md). Off (the shipped
+# default): nothing is queued and no directory is made. On: each analyst
+# verdict is committed to a salted SHA-256 on a side thread and appended to a
+# private append-only store under HASH_COMMIT_LOG_DIR (outside the repo and any
+# sync), with a public line that carries no ticker, action or size. Never read
+# by the prompt, gates or routing. Turning it on is the lead's. Not read from .env.
+HASH_COMMIT_LOG_ENABLED = False
+HASH_COMMIT_LOG_DIR = "~/helios-private/commitlog"
+
 # 7B screen read timeout (audit 2026-11-26-1253 #3). Off (the shipped
 # default): a 7B read timeout goes straight to the keyword fallback, as
 # before. On: tasks.screen_event retries the screen once, after
@@ -1371,6 +1381,12 @@ PLAN_RESEED_RECORD_ENABLED = True
 # hours are recorded, so any window can be applied later). Choosing one is
 # Luke's.
 PLAN_RESEED_WINDOW_HOURS = None
+
+# Record only (agents/plans._breach_context_record): on a held name's relation
+# row, one read of the ticker's newest breach-closed plan (500 ms, fail-open)
+# says whether the price is still at or below that broken invalidation while
+# the same position is open (below_breached_level). Off: no read, no record.
+PLAN_BREACH_CONTEXT_RECORD_ENABLED = True
 
 # The prompt's YOUR TRACK RECORD block counts closed trades entered on or after
 # this date (YYYY-MM-DD). Empty, the default, keeps the current behaviour: all

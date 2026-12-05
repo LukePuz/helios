@@ -2089,6 +2089,17 @@ def _news_timeline_enqueue(ticker: str, signal_id, trigger, prompt, prompt_at=No
         log.debug(f"[{ticker}] news timeline not queued: {e}")
 
 
+def _commit_log_enqueue(candidate, trigger, prompt, result, status="verdict") -> None:
+    """Record only (agents/commit_log.py, config HASH_COMMIT_LOG_ENABLED, off by
+    default): queue this verdict for the salted hash-commitment log. No I/O
+    here; the thread does the writes. Never raises, never touches the result."""
+    try:
+        from agents.commit_log import enqueue
+        enqueue(candidate, trigger, prompt, result, status)
+    except Exception as e:
+        log.debug(f"commit log not queued: {e}")
+
+
 # Held-review trigger paths whose verdicts also get prior_verdicts_72h (audit
 # 2026-11-26-1053 #1), the same names as crew._HELD_REVIEW_PATHS. A held name
 # in the daily scan (path daily_scan) is not a review and is left out.
@@ -2814,11 +2825,18 @@ def _log_failed_analysis(candidate: dict, kind: str, reason: str, prompt: str | 
             failure.update(raw_reply_sha=hashlib.sha256(raw.encode()).hexdigest()[:12],
                            raw_reply_len=len(raw),
                            raw_reply_head=redact_account_figures(raw[:2000]))
-        db.log_signal(ticker, "ANALYST_FAILED", None, f"No verdict ({kind}): {reason}"[:500],
+        failed_sid = db.log_signal(ticker, "ANALYST_FAILED", None, f"No verdict ({kind}): {reason}"[:500],
                       model=None, provenance=provenance,
                       decision={"failure": failure, "downgraded_reason": None, "malformed_fields": None,
                                 "return_malformed": None, "malformed_sell_alert": None,
                                 "held_review": candidate.get("held_review") is True})
+        # Record only (agents/commit_log.py): the failure is committed too, so
+        # the log is not limited to verdicts. Join key: the ANALYST_FAILED row id.
+        provenance["signal_id"] = (failed_sid if isinstance(failed_sid, int)
+                                   and not isinstance(failed_sid, bool) else None)
+        _commit_log_enqueue(candidate, trigger, prompt or "",
+                            {"ticker": ticker, "action": "ANALYST_FAILED", "failure": failure,
+                             "provenance": provenance, "model_used": ANALYST_MODEL}, "failed")
     except Exception as e:
         log.warning(f"[{ticker}] failed-analysis record not written: {e}")
 
@@ -3792,6 +3810,7 @@ def _analyze_inner(candidate: dict, situation_brief: str, regime_packet: dict | 
     except Exception:
         pass
 
+    _commit_log_enqueue(candidate, trigger, prompt, result)   # record only
     return result
 
 

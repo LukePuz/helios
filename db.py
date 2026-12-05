@@ -3469,12 +3469,14 @@ def outcome_closed_since(ticker: str, since, entered_since=None) -> dict | None:
         _put_conn(conn)
 
 
-def last_closed_plan(ticker: str, timeout_ms: int = 500) -> dict | None:
+def last_closed_plan(ticker: str, timeout_ms: int = 500,
+                     close_reason: str | None = None) -> dict | None:
     """The ticker's newest plan that is no longer active (this environment):
     {"id", "source", "status", "close_reason", "closed_at", "entry_price",
-    "invalidation_price"} (prices as floats), or None. The statement is
-    capped at timeout_ms. Raises on a DB error or a timeout, so a caller
-    can tell "no earlier plan" from "unknown"."""
+    "invalidation_price"} (prices as floats), or None. With close_reason,
+    the newest one closed for that reason. The statement is capped at
+    timeout_ms. Raises on a DB error or a timeout, so a caller can tell
+    "no earlier plan" from "unknown"."""
     conn = _get_conn()
     try:
         with conn.cursor() as cur:
@@ -3482,8 +3484,9 @@ def last_closed_plan(ticker: str, timeout_ms: int = 500) -> dict | None:
             cur.execute(
                 "SELECT id, source, status, close_reason, closed_at, entry_price, invalidation_price "
                 "FROM trade_plans WHERE ticker=%s AND trading_env=%s AND status <> 'active' "
-                "ORDER BY id DESC LIMIT 1",
-                (ticker, TRADING_ENV),
+                + ("AND close_reason=%s " if close_reason is not None else "")
+                + "ORDER BY id DESC LIMIT 1",
+                (ticker, TRADING_ENV) + ((close_reason,) if close_reason is not None else ()),
             )
             row = cur.fetchone()
         if not row:

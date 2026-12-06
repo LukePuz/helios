@@ -3469,14 +3469,12 @@ def outcome_closed_since(ticker: str, since, entered_since=None) -> dict | None:
         _put_conn(conn)
 
 
-def last_closed_plan(ticker: str, timeout_ms: int = 500,
-                     close_reason: str | None = None) -> dict | None:
+def last_closed_plan(ticker: str, timeout_ms: int = 500) -> dict | None:
     """The ticker's newest plan that is no longer active (this environment):
     {"id", "source", "status", "close_reason", "closed_at", "entry_price",
-    "invalidation_price"} (prices as floats), or None. With close_reason,
-    the newest one closed for that reason. The statement is capped at
-    timeout_ms. Raises on a DB error or a timeout, so a caller can tell
-    "no earlier plan" from "unknown"."""
+    "invalidation_price"} (prices as floats), or None. The statement is
+    capped at timeout_ms. Raises on a DB error or a timeout, so a caller
+    can tell "no earlier plan" from "unknown"."""
     conn = _get_conn()
     try:
         with conn.cursor() as cur:
@@ -3484,9 +3482,8 @@ def last_closed_plan(ticker: str, timeout_ms: int = 500,
             cur.execute(
                 "SELECT id, source, status, close_reason, closed_at, entry_price, invalidation_price "
                 "FROM trade_plans WHERE ticker=%s AND trading_env=%s AND status <> 'active' "
-                + ("AND close_reason=%s " if close_reason is not None else "")
-                + "ORDER BY id DESC LIMIT 1",
-                (ticker, TRADING_ENV) + ((close_reason,) if close_reason is not None else ()),
+                "ORDER BY id DESC LIMIT 1",
+                (ticker, TRADING_ENV),
             )
             row = cur.fetchone()
         if not row:
@@ -3495,6 +3492,35 @@ def last_closed_plan(ticker: str, timeout_ms: int = 500,
                 "closed_at": row[4],
                 "entry_price": float(row[5]) if row[5] is not None else None,
                 "invalidation_price": float(row[6]) if row[6] is not None else None}
+    finally:
+        try:
+            conn.rollback()        # ends the read and its SET LOCAL
+        except Exception:
+            pass
+        _put_conn(conn)
+
+
+def breached_plans_since(ticker: str, since, timeout_ms: int = 500,
+                         close_reason: str = "price at or below invalidation") -> dict:
+    """The ticker's plans closed for close_reason at or after `since` (this
+    environment), oldest first, capped at 200: {"n", "first", "last"}, each
+    end {"id", "closed_at", "invalidation_price"} (float) or None when n is
+    0. Capped at timeout_ms. Raises on a DB error or a timeout."""
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
+            cur.execute(
+                "SELECT id, closed_at, invalidation_price FROM trade_plans "
+                "WHERE ticker=%s AND trading_env=%s AND status <> 'active' "
+                "AND close_reason=%s AND closed_at >= %s ORDER BY id LIMIT 200",
+                (ticker, TRADING_ENV, close_reason, since),
+            )
+            rows = cur.fetchall()
+        ends = [{"id": r[0], "closed_at": r[1],
+                 "invalidation_price": float(r[2]) if r[2] is not None else None}
+                for r in (rows[:1] + rows[-1:])] if rows else [None, None]
+        return {"n": len(rows), "first": ends[0], "last": ends[-1]}
     finally:
         try:
             conn.rollback()        # ends the read and its SET LOCAL

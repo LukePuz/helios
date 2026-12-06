@@ -1124,6 +1124,24 @@ AUTO_EXECUTE_PROTECTIVE_SELLS = True
 # genuinely new issues or resolved-this-cycle actions always alert.
 RECONCILE_ALERT_THROTTLE_HOURS = 4
 
+# Record-only stop-fill listener (stop_fill_listener.py): a separate process
+# with its own IB connection (STOP_FILL_LISTENER_CLIENT_ID) that watches the
+# position stream (positionEvent), reads the day's executions when a held
+# position drops, and records each drop as a stop_fill_event activity row
+# (stop_order, non_stop_sell, mixed or unknown), so the detection lag can be compared with
+# reconcile's booking. It books, cancels and places nothing. main() exits at
+# once while this is False, and process_manager lists the process only while
+# it is True. Not read from .env.
+STOP_FILL_LISTENER_ENABLED = False
+# Its own clientId: free of 1, 2, 10-12, 20, 30, 40 and the fallback range
+# 100-899 (ibkr.py).
+STOP_FILL_LISTENER_CLIENT_ID = 50
+# Optional add-on: also record from execDetailsEvent. TWS sends that event
+# only for orders this clientId placed unless this connection is the TWS
+# Master API client ID (an account-owner setting, not changed by the repo).
+# Off: path A (positionEvent plus reqExecutions) needs no such setting.
+STOP_FILL_LISTENER_EXEC_DETAILS = False
+
 # ---------------------------------------------------------------------------
 # Agent pipeline thresholds
 # ---------------------------------------------------------------------------

@@ -340,3 +340,161 @@ def test_the_queued_day_reaches_the_task(monkeypatch):
     sent = []
     red_flag.maybe_queue("NVDA", NVDA_TITLES[0], True, enqueue=lambda *a: sent.append(a), redis=_Redis())
     assert sent == [("NVDA", "late_filing", NVDA_TITLES[0], "2026-12-07")]
+
+
+# ---- limitations audit 2026-12-05 19:23 #1 and #3 ----
+
+def test_basket_title_queues_nothing_and_records_the_others(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "RED_FLAG_REVIEW_ENABLED", True)
+    sent, r = [], _Redis()
+    rec = red_flag.maybe_queue("AMD", "Nvidia, AMD fall as Nvidia delays 10-Q", True,
+                               enqueue=lambda *a: sent.append(a), redis=r,
+                               names_ticker=True, others_named=["NVDA"])
+    assert sent == [] and r.keys == {}
+    assert rec["skipped"] == "multi_company_title" and rec["others_named"] == ["NVDA"]
+    assert rec["classes"] == ["late_filing"] and rec["queued"] is None
+
+
+def test_single_company_title_still_queues(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "RED_FLAG_REVIEW_ENABLED", True)
+    sent = []
+    rec = red_flag.maybe_queue("NVDA", NVDA_TITLES[0], True, enqueue=lambda *a: sent.append(a),
+                               redis=_Redis(), names_ticker=True, others_named=[])
+    assert rec["queued"] == "late_filing" and len(sent) == 1
+
+
+@pytest.mark.parametrize("ticker,title,expected", [
+    ("AMD", "Nvidia, AMD fall as Nvidia delays 10-Q", ["NVDA"]),
+    ("AMD", "AMD rises as Nvidia delays 10-Q filing", ["NVDA"]),
+    ("NVDA", "NVDA, CRWV, ORCL, AMD, AVGO Stocks Plunge After Report Says Nvidia delays 10-Q", []),
+    ("CRWV", "NVDA, CRWV, ORCL, AMD, AVGO Stocks Plunge After Report Says Nvidia delays 10-Q",
+     ["AMD", "AVGO", "NVDA", "ORCL"]),
+    ("NVDA", "Nvidia delays 10-Q filing after review of Microsoft, Amazon cloud contracts", []),
+    ("CRWV", "CoreWeave delays 10-Q; Microsoft is its largest customer", []),
+    ("AMD", "AMD restates results after internal controls review; Arm-based chips not affected", []),
+    ("NVDA", "Nvidia delays 10-Q filing amid AI boom; shares fall", []),
+    ("NVDA", "CoreWeave, backed by Nvidia, delays 10-Q", ["CRWV"]),
+    ("CRWV", "CoreWeave, backed by Nvidia, delays 10-Q", ["NVDA"]),
+    ("CRWV", "Nvidia-backed CoreWeave delays 10-Q", []),
+    ("NVDA", "Nvidia-backed CoreWeave delays 10-Q", ["CRWV"]),
+    ("NVDA", "Delayed 10-Q: Nvidia says filing slips; AMD unaffected", ["AMD"]),
+])
+def test_others_named_against_the_real_watchlist(ticker, title, expected):
+    from agents import screener
+    assert red_flag.classes(title), title
+    assert screener._red_flag_others_named(ticker, title) == expected
+
+
+def test_others_named_unreadable_watchlist(monkeypatch):
+    import knowledge_loader
+    from agents import screener
+    monkeypatch.setattr(knowledge_loader, "load_watchlist", lambda: 1 / 0)
+    assert screener._red_flag_others_named("NVDA", "x") is None
+
+
+def test_skip_leaves_the_key_so_a_clean_title_still_queues(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "RED_FLAG_REVIEW_ENABLED", True)
+    sent, r = [], _Redis()
+    red_flag.maybe_queue("AMD", "Nvidia, AMD fall as Nvidia delays 10-Q", True,
+                         enqueue=lambda *a: sent.append(a), redis=r, others_named=["NVDA"])
+    rec = red_flag.maybe_queue("AMD", "AMD delays 10-Q filing", True,
+                               enqueue=lambda *a: sent.append(a), redis=r, others_named=[])
+    assert rec["queued"] == "late_filing" and len(sent) == 1
+
+
+def test_screener_skips_the_attribution_work_when_off():
+    import inspect
+    from agents import screener
+    src = inspect.getsource(screener.screen)
+    assert 'getattr(config, "RED_FLAG_REVIEW_ENABLED", False)' in src
+    assert "others_named=_red_flag_others_named(ticker, title) if _rf_match else None" in src
+
+
+def test_match_start():
+    assert red_flag.match_start("Nvidia delays 10-Q filing") == len("Nvidia ")
+    assert red_flag.match_start("Nvidia rises") is None
+
+
+def test_key_outlives_a_weekend():
+    from datetime import datetime, timezone
+    sat = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)        # Sat 05:00 ET
+    ttl = red_flag._key_ttl("2026-12-07", now=sat)
+    sun_evening = datetime(2026, 12, 6, 23, 30, tzinfo=timezone.utc)  # Sun 18:30 ET
+    assert ttl > (sun_evening - sat).total_seconds()
+    assert ttl >= red_flag._KEY_TTL_S
+    # ends an hour after the session day: Tue 01:00 ET = 06:00 UTC
+    assert ttl == int((datetime(2026, 12, 8, 6, 0, tzinfo=timezone.utc) - sat).total_seconds())
+    assert red_flag._key_ttl("bad", now=sat) == red_flag._KEY_TTL_S
+
+
+def test_queue_uses_the_session_ttl(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "RED_FLAG_REVIEW_ENABLED", True)
+    monkeypatch.setattr(red_flag, "_session_day", lambda now=None: "2026-12-07")
+    monkeypatch.setattr(red_flag, "_key_ttl", lambda day, now=None: 4242)
+    seen = {}
+
+    class R(_Redis):
+        def set(self, k, v, nx=False, ex=None):
+            seen["ex"] = ex
+            return super().set(k, v, nx=nx, ex=ex)
+    red_flag.maybe_queue("NVDA", NVDA_TITLES[0], True, enqueue=lambda *a: None, redis=R())
+    assert seen["ex"] == 4242
+
+
+@pytest.mark.parametrize("verdict", [None, {"action": "SKIP", "review_error": "TimeoutError"},
+                                     {"action": "SKIP"}, {"ticker": "NVDA"},
+                                     {"action": "WATCH", "conviction": 1, "model_used": "stub"}])
+def test_no_usable_verdict_backs_off(monkeypatch, verdict):
+    crew, calls = _review_stubs(monkeypatch, {})
+    monkeypatch.setattr(crew, "_analyze_held_position", lambda *a, **k: verdict)
+    backed, released = [], []
+    monkeypatch.setattr(red_flag, "backoff", lambda t, c, redis=None, day=None, seconds=1800: backed.append((t, c, day)))
+    monkeypatch.setattr(red_flag, "release", lambda *a, **k: released.append(a))
+    crew.review_red_flag("NVDA", "late_filing", NVDA_TITLES[0], "2026-12-07")
+    assert backed == [("NVDA", "late_filing", "2026-12-07")] and released == []
+    assert calls["routed"] == []
+
+
+def test_exception_before_a_verdict_backs_off(monkeypatch):
+    crew, calls = _review_stubs(monkeypatch, {})
+
+    def boom(*a, **k):
+        raise RuntimeError("brief")
+    monkeypatch.setattr(crew, "_analyze_held_position", boom)
+    backed = []
+    monkeypatch.setattr(red_flag, "backoff", lambda t, c, redis=None, day=None, seconds=1800: backed.append((t, c, day)))
+    with pytest.raises(RuntimeError):
+        crew.review_red_flag("NVDA", "late_filing", NVDA_TITLES[0], "2026-12-07")
+    assert backed == [("NVDA", "late_filing", "2026-12-07")]
+
+
+def test_backoff_shortens_the_key_and_blocks_a_retry_within_the_window(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "RED_FLAG_REVIEW_ENABLED", True)
+    monkeypatch.setattr(red_flag, "_session_day", lambda now=None: "2026-12-07")
+    seen = []
+
+    class R(_Redis):
+        def set(self, k, v, nx=False, ex=None):
+            seen.append((k, nx, ex))
+            return super().set(k, v, nx=nx, ex=ex)
+    r = R()
+    red_flag.maybe_queue("NVDA", NVDA_TITLES[0], True, enqueue=lambda *a: None, redis=r)
+    red_flag.backoff("NVDA", "late_filing", redis=r, day="2026-12-07")
+    assert seen[-1] == ("helios:red_flag:NVDA:late_filing:2026-12-07", False, 1800)
+    again = red_flag.maybe_queue("NVDA", NVDA_TITLES[0], True, enqueue=lambda *a: None, redis=r)
+    assert again["skipped"] == "already_reviewed_today"
+    red_flag.backoff("NVDA", "late_filing", redis=_Redis(fail=True), day="2026-12-07")   # never raises
+
+
+def test_usable_verdict_keeps_the_key(monkeypatch):
+    crew, calls = _review_stubs(monkeypatch, {"ticker": "NVDA", "action": "HOLD", "conviction": 6,
+                                              "pass_to_risk": False, "model_used": "qwen2.5:72b"})
+    backed = []
+    monkeypatch.setattr(red_flag, "backoff", lambda *a, **k: backed.append(a))
+    crew.review_red_flag("NVDA", "late_filing", NVDA_TITLES[0], "2026-12-07")
+    assert backed == []

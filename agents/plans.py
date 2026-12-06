@@ -371,61 +371,75 @@ def _reseed_record(ticker: str, plan: dict, stop: dict | None, held: bool, now) 
 
 def _breach_context_record(ticker: str, price, stop: dict | None, held: bool, now) -> dict:
     """Record only (config PLAN_BREACH_CONTEXT_RECORD_ENABLED; off or not
-    held: {}), on a held name's relation row: whether the price is at or
-    below the invalidation of the ticker's newest plan closed by a breach
-    while this position was open (audit 2026-12-05-1123 #2). A breach closes
-    the plan and the next verdict is judged against a lower one, so
-    plan_required alone reads "none" below a line that already broke. One
-    read (db.last_closed_plan, close_reason = the breach, capped at 500 ms).
-    Changes nothing. Never raises.
+    held: {}), on a held name's plan rows (relation, NEW_PLAN and SEEDED):
+    whether the price is at or below the invalidation of plans a breach
+    closed while this position was open (audits 2026-12-05-1123 #2 and
+    1323 #2-#3). A breach closes the plan and the next verdict is judged
+    against, or seeds, a lower one, so plan_required alone reads "none"
+    below a line that already broke. Each breach re-seeds lower, so the
+    newest broken line is also the lowest: both ends are recorded, and which
+    one a readout uses is Luke's metric. One read (db.breached_plans_since
+    the position's opened_at, capped at 500 ms). Changes nothing. Never
+    raises.
 
-    below_breached_level: True / False; None when there is no such breach in
-    this position, the position's opened_at is unknown, or the read failed.
-    breached_level_gap_pct: price over that invalidation, less 1, in percent.
-    breach_context: status ("ok", "no_breach", "breach_before_position",
-    "no_opened_at", "no_price", "error:<class>"), breached_plan_id,
-    breach_at, hours_since_breach, read_ms."""
+    below_breached_level / breached_level_gap_pct: against the newest
+    breach-closed plan in this position; below_first_breached_level /
+    first_breached_level_gap_pct: against the oldest. True / False, gap in
+    percent (price over that invalidation, less 1); None when there is no
+    breach in this position, opened_at is unknown, or the read failed.
+    n_breaches_in_position: count (None when unread).
+    breach_context: status ("ok", "no_breach", "no_opened_at", "no_price",
+    "error:<class>"), breached_plan_id, first_breached_plan_id, breach_at
+    (newest), hours_since_breach, read_ms."""
     try:
         import time
         import config
         import db
         if not held or not getattr(config, "PLAN_BREACH_CONTEXT_RECORD_ENABLED", False):
             return {}
-        rec = {"status": "ok", "breached_plan_id": None, "breach_at": None,
-               "hours_since_breach": None, "read_ms": None}
-        out = {"below_breached_level": None, "breached_level_gap_pct": None, "breach_context": rec}
+        rec = {"status": "ok", "breached_plan_id": None, "first_breached_plan_id": None,
+               "breach_at": None, "hours_since_breach": None, "read_ms": None}
+        out = {"below_breached_level": None, "breached_level_gap_pct": None,
+               "below_first_breached_level": None, "first_breached_level_gap_pct": None,
+               "n_breaches_in_position": None, "breach_context": rec}
+        opened = (stop or {}).get("opened_at")
+        if opened is None:
+            rec["status"] = "no_opened_at"
+            return out
         t0 = time.monotonic()
         try:
-            prev = db.last_closed_plan(ticker, timeout_ms=_RESEED_READ_TIMEOUT_MS,
-                                       close_reason=_BREACH_REASON)
+            got = db.breached_plans_since(ticker, opened, timeout_ms=_RESEED_READ_TIMEOUT_MS,
+                                          close_reason=_BREACH_REASON)
         except Exception as e:
             rec.update(status=f"error:{type(e).__name__}",
                        read_ms=round((time.monotonic() - t0) * 1000, 1))
             return out
         rec["read_ms"] = round((time.monotonic() - t0) * 1000, 1)
-        if prev is None or prev.get("closed_at") is None:
+        out["n_breaches_in_position"] = int(got.get("n") or 0)
+        last, first = got.get("last"), got.get("first")
+        if not out["n_breaches_in_position"] or last is None or first is None:
             rec["status"] = "no_breach"
             return out
-        breach = prev["closed_at"]
-        rec.update(breached_plan_id=prev.get("id"), breach_at=_iso(breach),
+        breach = last["closed_at"]
+        rec.update(breached_plan_id=last.get("id"), first_breached_plan_id=first.get("id"),
+                   breach_at=_iso(breach),
                    hours_since_breach=round((now - breach).total_seconds() / 3600, 2))
-        opened = (stop or {}).get("opened_at")
-        if opened is None:
-            rec["status"] = "no_opened_at"
-            return out
-        if breach < opened:
-            rec["status"] = "breach_before_position"
-            return out
-        inv, px = _num(prev.get("invalidation_price")), _num(price)
-        if not inv or inv <= 0 or px is None:
+        px = _num(price)
+        inv, inv1 = _num(last.get("invalidation_price")), _num(first.get("invalidation_price"))
+        if px is None or not inv or inv <= 0:
             rec["status"] = "no_price"
             return out
         out["below_breached_level"] = px <= inv
         out["breached_level_gap_pct"] = round((px / inv - 1) * 100, 2)
+        if inv1 and inv1 > 0:
+            out["below_first_breached_level"] = px <= inv1
+            out["first_breached_level_gap_pct"] = round((px / inv1 - 1) * 100, 2)
         return out
     except Exception as e:
         log.debug(f"[{ticker}] breach context record failed: {e}")
         return {"below_breached_level": None, "breached_level_gap_pct": None,
+                "below_first_breached_level": None, "first_breached_level_gap_pct": None,
+                "n_breaches_in_position": None,
                 "breach_context": {"status": f"error:{type(e).__name__}"}}
 
 
@@ -1008,6 +1022,7 @@ def _observe(ticker: str, parsed: dict, action: str, conviction: int, brief: str
                         "price": price,
                         "held": held, "plan_live": held, **held_info,
                         **_horizon_record(new, today), **_reseed_record(ticker, new, stop, held, now),
+                        **_breach_context_record(ticker, price, stop, held, now),
                         **{k: lv_seen[k] for k in _LADDER_SNAPSHOT_KEYS if k in lv_seen}}
             if stop and price:
                 seed = plan_from_verdict(ticker, parsed, conviction, price, today)
@@ -1033,6 +1048,7 @@ def _observe(ticker: str, parsed: dict, action: str, conviction: int, brief: str
                         "price": price, "seed_born_breached": born_breached,
                         "held": held, "plan_live": True, **held_info,
                         **_horizon_record(seed, today), **_reseed_record(ticker, seed, stop, held, now),
+                        **_breach_context_record(ticker, price, stop, held, now),
                         **{k: lv_seen[k] for k in _LADDER_SNAPSHOT_KEYS if k in lv_seen}}
             return {"relation": "NO_PLAN", "price": price, "held": held, **held_info}
 

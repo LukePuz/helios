@@ -2216,6 +2216,16 @@ class RiskManager:
         # Held value counts toward the cap: on an ADD, checking the new share
         # alone let the position reach target + one share, up to about twice
         # the hard cap (limitations audit 2026-10-28 09:00, finding 5).
+        # Record only (audit 2026-12-05-1123, readout R-ZS): which of the
+        # one-share conditions held when the allocation is under one share,
+        # as booleans, so a zero-share row says why the fallback didn't apply.
+        # The condition below is unchanged.
+        one_share_check = None
+        if shares_initial < 1:
+            one_share_check = {
+                "enabled": bool(ALLOW_ONE_SHARE_ABOVE_ALLOCATION),
+                "fits_position_cap": bool(held + price <= pv * hard_cap),
+                "fits_cash": bool(price <= max(cash_reserve, 0) * ONE_SHARE_MAX_PCT_OF_CASH)}
         if (shares_initial < 1 and ALLOW_ONE_SHARE_ABOVE_ALLOCATION
                 and held + price <= pv * hard_cap
                 and price <= max(cash_reserve, 0) * ONE_SHARE_MAX_PCT_OF_CASH):
@@ -2228,7 +2238,8 @@ class RiskManager:
             initial_dollar = price
             floor_rule = "one_share_above_allocation"
         floor_record = {"unfloored_shares": round(raw_shares, 4),
-                        "floored_shares": shares_initial, "floor_rule": floor_rule}
+                        "floored_shares": shares_initial, "floor_rule": floor_rule,
+                        "one_share_check": one_share_check}
 
         if shares_initial < 1:
             cash_blocked = cash_reserve <= 0 or cash_capped
@@ -2276,7 +2287,7 @@ class RiskManager:
             if risk_based_shares < shares_initial:
                 if risk_based_shares < 1:
                     return {"position_size_pct": 0, "dollar_amount": 0, "shares_initial": 0,
-                            "cash_blocked": False,
+                            "cash_blocked": False, **floor_record,
                             "flags": flags + [
                                 f"Stop distance (${price - stop_price:.2f}, {stop_method}) is too wide to "
                                 f"buy even 1 share of {ticker} within the {RISK_PCT_PER_TRADE:.1%} "

@@ -407,8 +407,23 @@ def bucket(v: dict) -> str:
     return a if a in ("HOLD", "EXIT", "TRIM") else "other"
 
 
+def judged_against(v: dict, breached_id) -> str:
+    """Which plan the follow-up's relation was judged against (audit
+    2026-12-05-1523 #4): "breached" (provenance.plan.plan_id is the breached
+    plan), "other_plan" (a later plan, usually the lower re-seed), "created"
+    (a NEW_PLAN or SEEDED verdict: it wrote the plan, nothing was judged) or
+    "none" (no plan id). Pure."""
+    pid = v.get("plan_id")
+    if pid is None:
+        return "none"
+    if v.get("relation") in CREATOR_RELATIONS:
+        return "created"
+    return "breached" if breached_id is not None and pid == breached_id else "other_plan"
+
+
 def follow_record(v: dict, at: datetime, plans_by_id: dict, creator: dict | None,
-                  level=None, timelines: dict | None = None, plan_created=None) -> dict:
+                  level=None, timelines: dict | None = None, plan_created=None,
+                  breached_id=None) -> dict:
     """One follow-up: labels, hours after the crossing time, new plan id
     and its invalidation %, story state, and its brief price vs the
     breached plan's level (module docstring). No price leaves. Pure."""
@@ -428,6 +443,7 @@ def follow_record(v: dict, at: datetime, plans_by_id: dict, creator: dict | None
             "hours_after": round((PF._aware(v["timestamp"]) - at).total_seconds() / 3600, 2),
             "action": v.get("action") or "none", "action_source": v.get("action_source") or "none",
             "relation": v.get("relation") or "none", "revise": v.get("relation") == "REVISE",
+            "judged_plan_id": v.get("plan_id"), "judged": judged_against(v, breached_id),
             "new_plan_id": new_id, "new_plan_found": new_plan is not None,
             "new_inval_pct": pct, "pct_basis": basis,
             "story": story_state(v.get("story_key"), creator is not None,
@@ -466,7 +482,7 @@ def analyse(plans: list[dict], bars: dict, verdicts: list[dict], plans_by_id: di
             rec.update(close_record(p, bars.get(p["ticker"], []), c["index"]))
             rec["followups"] = [follow_record(v, at, plans_by_id, creator,
                                               p.get("invalidation_price"), timelines,
-                                              p["created_at"])
+                                              p["created_at"], breached_id=p["id"])
                                 for v in next_verdicts(verdicts, p["ticker"], at, n)]
         out.append(rec)
     return out
@@ -496,6 +512,7 @@ def summary(recs: list[dict], n: int = FOLLOWUP_N) -> dict:
             "below_at_verdict": Counter(f["below_at_verdict"] for f in fu),
             "below_by_relation": Counter((f["relation"], f["below_at_verdict"]) for f in fu),
             "relation_n": Counter(f["relation"] for f in fu),
+            "relation_by_judged": Counter((f["relation"], f["judged"]) for f in fu),
             "timeline_by_relation": Counter((f["relation"], f["timeline"]) for f in fu),
             "timeline_why": Counter(f["timeline_why"] for f in fu if f["timeline_why"]),
             "new_neg": sum(f["new_neg"] or 0 for f in fu),
@@ -547,6 +564,10 @@ def render(recs: list[dict], env: str, since: date, until: date, anchor: str, he
     lines += ["",
               f"Action labels: {_cnt(s['actions'])}. Label source: {_cnt(s['action_sources'])}.",
               f"Relations (provenance.plan.relation): {_cnt(s['relations'])}.",
+              "Judged against (provenance.plan.plan_id vs the breached plan; 'other_plan' is "
+              "usually the lower re-seed): " + (", ".join(
+                  f"{r} {j} {k}" for (r, j), k in sorted(s["relation_by_judged"].items()))
+                  or "none") + ".",
               f"Story key vs the plan's creator: " + ", ".join(
                   f"{k} {s['stories'].get(k, 0)}" for k in STORY_STATES) + ".",
               f"Follow-ups that wrote a new plan: {s['new_plans']}; new-plan invalidation % from "

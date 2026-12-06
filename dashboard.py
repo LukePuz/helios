@@ -237,6 +237,7 @@ with st.sidebar:
         "celery_llm_worker": "Dedicated worker for the 72B analyst — only receives events that already passed screening (see celery_screen_worker). Drains the priority lane (events about currently-held positions) before the bulk lane (new-idea analyses), and runs one inference at a time so the GPU isn't contended.",
         "celery_screen_worker": "Fast 7B relevance filter, CPU-only, runs several in parallel. Rejects most incoming news/filings/options events cheaply so only genuine survivors reach the expensive 72B worker above.",
         "celery_beat": "The scheduler. Fires each ingestion task on a timer: options flow every 5 min, SEC filings every 10 min, macro data every hour, congressional trades every 6 hours, arXiv papers once daily at 9 AM ET. Also triggers daily regime assessment at 9:30 AM and scanner at 9:35 AM ET.",
+        "stop_fill_listener": "Record-only listener: notes position drops, reads the day's executions and writes a stop_fill_event row (stop_order, non_stop_sell, mixed or unknown). Books and orders nothing.",
         "catalyst_service": "Shared catalyst calendar API for earnings, conferences, indirect read-throughs, and conflict flags.",
     }
 

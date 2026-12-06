@@ -49,7 +49,7 @@ LABELS = {
 }
 CLASSES_SHA = hashlib.sha256("\n".join("\t".join(c) for c in CLASSES).encode()).hexdigest()[:12]
 _RX = tuple((name, re.compile(rx, re.I)) for name, rx in CLASSES)
-_KEY_TTL_S = 36 * 3600
+_KEY_TTL_S = 36 * 3600    # floor; _key_ttl keeps a key through its session day
 
 
 def classes(title) -> list:
@@ -59,6 +59,17 @@ def classes(title) -> list:
         return [name for name, rx in _RX if rx.search(t)]
     except Exception:
         return []
+
+
+def match_start(title) -> int | None:
+    """Character offset where the earliest red-flag phrase starts in the
+    title, or None (no match, or unreadable). Never raises."""
+    try:
+        t = str(title or "")
+        starts = [m.start() for _, rx in _RX for m in [rx.search(t)] if m]
+        return min(starts) if starts else None
+    except Exception:
+        return None
 
 
 def _ny_date() -> str:
@@ -77,6 +88,23 @@ def _session_day(now=None) -> str:
     now = now or datetime.now(timezone.utc)
     at = now if is_market_hours(now) else next_market_open(now)
     return at.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+
+
+def _key_ttl(day: str, now=None) -> int:
+    """Seconds the dedupe key for session day must live: through the end of
+    that New York day plus an hour, and at least _KEY_TTL_S. An off-hours key
+    set on a Saturday for Monday outlives the weekend, so a later Sunday item
+    does not queue a second review (limitations audit 2026-12-05 19:23 #3).
+    Falls back to _KEY_TTL_S. Never raises."""
+    try:
+        from datetime import date, datetime, time, timedelta, timezone
+        from zoneinfo import ZoneInfo
+        now = now or datetime.now(timezone.utc)
+        end = datetime.combine(date.fromisoformat(day) + timedelta(days=1), time(1, 0),
+                               tzinfo=ZoneInfo("America/New_York"))
+        return max(_KEY_TTL_S, int((end - now).total_seconds()))
+    except Exception:
+        return _KEY_TTL_S
 
 
 def _key(ticker: str, cls: str, day: str) -> str:
@@ -113,12 +141,34 @@ def release(ticker: str, cls: str, redis=None, day: str | None = None) -> None:
         pass
 
 
+_BACKOFF_S = 1800
+
+
+def backoff(ticker: str, cls: str, redis=None, day: str | None = None,
+            seconds: int = _BACKOFF_S) -> None:
+    """After a review that gave no usable verdict (72B stub, an exception):
+    keep the key but shorten its life to `seconds`, so a later red-flag item
+    retries after at most that long instead of at once (one review per
+    (ticker, class) per window during an outage) or never (review of commit
+    ea07c9e1, M1). Never raises."""
+    try:
+        if redis is None:
+            import stop_lock
+            redis = stop_lock._redis()
+        redis.set(_key(ticker, cls, day or _ny_date()), "1", ex=int(seconds))
+    except Exception:
+        pass
+
+
 def maybe_queue(ticker: str, title, held: bool, enqueue=None, redis=None,
-                names_ticker=None) -> dict | None:
+                names_ticker=None, others_named=None) -> dict | None:
     """Queue one red-flag review when a held ticker's title matches a class
     not yet reviewed today. names_ticker False (the title names another
     company, screener._title_names_ticker) records the match but queues
-    nothing. Returns a record for the screen provenance ({"classes",
+    nothing, and so does a non-empty others_named (other watchlist tickers
+    the title names, screener._red_flag_others_named): a basket headline
+    can't tell whose filing the red flag is about (limitations audit
+    2026-12-05 19:23 #1). Returns a record for the screen provenance ({"classes",
     "queued", "classes_sha", "skipped"?}), or None when the switch is off,
     nothing is held or nothing matched. Never raises."""
     try:
@@ -132,13 +182,19 @@ def maybe_queue(ticker: str, title, held: bool, enqueue=None, redis=None,
         if names_ticker is False:
             rec["skipped"] = "title_names_another_company"
             return rec
+        if others_named:
+            rec["skipped"] = "multi_company_title"
+            rec["others_named"] = list(others_named)[:10]
+            log.info(f"[{ticker}] red flag ({', '.join(found)}) in a title that also names "
+                     f"{', '.join(rec['others_named'])}; not queued")
+            return rec
         try:
             if redis is None:
                 import stop_lock
                 redis = stop_lock._redis()
             day = _session_day()
             cls = next((c for c in found
-                        if redis.set(_key(ticker, c, day), "1", nx=True, ex=_KEY_TTL_S)),
+                        if redis.set(_key(ticker, c, day), "1", nx=True, ex=_key_ttl(day))),
                        None)
         except Exception as e:
             log.warning(f"[{ticker}] red-flag review not queued: dedupe key unavailable: {type(e).__name__}")

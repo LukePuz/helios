@@ -874,6 +874,20 @@ def _no_live_ibkr(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_live_ib_socket(monkeypatch):
+    """Backstop for code that builds its own ib_async.IB (the stop-fill
+    listener does not go through ibkr.get_ib): connecting is refused. A test
+    that needs a connection passes its own fake IB object."""
+    import ib_async
+
+    def _refuse(self, *a, **k):
+        raise RuntimeError("tests must not open an IB socket; pass a fake IB")
+
+    monkeypatch.setattr(ib_async.IB, "connect", _refuse)
+    monkeypatch.setattr(ib_async.IB, "connectAsync", _refuse)
+
+
+@pytest.fixture(autouse=True)
 def _no_live_celery_publish(monkeypatch):
     """An unpatched apply_async publishes to the live Redis broker, and the
     running ops worker then executes it against the live database: two

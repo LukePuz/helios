@@ -1292,9 +1292,25 @@ def review_red_flag(ticker: str, cls: str, title: str, day: str | None = None) -
     regime = get_cached_regime()
     event = red_flag.review_event(ticker, cls, title)
     log.info(f"[{ticker}] Red-flag position review ({cls})")
-    result = _analyze_held_position(ticker, client, positions, regime, event=event,
-                                    path="red_flag_review", held_review=True)
-    _capture_latest_thesis(ticker, result)
+    try:
+        result = _analyze_held_position(ticker, client, positions, regime, event=event,
+                                        path="red_flag_review", held_review=True)
+    except Exception as e:
+        log.warning(f"[{ticker}] Red-flag review failed before a verdict: {type(e).__name__}; "
+                    f"retry allowed in {red_flag._BACKOFF_S // 60} min")
+        red_flag.backoff(ticker, cls, day=day)
+        raise
+    if (not result or result.get("review_error") or result.get("model_used") == "stub"
+            or result.get("action") in (None, "SKIP")):
+        # No usable verdict (72B down, analyze raised): a later red-flag
+        # item may retry after the backoff (limitations audit 2026-12-05
+        # 19:23 #3; review of ea07c9e1, M1).
+        log.warning(f"[{ticker}] Red-flag review gave no usable verdict; "
+                    f"retry allowed in {red_flag._BACKOFF_S // 60} min")
+        red_flag.backoff(ticker, cls, day=day)
+        result = result or {}
+    if result:
+        _capture_latest_thesis(ticker, result)
     # Trim/exit rule, as in review_held_position (a red-flag review is the
     # rule's general context).
     from agents import trim_exit
@@ -5970,7 +5986,12 @@ def _route_to_approval(result: dict, regime: dict, trading_client) -> None:
                                 decision_extra={**(_add_guard_record(ticker, result, sizing) or {}), **rx,
                                                 # absent key: sizing exited before the cap ran
                                                 "position_risk_cap": sizing.get(
-                                                    "position_risk_cap", {"computed": False})})
+                                                    "position_risk_cap", {"computed": False}),
+                                                # record only (R-ZS): why the one-share
+                                                # fallback did or didn't apply
+                                                "floor_record": {k: sizing.get(k) for k in (
+                                                    "floor_rule", "one_share_check")},
+                                                "cash_blocked": sizing.get("cash_blocked")})
                 _shadow_swap(rm, ticker, conviction, sizing, result)
                 _c6_bar_tier_floor(result, regime_str, price, sizing)   # log-only
                 return

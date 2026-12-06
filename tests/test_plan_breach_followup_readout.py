@@ -415,3 +415,11 @@ def test_render_timeline_counts_and_no_titles():
     for line_i, line in enumerate(text.splitlines()):
         if line.startswith("|---"):
             assert line.count("|") == text.splitlines()[line_i - 1].count("|")
+
+
+def test_judged_against():
+    assert pbf.judged_against({"plan_id": None, "relation": "NO_PLAN"}, 7) == "none"
+    assert pbf.judged_against({"plan_id": 7, "relation": "FOLLOW"}, 7) == "breached"
+    assert pbf.judged_against({"plan_id": 9, "relation": "FOLLOW"}, 7) == "other_plan"
+    assert pbf.judged_against({"plan_id": 9, "relation": "SEEDED"}, 7) == "created"
+    assert pbf.judged_against({"plan_id": 9, "relation": "NEW_PLAN"}, 7) == "created"

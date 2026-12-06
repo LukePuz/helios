@@ -592,6 +592,50 @@ def _title_names_ticker(ticker: str, title: str) -> bool | None:
         return None
 
 
+def _red_flag_others_named(ticker: str, title: str) -> list | None:
+    """Other watchlist tickers a red-flag title names when the red flag
+    can't be pinned on ticker (limitations audit 2026-12-05 19:23 #1:
+    "Nvidia, AMD fall as Nvidia delays 10-Q" names held AMD too, so the
+    review would frame Nvidia's filing as AMD's). The subject is the company
+    named nearest before the red-flag phrase (red_flag.match_start), found by
+    growing the text just before the phrase one word at a time: [] when that
+    is ticker alone, so "Nvidia delays 10-Q after review of Microsoft,
+    Amazon contracts" still reviews NVDA (review of ea07c9e1, M2); every
+    other named ticker, sorted, when another company is nearer, both share
+    the nearest words, no company precedes the phrase (a title that opens
+    with the phrase), or the word just before the phrase ends an aside
+    ("X, backed by Y, delays 10-Q"). [] when no other
+    is named; None when it can't be read. Never raises."""
+    try:
+        from ingestion.news import mentions_company
+        from knowledge_loader import load_watchlist
+        from agents import red_flag
+        title = title or ""
+        wl = load_watchlist() or {}
+        name = lambda t: (wl.get(t) or {}).get("company", "")
+        others = sorted(t for t in wl if t != ticker and mentions_company(t, name(t), title))
+        if not others:
+            return []
+        start = red_flag.match_start(title)
+        words = title[:start].split() if start else []
+        if words and words[-1].endswith((",", ";", ")")):
+            # "CoreWeave, backed by Nvidia, delays 10-Q": the name nearest the
+            # phrase closes an aside, so it is not the subject; skip both
+            # (re-review of d81008f7, M1).
+            return others
+        for k in range(1, len(words) + 1):
+            tail = " ".join(words[-k:])
+            held_hit = mentions_company(ticker, name(ticker), tail)
+            other_hit = any(mentions_company(t, name(t), tail) for t in others)
+            if held_hit and not other_hit:
+                return []
+            if held_hit or other_hit:
+                return others
+        return others
+    except Exception:
+        return None
+
+
 def _cooldown_slot_age(r, key: str) -> str:
     """Log only (roadmap 04f9): how long ago the held-override cooldown slot
     at key was taken, as "1h05m", from its TTL against the 4 h cooldown.
@@ -1207,9 +1251,13 @@ def screen(event: dict) -> dict:
     # auditor change): one hold/trim/exit review per class per day
     # (agents/red_flag.py). None unless held and matched.
     from agents import red_flag
+    import config
+    _rf_match = (held and getattr(config, "RED_FLAG_REVIEW_ENABLED", False)
+                 and bool(red_flag.classes(title)))
     red_flag_rec = red_flag.maybe_queue(
         ticker, title, held,
-        names_ticker=_title_names_ticker(ticker, title) if held and red_flag.classes(title) else None)
+        names_ticker=_title_names_ticker(ticker, title) if _rf_match else None,
+        others_named=_red_flag_others_named(ticker, title) if _rf_match else None)
     _log_would_bypass_post_print(result, event, ticker, source, title, held)   # log-only
     # Log-only: would a deterministic opinion-headline check have dropped
     # what the screener passed? Changes nothing in result.

@@ -1,0 +1,30 @@
+[Unit]
+Description=Helios record-only stop-fill listener (not installed by default)
+# Alternative to process_manager, which starts the listener with the stack
+# whenever config.STOP_FILL_LISTENER_ENABLED is True. Use one or the other: a
+# second copy takes no action (Redis lock helios:stop_fill_listener). With the
+# switch off main() exits 0 at once. Read-only reads over clientId 50: it
+# watches positionEvent and reads executions; it places and cancels nothing.
+# Needs no TWS Master API client ID (see stop_fill_listener.py).
+# PartOf/After helios-local.service ties it to the stack's start and evening stop.
+After=network-online.target helios-local.service
+Wants=network-online.target
+PartOf=helios-local.service
+StartLimitIntervalSec=1800
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=YOUR_USER
+WorkingDirectory=/home/YOUR_USER/Desktop/trading_bot
+# Transaction pooler, one connection (the bot's session cap is shared).
+Environment=SUPABASE_PORT=6543
+Environment=DB_MAXCONN=1
+ExecStart=/home/YOUR_USER/Desktop/trading_bot/venv/bin/python /home/YOUR_USER/Desktop/trading_bot/stop_fill_listener.py
+Restart=on-failure
+RestartSec=30
+StandardOutput=append:/home/YOUR_USER/Desktop/trading_bot/logs/stop_fill_listener.log
+StandardError=append:/home/YOUR_USER/Desktop/trading_bot/logs/stop_fill_listener.log
+
+[Install]
+WantedBy=helios-local.service

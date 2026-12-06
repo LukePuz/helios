@@ -150,6 +150,26 @@ SERVICES: dict[str, dict] = {
 }
 
 
+def _stop_fill_listener_entry() -> dict:
+    return {
+        "label": "Stop-fill listener (record only)",
+        "cmd":   [PYTHON, str(BASE_DIR / "stop_fill_listener.py")],
+        "log":   LOG_DIR / "stop_fill_listener.log",
+    }
+
+
+# Listed only while the switch is on, so with it off the stack, the dashboard
+# and the watchdog see no new process. It starts and stops with the rest of
+# the stack (main._auto_start_services, stop_all); a second copy, such as the
+# unit under deploy/systemd, is kept out by its Redis lock.
+try:
+    import config as _config
+    if _config.STOP_FILL_LISTENER_ENABLED:
+        SERVICES["stop_fill_listener"] = _stop_fill_listener_entry()
+except Exception:
+    pass
+
+
 _LOG_ROTATE_MAX_BYTES = 20_000_000
 
 
@@ -308,6 +328,10 @@ def start(name: str) -> str:
             # yfinance, etc.) and the DB, never IBKR. -c 4 forks, so cap
             # tight like the other multi-fork workers above.
             extra["DB_MAXCONN"] = "2"
+            extra["SUPABASE_PORT"] = _TRANSACTION_POOLER_PORT
+        elif name == "stop_fill_listener":
+            # One DB connection, one insert per event, on the transaction pooler.
+            extra["DB_MAXCONN"] = "1"
             extra["SUPABASE_PORT"] = _TRANSACTION_POOLER_PORT
         elif name == "celery_orders_worker":
             # Base 30 -- clear of every other worker's base+fork-index range

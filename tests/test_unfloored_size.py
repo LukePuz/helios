@@ -11,7 +11,7 @@ import pytest
 import config
 import risk_manager
 
-FIELDS = ("unfloored_shares", "floored_shares", "floor_rule")
+FIELDS = ("unfloored_shares", "floored_shares", "floor_rule", "one_share_check")
 
 
 def _state(k, d=None):
@@ -100,3 +100,48 @@ def test_the_record_reads_nothing_new():
     b = src.index('floor_record = {"unfloored_shares"')
     block = src[a:b]
     assert "self." not in block and "db." not in block and "ibkr" not in block
+
+
+def test_one_share_check_is_none_at_one_share_or_more():
+    s = _size(_price_for(1.7))
+    assert s["one_share_check"] is None
+
+
+def test_one_share_check_when_the_fallback_applies():
+    s = _size(_price_for(0.4))
+    assert s["floor_rule"] == "one_share_above_allocation"
+    assert s["one_share_check"] == {"enabled": True, "fits_position_cap": True, "fits_cash": True}
+
+
+def test_one_share_check_says_why_it_did_not_apply():
+    s = _size(_price_for(0.4), one_share=False)
+    assert s["shares_initial"] == 0
+    assert s["one_share_check"] == {"enabled": False, "fits_position_cap": True, "fits_cash": True}
+    # a share bigger than the whole account fits neither the position cap nor cash
+    s = _size(500_000.0)
+    assert s["shares_initial"] == 0
+    assert s["one_share_check"] == {"enabled": True, "fits_position_cap": False, "fits_cash": False}
+    assert all(type(v) is bool for v in s["one_share_check"].values())
+
+
+def test_risk_cap_zero_keeps_the_floor_record():
+    """The one-share fallback buys 1, then the per-trade risk cap cuts it to 0:
+    the zero result still says the fallback applied (review of 6a75310a)."""
+    client = MagicMock()
+    client.get_account.return_value = MagicMock(portfolio_value=100_000.0, cash=100_000.0)
+    client.get_all_positions.return_value = []
+    price = _price_for(0.4)
+    with patch("risk_manager.TRADING_ENV", "paper"), \
+         patch("db.get_state", side_effect=_state), patch("db.set_state"), \
+         patch.object(config, "VOL_TARGET_SIZING_SHADOW_ENABLED", False), \
+         patch.object(risk_manager, "ALLOW_ONE_SHARE_ABOVE_ALLOCATION", True), \
+         patch.object(risk_manager, "ONE_SHARE_MAX_PCT_OF_CASH", 1.0), \
+         patch.object(risk_manager.RiskManager, "calculate_stop",
+                      side_effect=lambda t, p, b, **k: (round(p * 0.01, 2), "mocked")):
+        rm = risk_manager.RiskManager(client)
+        rm.quiet_fallback_alert = True
+        s = rm.size_position("NVDA", conviction=8, bucket="Compounder", regime="Risk-On", price=price)
+    assert s["shares_initial"] == 0
+    assert any("too wide" in f for f in s["flags"]), s["flags"]
+    assert s["floor_rule"] == "one_share_above_allocation"
+    assert s["one_share_check"] == {"enabled": True, "fits_position_cap": True, "fits_cash": True}

@@ -43,8 +43,11 @@ WorkingDirectory=/home/YOUR_USER/Desktop/trading_bot
 # A broker outage should cost execution only. execution.execute_approved()
 # already pre-flights the connection and refuses the order (with an alert)
 # when IBKR is unreachable, so running without a broker degrades to
-# "research everything, trade nothing" rather than trading blind -- and it
-# recovers on its own the moment the gateway is back, with no restart.
+# ingestion, dashboard and alerts with no trading, rather than trading blind
+# -- and it recovers on its own the moment the gateway is back, with no
+# restart. Event analyses and held reviews are skipped while it is down
+# (they need a strict positions read); the daily scan runs against an empty
+# book and routes nothing (audit 2026-12-06 05:23 #1).
 ExecStartPre=-/home/YOUR_USER/Desktop/trading_bot/deploy/systemd/wait-for-ibkr.sh 180
 # The start timeout must outlast that wait (limitations audit 2026-11-08
 # 11:07 #1): the 90 s default killed the 180 s wait, so a down gateway still

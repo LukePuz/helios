@@ -2882,6 +2882,12 @@ def has_newer_buy_approval(ticker: str, approval_id: int) -> bool:
 
 
 HELD_SELL_REASON_PREFIX = "skipped: resting stops unreadable"
+# A TRIM/EXIT whose position read failed at execution (audit 2026-12-05
+# 23:23 #2) is retried the same way, once.
+HELD_SELL_POSITION_PREFIX = "skipped: position unreadable"
+# ... or because the broker was not connected at the pre-flight (audit
+# 2026-12-06 03:23 #3).
+HELD_SELL_BROKER_PREFIX = "skipped: IBKR unreachable"
 
 
 def claim_deferred_entry_for_retry(approval_id: int) -> bool:
@@ -3007,7 +3013,7 @@ def expire_failed_entry(approval_id: int, reason: str) -> bool:
 
 def claim_failed_sell_for_retry(approval_id: int) -> str | None:
     """FAILED -> PROCESSING for a TRIM/EXIT held because resting stops were
-    unreadable, once only: a reason already marked "retried at" never matches
+    unreadable, or because its position read failed, once only: a reason already marked "retried at" never matches
     (m127). Returns the held reason for the call that won, else None."""
     conn = _get_conn()
     try:
@@ -3015,9 +3021,11 @@ def claim_failed_sell_for_retry(approval_id: int) -> str | None:
             cur.execute(
                 "UPDATE pending_approvals SET status='PROCESSING', decided_at=NOW() "
                 "WHERE id=%s AND status='FAILED' AND action IN ('TRIM','EXIT') "
-                "AND status_reason LIKE %s AND status_reason NOT LIKE %s "
+                "AND (status_reason LIKE %s OR status_reason LIKE %s OR status_reason LIKE %s) "
+                "AND status_reason NOT LIKE %s "
                 "AND status_reason NOT LIKE %s RETURNING status_reason",
-                (approval_id, HELD_SELL_REASON_PREFIX + "%", "%retried at%", f"%{SWEPT_REASON_MARK}%"),
+                (approval_id, HELD_SELL_REASON_PREFIX + "%", HELD_SELL_POSITION_PREFIX + "%",
+                 HELD_SELL_BROKER_PREFIX + "%", "%retried at%", f"%{SWEPT_REASON_MARK}%"),
             )
             row = cur.fetchone()
         conn.commit()

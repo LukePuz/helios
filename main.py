@@ -410,6 +410,22 @@ def _orders_worker_ready(wait_s: float = _ORDERS_WORKER_WAIT_S) -> bool:
     return False
 
 
+def _broker_port_open(timeout: float = 2.0, attempts: int = 3, pause_s: float = 5.0) -> bool:
+    """True if the IBKR API port accepts a TCP connection. A plain socket
+    probe: no API session, no get_ib retries. Errors count as closed; tried
+    a few times so a gateway mid-restart isn't read as down."""
+    import socket
+    for i in range(max(1, attempts)):
+        try:
+            import config
+            with socket.create_connection((config.IB_HOST, config.IB_PORT), timeout=timeout):
+                return True
+        except Exception:
+            if i + 1 < attempts:
+                time.sleep(pause_s)
+    return False
+
+
 def _startup_reconcile() -> None:
     """Startup position/order reconciliation. Both place or cancel orders
     through the orders queue, so they wait for the orders worker: run before
@@ -428,6 +444,37 @@ def _startup_reconcile() -> None:
         except Exception:
             pass
         return
+    if not _broker_port_open():
+        # Both passes would only fail after get_ib's retries, with a log
+        # line each. Say what was not checked: a stale market BUY queued at
+        # IBKR can still fill at the open while the gateway is logged out
+        # (audit 2026-12-06 03:23 #4).
+        logging.error("Startup reconciliation skipped: IBKR API port not listening")
+        try:
+            import db
+            from datetime import datetime, timezone
+            db.set_state("startup_reconcile_skipped_at", datetime.now(timezone.utc).isoformat())
+        except Exception as e:
+            logging.warning(f"could not record the skipped startup reconcile: {e}")
+        try:
+            import alerts
+            alerts._send(
+                "⚠️ <b>Startup reconciliation skipped — IBKR unreachable</b>\n"
+                "Stale market BUYs were not checked or cancelled and unstopped positions "
+                "were not adopted. It runs on its own if the gateway is back before "
+                "09:25 ET; otherwise restart helios-local outside market hours."
+            )
+        except Exception:
+            pass
+        return
+    # A boot pass that reaches the broker supersedes an earlier skip, so
+    # tasks.rerun_startup_reconcile doesn't run it a second time.
+    try:
+        import db
+        from datetime import datetime, timezone
+        db.set_state("startup_reconcile_rerun_at", datetime.now(timezone.utc).isoformat())
+    except Exception as e:
+        logging.warning(f"could not record the startup reconcile run: {e}")
     _reconcile_positions()
     # Under the late-fill reconcile's run lock: if this pass overran and beat
     # has started, the stale-BUY cancel mustn't overlap that task booking the

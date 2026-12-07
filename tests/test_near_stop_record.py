@@ -279,14 +279,18 @@ def test_monitor_rows_carry_no_near_stop_and_read_no_bars():
     with patch("market_data.minutes_since_open", return_value=1.2), \
          patch("market_data.market_session", return_value="rth"), \
          patch("db.get_price_history") as gp, \
+         patch("catalyst_service.client.upcoming_events", return_value=[]), \
          patch("db.log_activity_direct") as act:
         tasks._record_monitor_actions("check_trailing_stops", _RES)
         _join()
     gp.assert_not_called()
     extra = act.call_args.args[4]
     assert "near_stop" not in extra and "near_stop_error" not in extra
+    # macro_print_window reads the catalyst calendar (local SQLite, not the
+    # Postgres pool), on the writer thread (audit 2026-12-06 07:23 #2).
     assert set(extra) == {"task", "action", "minutes_since_open", "market_session",
-                          "current_price", "stop_price", "rth", "pct_vs_stop", "env"}
+                          "current_price", "stop_price", "rth", "pct_vs_stop",
+                          "macro_print_window", "env"}
 
 
 def test_the_monitor_code_has_no_near_stop():

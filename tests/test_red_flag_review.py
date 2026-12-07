@@ -498,3 +498,190 @@ def test_usable_verdict_keeps_the_key(monkeypatch):
     monkeypatch.setattr(red_flag, "backoff", lambda *a, **k: backed.append(a))
     crew.review_red_flag("NVDA", "late_filing", NVDA_TITLES[0], "2026-12-07")
     assert backed == []
+
+
+# ---- limitations audit 2026-12-05 21:23 #1 and #3 ----
+
+@pytest.mark.parametrize("ticker,title,reason", [
+    ("NVDA", "Nvidia supplier Super Micro delays 10-K filing", "counterparty"),
+    ("NVDA", "Super Micro, an Nvidia partner, delays annual report", "aside"),
+    ("NVDA", "Nvidia partner Super Micro's auditor resigns", "counterparty"),
+    ("MSFT", "Microsoft-backed OpenAI restates revenue figures", "hyphen_owner"),
+    ("AVGO", "Broadcom customer Super Micro discloses material weakness", "counterparty"),
+    ("NVDA", "Nvidia, Super Micro: SMCI delays 10-K again", "counterparty"),
+    ("AMD", "AMD shares slip on report of delayed 10-Q filing at Nvidia", "at_other"),
+    ("AMD", "AMD falls after auditor resigns at Nvidia", "at_other"),
+])
+def test_non_watchlist_or_postposed_subject_is_not_pinned_on_the_held_name(ticker, title, reason):
+    from agents import screener
+    assert red_flag.classes(title), title
+    assert screener._red_flag_unattributed(ticker, title) == reason
+
+
+@pytest.mark.parametrize("title", NVDA_TITLES + [
+    "Nvidia Shares Fall After Company Delays 10-Q Filing",
+    "Nvidia delays 10-Q filing by two weeks",
+    "Nvidia delays 10-Q filing until Friday",
+    "Nvidia's auditor resigns after review",
+    "Nvidia (NVDA) delays quarterly report, cites review",
+    "Exclusive: Nvidia to delay 10-Q as audit committee reviews deals",
+    "Nvidia delays 10-Q filing; Intel shares rise",
+    "Nvidia (NVDA) delays 10-Q; AMD (AMD) shares slide",
+])
+def test_real_held_name_flags_stay_pinned(title):
+    from agents import screener
+    assert red_flag.classes(title), title
+    assert screener._red_flag_unattributed("NVDA", title) is None
+    assert screener._red_flag_others_named("NVDA", title) == []
+
+
+def test_ticker_tag_is_not_an_aside():
+    from agents import screener
+    assert not screener._rf_closes_aside("(NVDA)")
+    assert not screener._rf_closes_aside("(NASDAQ:NVDA)")
+    assert screener._rf_closes_aside("Nvidia,")
+    assert screener._rf_closes_aside("(backed)")
+
+
+def test_unattributed_title_queues_nothing(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "RED_FLAG_REVIEW_ENABLED", True)
+    sent, r = [], _Redis()
+    rec = red_flag.maybe_queue("NVDA", "Nvidia supplier Super Micro delays 10-K filing", True,
+                               enqueue=lambda *a: sent.append(a), redis=r, names_ticker=True,
+                               others_named=[], unattributed="apposition")
+    assert sent == [] and r.keys == {}
+    assert rec["skipped"] == "not_about_ticker" and rec["attribution"] == "apposition"
+
+
+def test_screener_passes_unattributed_only_when_on():
+    import inspect
+    from agents import screener
+    assert "unattributed=_red_flag_unattributed(ticker, title) if _rf_match else None" \
+        in inspect.getsource(screener.screen)
+
+
+def test_unattributed_never_raises(monkeypatch):
+    import knowledge_loader
+    from agents import screener
+    monkeypatch.setattr(knowledge_loader, "load_watchlist", lambda: 1 / 0)
+    assert screener._red_flag_unattributed("NVDA", "Nvidia delays 10-Q") is None
+
+
+def test_no_usable_verdict_routes_nothing_and_writes_no_rule_row(monkeypatch):
+    crew, calls = _review_stubs(monkeypatch, {"action": "WATCH", "conviction": 1, "model_used": "stub"})
+    monkeypatch.setattr(red_flag, "backoff", lambda *a, **k: None)
+    crew.review_red_flag("NVDA", "late_filing", NVDA_TITLES[0], "2026-12-07")
+    assert calls["apply_path"] is None and calls["routed"] == [] and calls["unrouted"] == []
+
+
+# Probe set from the fresh review of d8516afd (85 headlines; expectation is
+# whether the held name is the red flag's subject). Known residual, still
+# queued (the analyst sees the title): an unknown company inside a comma
+# aside ("Oracle falls after Crusoe, its data-center partner, delays ..."),
+# and title-case "Microsoft Cloud Partner Rackspace Restates Results".
+_ATTRIBUTION_PROBE = [
+    ('AMD', 'AMD slips as Super Micro delays 10-K filing', 'skip'),
+    ('AMD', 'AMD Falls After Super Micro Delays 10-K Filing - Bloomberg.com', 'skip'),
+    ('AMD', 'AMD Falls After Auditor Resigns At Super Micro', 'skip'),
+    ('AMD', 'AMD Shares Slip On Report Of Delayed 10-Q Filing At Nvidia', 'skip'),
+    ('AMD', 'AMD slides as Smart Global Holdings delays 10-K', 'skip'),
+    ('AMD', 'AMD slides as server maker Penguin Solutions delays 10-K', 'skip'),
+    ('NVDA', 'Nvidia Supplier Super Micro Delays 10-K Filing - Bloomberg.com', 'skip'),
+    ('NVDA', 'Nvidia falls as Super Micro delays 10-K again', 'skip'),
+    ('NVDA', "Nvidia's Biggest Server Partner Super Micro Delays Annual Report", 'skip'),
+    ('NVDA', "Nvidia-backed Figure AI's auditor resigns", 'skip'),
+    ('NVDA', 'Nvidia shares dip as Applied Digital peer Soluna delays 10-K', 'skip'),
+    ('NVDA', 'Nvidia (NVDA) Falls as Super Micro Discloses Material Weakness', 'skip'),
+    ('NVDA', 'Chip stocks: Nvidia down after Wolfspeed delays 10-K', 'skip'),
+    ('MSFT', 'Microsoft-Backed OpenAI Restates Revenue Figures - WSJ', 'skip'),
+    ('MSFT', 'Microsoft falls after Oracle restates results', 'skip'),
+    ('MSFT', 'Microsoft slips as Lumen Technologies restates results', 'skip'),
+    ('AVGO', 'Broadcom falls as VMware customer Rackspace restates results', 'skip'),
+    ('AVGO', 'Broadcom Slides as Hock Tan Ally Marvell Delays 10-Q', 'skip'),
+    ('AVGO', 'Broadcom down after Super Micro delays 10-K', 'skip'),
+    ('ORCL', 'Oracle slides as customer OpenAI restates revenue', 'skip'),
+    ('ORCL', 'Oracle drops as TikTok parent ByteDance delays annual report', 'skip'),
+    ('CRWV', 'CoreWeave Falls as Core Scientific Delays 10-K', 'skip'),
+    ('CRWV', 'CoreWeave slips after Galaxy Digital delays 10-K', 'skip'),
+    ('CRWV', 'CoreWeave, Nebius fall as Applied Digital delays 10-K', 'skip'),
+    ('CRWV', 'CoreWeave drops as landlord Core Scientific restates results', 'skip'),
+    ('NVDA', 'Nvidia, Super Micro fall; Supermicro delays 10-K', 'skip'),
+    ('NVDA', 'Super Micro delays 10-K; Nvidia (NVDA) shares fall', 'skip'),
+    ('NVDA', 'Material weakness at Super Micro weighs on Nvidia', 'skip'),
+    ('NVDA', 'Why Nvidia Fell Today: Super Micro Delays 10-K', 'skip'),
+    ('NVDA', "Nvidia Stock Falls. Super Micro Delays Its 10-K. - Barron's", 'skip'),
+    ('NVDA', 'Nvidia Stock Dips As Supplier SK Hynix Restates Results', 'skip'),
+    ('NVDA', 'Nvidia shares slide after Semafor reports Dell expected to delay 10-K filing', 'skip'),
+    ('NVDA', 'Nvidia delays 10-Q, report by Bloomberg', 'queue'),
+    ('NVDA', 'Nvidia delays 10-Q filing, per report from Reuters', 'queue'),
+    ('NVDA', 'Nvidia delays 10-Q filing by Nov. 15', 'queue'),
+    ('NVDA', 'Nvidia delays 10-Q filing by Two Weeks', 'queue'),
+    ('NVDA', 'Nvidia Delays 10-Q Filing By Two Weeks', 'queue'),
+    ('NVDA', 'Nvidia delays 10-Q filing after warning from Deloitte', 'queue'),
+    ('NVDA', 'Nvidia delays 10-Q filing at request of Audit Committee', 'queue'),
+    ('NVDA', "Nvidia delays 10-Q filing at SEC's request", 'queue'),
+    ('NVDA', 'Nvidia delays 10-Q filing; Shares Fall 5% at Nasdaq open', 'queue'),
+    ('NVDA', 'Nvidia delays 10-Q filing from Monday to Thursday', 'queue'),
+    ('NVDA', 'Nvidia delays 10-Q filing by Up To Five Days', 'queue'),
+    ('NVDA', 'Nvidia delays 10-Q, cites review by PwC', 'queue'),
+    ('NVDA', 'Nvidia, the chipmaker, delays 10-Q', 'queue'),
+    ('NVDA', 'Nvidia, citing internal review, delays 10-Q filing', 'queue'),
+    ('NVDA', "Nvidia, after Huang's grilling, delays 10-Q filing", 'queue'),
+    ('NVDA', 'Nvidia (NASDAQ: NVDA) delays 10-Q filing', 'queue'),
+    ('ORCL', 'Oracle (NYSE: ORCL) Delays 10-K Filing', 'queue'),
+    ('NVDA', 'NVIDIA Corporation (NASDAQ: NVDA) today said it will delay the filing of its 10-Q', 'queue'),
+    ('NVDA', 'Nvidia (NVDA), delays 10-Q', 'queue'),
+    ('NVDA', 'Nvidia (NVDA.O) delays 10-Q filing', 'queue'),
+    ('NVDA', "Nvidia's Mellanox unit restates results", 'queue'),
+    ('NVDA', "Nvidia's China unit restates results; parent delays 10-Q", 'queue'),
+    ('NVDA', 'Nvidia customer concentration cited as company delays 10-Q', 'queue'),
+    ('NVDA', "Nvidia, world's most valuable company, delays 10-Q", 'queue'),
+    ('NVDA', 'Nvidia Says Its Auditor Resigned From Role Effective Friday', 'queue'),
+    ('NVDA', "Nvidia's auditor resigns; shares fall by 6%", 'queue'),
+    ('NVDA', 'Nvidia auditor resigns from account after dispute', 'queue'),
+    ('AMD', 'AMD delays 10-Q filing, report by Reuters', 'queue'),
+    ('AMD', 'Advanced Micro Devices delays 10-Q filing at SEC request', 'queue'),
+    ('AMD', 'AMD (NASDAQ: AMD) delays 10-Q', 'queue'),
+    ('AMD', 'AMD Supplier Agreements Under Review as Company Delays 10-Q', 'queue'),
+    ('MSFT', 'Microsoft delays 10-K filing, report from The Information', 'queue'),
+    ('MSFT', 'Microsoft Partners With Deloitte; Delays 10-K', 'queue'),
+    ('AVGO', 'Broadcom (AVGO) delays 10-K filing by one week', 'queue'),
+    ('AVGO', "Broadcom's VMware unit restates results", 'queue'),
+    ('ORCL', 'Oracle delays 10-K filing by a month', 'queue'),
+    ('ORCL', 'Oracle delays 10-K filing by Nov. 30', 'queue'),
+    ('CRWV', 'CoreWeave delays 10-Q filing by Dec. 15', 'queue'),
+    ('CRWV', 'CoreWeave delays 10-Q, cites review by Deloitte', 'queue'),
+    ('CRWV', 'CoreWeave, backed by Nvidia, delays 10-Q', 'queue?'),
+    ('CRWV', 'CoreWeave Units Sold at Discount as Company Delays 10-Q', 'queue'),
+    ('NVDA', 'Nvidia Delays 10-Q Filing After Request From SEC', 'queue'),
+    ('NVDA', 'Nvidia delays 10-Q filing, cites audit by Ernst & Young', 'queue'),
+    ('NVDA', 'Exclusive: Nvidia to delay 10-Q, sources say', 'queue'),
+    ('NVDA', 'Nvidia delays 10-Q; report by WSJ', 'queue'),
+    ('NVDA', 'Nvidia Delays 10-Q, WSJ Reports', 'queue'),
+    ('NVDA', 'Nvidia delays 10-Q filing until later in December', 'queue'),
+    ('NVDA', 'Nvidia delays 10-Q filing from Friday', 'queue'),
+    ('NVDA', 'Nvidia delays 10-Q filing, blames outage at Workday', 'queue'),
+]
+
+
+@pytest.mark.parametrize("held,title,expected", _ATTRIBUTION_PROBE)
+def test_attribution_probe(held, title, expected):
+    from agents import screener
+    cls = red_flag.classes(title)
+    queued = (bool(cls) and screener._title_names_ticker(held, title) is not False
+              and not screener._red_flag_others_named(held, title)
+              and not screener._red_flag_unattributed(held, title))
+    assert queued == (expected == "queue") or not cls
+
+
+@pytest.mark.parametrize("title", [
+    "Nvidia says Q3 10-Q delayed",
+    "Nvidia falls after WSJ: 10-Q delayed",
+    "Nvidia delays 10-Q; chip stocks fall at the open, AMD down 3%",
+    "Nvidia unveils 96-gigabyte chip, delays 10-Q",
+])
+def test_review_8d612e3a_shapes_stay_pinned(title):
+    from agents import screener
+    assert red_flag.classes(title), title
+    assert screener._red_flag_unattributed("NVDA", title) is None

@@ -29,12 +29,7 @@ picked), "neither, horizon over", "neither yet, horizon open", or
 "no sessions yet" ("no full session in horizon" when the horizon ended
 before one). A plan whose level was already on the wrong side of the
 entry price at creation is reported as "level past entry at creation" and
-not scored for that pair. A pair whose entry or level is NaN or infinite,
-or whose rule reads a NaN or infinite bar value (low / high, or close) at
-or before its first hit (any session when nothing hit), is "non-finite":
-not scored, counted and named (a NaN fails every comparison, so it would
-otherwise read as no hit); no bar is dropped or changed (whether to is
-Luke's).
+not scored for that pair.
 
 A level-distance section groups the scored outcomes by fixed display bins
 of the up/down distance ratio and of each level's own distance from entry
@@ -48,6 +43,18 @@ threshold or promotion rule is chosen here, and any count with n < 5 is
 marked insufficient. Levels are shown as % from the plan's entry price,
 never as prices.
 
+Three sections address that overlap (audit 2256, roadmap 04fc), as
+descriptions, not a choice of unit:
+  - first plan per revision chain (replaces_id followed back to the first
+    plan in the data), scored once per chain;
+  - first plan per position episode (a maximal span with a trade_outcomes
+    lot open on the name; a plan belongs to the first episode not yet ended
+    when it was written), scored once per episode;
+  - REVISE counts: revise_from_unexecuted and catalyst_date_before_created as
+    recorded on REVISE observations (signals provenance.plan, from the
+    record's ship date), and the same two facts derived from trade_plans and
+    the trades table's BUY rows for every revision in the data.
+
     env -C ~/Desktop/trading_bot SUPABASE_PORT=6543 venv/bin/python \
         scripts/plan_forward_readout.py [--since 2026-10-28] [--out FILE]
 
@@ -56,7 +63,6 @@ Read-only: one transaction opened READ ONLY, then rolled back.
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import os
 import statistics
 import subprocess
@@ -76,7 +82,7 @@ RULES = ("intraday", "close")
 OUTCOMES = ("down first", "up first", "both/same bar", "neither, horizon over",
             "neither yet, horizon open", "no sessions yet", "no full session in horizon",
             "level past entry at creation",
-            "level missing", "non-finite")
+            "level missing")
 SCORED = ("down first", "up first", "both/same bar", "neither, horizon over")
 # Fixed display bins for the level-distance section: (low, high, label),
 # low inclusive, high exclusive, None = open. For grouping the table only;
@@ -128,12 +134,6 @@ def horizon_sessions(bars: list[dict], created_at, horizon_end) -> list[dict]:
     return out
 
 
-def _finite(v) -> bool:
-    """False only for a NaN or infinite number; None counts as finite
-    (scripts/_bar_qa.py's is_finite)."""
-    return _bar_qa().is_finite(v)
-
-
 def _hit(b: dict, level: float, down: bool, rule: str) -> bool:
     if rule == "close":
         return b["close"] <= level if down else b["close"] >= level
@@ -143,21 +143,12 @@ def _hit(b: dict, level: float, down: bool, rule: str) -> bool:
 def score_pair(sessions: list[dict], entry, down_level, up_level, rule: str,
                horizon_end, last_bar: date | None) -> dict:
     """{"outcome", "index", "date"} for one level pair under one hit rule.
-    index is the 0-based session of the first hit (None when nothing hit).
-    "non-finite" (with nonfinite: the bar's date, or "level") when the entry
-    or a level is NaN or infinite, or the bar value the rule reads is, at or
-    before the first hit."""
-    if not all(_finite(v) for v in (entry, down_level, up_level)):
-        return {"outcome": "non-finite", "index": None, "date": None, "nonfinite": "level"}
+    index is the 0-based session of the first hit (None when nothing hit)."""
     if down_level is None or up_level is None or not entry:
         return {"outcome": "level missing", "index": None, "date": None}
     if down_level >= entry or up_level <= entry:
         return {"outcome": "level past entry at creation", "index": None, "date": None}
-    keys = ("close",) if rule == "close" else ("low", "high")
     for i, b in enumerate(sessions):
-        if not all(_finite(b.get(k)) for k in keys):
-            return {"outcome": "non-finite", "index": None, "date": None,
-                    "nonfinite": str(b["date"])}
         d, u = _hit(b, down_level, True, rule), _hit(b, up_level, False, rule)
         if d and u:
             return {"outcome": "both/same bar", "index": i, "date": b["date"]}
@@ -187,8 +178,7 @@ def analyse_plan(plan: dict, bars: list[dict]) -> dict:
     closed_d = closed.astimezone(NY).date() if closed else None
     out = {"plan": plan, "sessions": len(sess), "pairs": {},
            "pct": {k: (round((_num(plan.get(k)) / entry - 1) * 100, 2)
-                       if _num(plan.get(k)) and entry and _finite(_num(plan.get(k)))
-                       and _finite(entry) else None)
+                       if _num(plan.get(k)) and entry else None)
                    for k in ("invalidation_price", "target_price", "structural_stop", "t1")}}
     for name, down_k, up_k in PAIRS:
         res = {}
@@ -233,12 +223,6 @@ def _pair_table(recs: list[dict], pair: str, rule: str) -> list[str]:
     hits = [x for x in scored if x["date"] is not None]
     lines.append(f"First hit while the plan was still in force: "
                  f"{count(sum(bool(x['in_force']) for x in hits), len(hits))}.")
-    bad = sorted(f"{r['plan']['ticker']} plan {r['plan']['id']} ({x['nonfinite']})"
-                 for r, x in ((r, r["pairs"][pair][rule]) for r in recs)
-                 if x["outcome"] == "non-finite")
-    lines.append(f"Non-finite (NaN or infinite level, or bar value at or before the first hit; "
-                 f"not scored, no bar dropped): {len(bad)}" + (f": {', '.join(bad)}" if bad else "")
-                 + ".")
     return lines
 
 
@@ -280,8 +264,184 @@ def _bin_table(recs: list[dict], pair: str, down_k: str, up_k: str, rule: str,
     return lines
 
 
+def _ts(v) -> datetime | None:
+    """An aware datetime from a datetime, an ISO string or a date (a date is
+    00:00 New York). None for None or an unreadable value."""
+    if v is None:
+        return None
+    if isinstance(v, date) and not isinstance(v, datetime):
+        return datetime.combine(v, time(0), tzinfo=NY)
+    try:
+        return _aware(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def chain_roots(plans: list[dict]) -> dict:
+    """{plan id: id of its revision chain's first plan in the data}, following
+    replaces_id back. A predecessor outside the data (before --since, or
+    missing) ends the walk at the oldest plan reached."""
+    by_id = {p["id"]: p for p in plans}
+    roots = {}
+    for p in plans:
+        cur, seen = p, {p["id"]}
+        while cur.get("replaces_id") in by_id and cur["replaces_id"] not in seen:
+            cur = by_id[cur["replaces_id"]]
+            seen.add(cur["id"])
+        roots[p["id"]] = cur["id"]
+    return roots
+
+
+def position_episodes(lots: list[dict]) -> dict:
+    """{ticker: [(start, end), ...]} oldest first: each episode is a maximal
+    span in which at least one trade_outcomes lot on the ticker is open, from
+    the lot's entry to its exit (end None: still open). Overlapping or
+    touching lots merge."""
+    by: dict = {}
+    for lot in lots:
+        start = _ts(lot.get("entry_at"))
+        if start is None:
+            continue
+        by.setdefault(lot["ticker"], []).append((start, _ts(lot.get("exit_at"))))
+    out: dict = {}
+    for t, spans in by.items():
+        merged: list = []
+        for s, e in sorted(spans, key=lambda x: x[0]):
+            if merged and (merged[-1][1] is None or s <= merged[-1][1]):
+                ps, pe = merged[-1]
+                merged[-1] = (ps, None if pe is None or e is None else max(pe, e))
+            else:
+                merged.append((s, e))
+        out[t] = merged
+    return out
+
+
+def episode_of(plan: dict, episodes: dict) -> int | None:
+    """The index of the ticker's first episode that had not ended when the
+    plan was created (so a plan written before a position opened, and after
+    the previous one closed, belongs to the next position), or None when
+    every episode had ended (no position after the plan)."""
+    c = _aware(plan["created_at"])
+    for i, (_s, e) in enumerate(episodes.get(plan["ticker"], [])):
+        if e is None or e > c:
+            return i
+    return None
+
+
+def revise_derived(plans: list[dict], buys: dict) -> list[dict]:
+    """For each plan whose replaces_id is in the data (a revision), the
+    revised plan's two facts from the tables, by the same definitions as the
+    recorded fields: from_unexecuted, no BUY trades row on the ticker after
+    the revised plan's created_at up to the revision's created_at; and
+    catalyst_before_created, the revised plan's catalyst_date before its
+    created_at's New York date (None without a catalyst date)."""
+    by_id = {p["id"]: p for p in plans}
+    out = []
+    for p in plans:
+        prev = by_id.get(p.get("replaces_id"))
+        if prev is None:
+            continue
+        lo, hi = _aware(prev["created_at"]), _aware(p["created_at"])
+        filled = any(lo < _aware(t) <= hi for t in buys.get(p["ticker"], []))
+        cd = _day(prev.get("catalyst_date"))
+        out.append({"ticker": p["ticker"], "plan_id": p["id"], "from_unexecuted": not filled,
+                    "catalyst_before_created": (cd < lo.astimezone(NY).date()) if cd else None})
+    return out
+
+
+def _tally(vals: list) -> str:
+    """'true a, false b, unknown c' over True / False / None values."""
+    return (f"true {sum(v is True for v in vals)}, false {sum(v is False for v in vals)}, "
+            f"unknown {sum(v is None for v in vals)}")
+
+
+def _int_spread(values: list[int]) -> str:
+    """'min a, median b, max c' as plain counts ('-' with no values)."""
+    if not values:
+        return "-"
+    return (f"min {min(values)}, median {statistics.median(values):g}, "
+            f"max {max(values)}")
+
+
+_REVISE_KEYS = ("revise_from_unexecuted", "catalyst_date_before_created")
+
+
+def chain_sections(recs: list[dict], extra: dict) -> list[str]:
+    """The chain, position-episode and REVISE sections (see the module
+    docstring). extra: {"lots", "buys", "revise_rows"} from _fetch_extra."""
+    plans = [r["plan"] for r in recs]
+    roots = chain_roots(plans)
+    chains: dict = {}
+    for r in recs:
+        chains.setdefault(roots[r["plan"]["id"]], []).append(r)
+    firsts = [min(rs, key=lambda r: _aware(r["plan"]["created_at"])) for rs in chains.values()]
+    eps = position_episodes(extra.get("lots") or [])
+    by_ep: dict = {}
+    for r in recs:
+        i = episode_of(r["plan"], eps)
+        if i is not None:
+            by_ep.setdefault((r["plan"]["ticker"], i), []).append(r)
+    ep_firsts = [min(rs, key=lambda r: _aware(r["plan"]["created_at"])) for rs in by_ep.values()]
+    lines = ["## First plan per revision chain", "",
+             "One row per chain: a chain follows replaces_id back from each plan to the first "
+             "plan in the data. Only the chain's first plan is scored, so a name that revises "
+             "every few hours counts once per chain. Description only; whether a chain or a "
+             "position is the unit for any study is Luke's.", "",
+             f"Chains: {len(chains)} from {len(recs)} plans. Plans per chain: "
+             f"{_int_spread([len(v) for v in chains.values()])}.", ""]
+    for rule in RULES:
+        lines += [f"### Analyst levels, {rule} rule", ""] + _pair_table(firsts, "analyst", rule) + [""]
+    lines += ["## First plan per position episode", "",
+              "An episode is a maximal span in which at least one trade_outcomes lot on the name "
+              "is open (entry to exit fill, else exit date; open lots run on). A plan belongs to "
+              "the first episode that had not ended when it was written, so the plan an OPEN "
+              "wrote before its fill belongs to that position; a plan after the last position "
+              "closed belongs to none. Only each episode's first plan is scored.", "",
+              f"Episodes with a plan: {len(by_ep)}. Plans in no episode: "
+              f"{len(recs) - sum(len(v) for v in by_ep.values())}.", ""]
+    for rule in RULES:
+        lines += [f"### Analyst levels, {rule} rule", ""] + _pair_table(ep_firsts, "analyst", rule) + [""]
+    lines += ["### Per name", "",
+              "| name | plans | chains | longest chain | episodes with a plan | plans in no episode |",
+              "|---|---|---|---|---|---|"]
+    names: dict = {}
+    for r in recs:
+        names.setdefault(r["plan"]["ticker"], []).append(r)
+    for t in sorted(names, key=lambda t: (-len(names[t]), t)):
+        ch = [v for k, v in chains.items() if next(iter(v))["plan"]["ticker"] == t]
+        neps = sum(1 for (tk, _i) in by_ep if tk == t)
+        noep = len(names[t]) - sum(len(v) for (tk, _i), v in by_ep.items() if tk == t)
+        lines.append(f"| {t} | {len(names[t])} | {len(ch)} | {max(len(v) for v in ch)} | "
+                     f"{neps} | {noep} |")
+    derived = revise_derived(plans, extra.get("buys") or {})
+    rows = extra.get("revise_rows") or []
+    lines += ["", "## REVISE: unfilled plan and past catalyst", "",
+              "revise_from_unexecuted: no BUY trades row on the name after the revised plan was "
+              "written, up to the revision. catalyst_date_before_created: the revised plan's "
+              "catalyst date was before its own creation date (New York). When a plan revises "
+              "is unchanged; these only describe what was revised.", "",
+              f"Recorded on REVISE observations (signals provenance.plan, since the record "
+              f"shipped): {len(rows)} rows."]
+    for k in _REVISE_KEYS:
+        have = [row["plan"] for row in rows if k in (row.get("plan") or {})]
+        lines.append(f"- {k}: {_tally([p[k] for p in have])}; not recorded "
+                     f"{len(rows) - len(have)}.")
+    lines += ["", f"Derived from trade_plans and trades, for every revision whose revised plan "
+              f"is in the data: {len(derived)} revisions.",
+              f"- from_unexecuted: {_tally([d['from_unexecuted'] for d in derived])}.",
+              f"- catalyst_before_created: {_tally([d['catalyst_before_created'] for d in derived])}.",
+              "", "| name | revisions | from_unexecuted | catalyst_before_created |", "|---|---|---|---|"]
+    dn: dict = {}
+    for d in derived:
+        dn.setdefault(d["ticker"], []).append(d)
+    for t in sorted(dn, key=lambda t: (-len(dn[t]), t)):
+        lines.append(f"| {t} | {len(dn[t])} | {sum(d['from_unexecuted'] for d in dn[t])} | "
+                     f"{sum(d['catalyst_before_created'] is True for d in dn[t])} |")
+    return lines
+
+
 def readout(recs: list[dict], since: date, env: str, head: str, now: datetime,
-            last_bar: date | None) -> str:
+            last_bar: date | None, extra: dict | None = None) -> str:
     tickers: dict = {}
     for r in recs:
         tickers.setdefault(r["plan"]["ticker"], []).append(r)
@@ -339,6 +499,8 @@ def readout(recs: list[dict], since: date, env: str, head: str, now: datetime,
         lines.append(f"| {t} | {len(res)} | {res.count('down first')} | {res.count('up first')} | "
                      f"{res.count('both/same bar')} | {res.count('neither, horizon over')} | "
                      f"{sum(o not in SCORED for o in res)} |")
+    if extra is not None:
+        lines += [""] + chain_sections(recs, extra)
     lines += ["", "## Per plan", "",
               "| plan | name | status | created (ET) | horizon end | sessions | inval % | target % | "
               "analyst (intraday) | analyst (close) | stop % | t1 % | compiled (intraday) |",
@@ -360,10 +522,13 @@ def readout(recs: list[dict], since: date, env: str, head: str, now: datetime,
     return "\n".join(lines) + "\n"
 
 
-def build(plans: list[dict], bars: dict, since: date, env: str, head: str, now: datetime) -> str:
+def build(plans: list[dict], bars: dict, since: date, env: str, head: str, now: datetime,
+          extra: dict | None = None) -> str:
+    """extra: {"lots", "buys", "revise_rows"} (from _fetch_extra) adds the chain,
+    episode and REVISE sections; None leaves them out."""
     recs = [analyse_plan(p, bars.get(p["ticker"], [])) for p in plans]
     last_bar = max((b["date"] for bs in bars.values() for b in bs), default=None)
-    return readout(recs, since, env, head, now, last_bar)
+    return readout(recs, since, env, head, now, last_bar, extra)
 
 
 def _fetch(since: date, env: str):
@@ -375,7 +540,8 @@ def _fetch(since: date, env: str):
             cur.execute("SET TRANSACTION READ ONLY")   # this transaction only, not the pooled conn
             cols = ("id", "ticker", "status", "source", "created_at", "closed_at", "close_reason",
                     "entry_price", "invalidation_price", "target_price", "horizon_end",
-                    "last_relation", "revision", "structural_stop", "t1", "levels_source")
+                    "last_relation", "revision", "structural_stop", "t1", "levels_source",
+                    "replaces_id", "catalyst_date")
             cur.execute(f"SELECT {', '.join(cols)} FROM trade_plans "
                         "WHERE trading_env = %s AND created_at >= %s", (env, start))
             plans = []
@@ -403,19 +569,44 @@ def _fetch(since: date, env: str):
     return plans, bars
 
 
-_BAR_QA = None
-
-
-def _bar_qa():
-    """scripts/_bar_qa.py (the non-finite bar flag) as a module, loaded once."""
-    global _BAR_QA
-    if _BAR_QA is None:
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_bar_qa.py")
-        spec = importlib.util.spec_from_file_location("_bar_qa", path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        _BAR_QA = mod
-    return _BAR_QA
+def _fetch_extra(since: date, env: str, tickers: list[str]) -> dict:
+    """The chain, episode and REVISE sections' reads, for build's extra:
+    {"lots", "buys", "revise_rows"}. Its own transaction, READ ONLY, then
+    rolled back; times and provenance keys only. Kept apart from _fetch so
+    _fetch's (plans, bars) return, which weekly_readouts unpacks into build,
+    is unchanged."""
+    import db
+    start = datetime.combine(since, time(0), tzinfo=NY)
+    conn = db._get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")   # this transaction only, not the pooled conn
+            # Lots for the position episodes: every lot on these names still
+            # open, or closed on or after the start (times only).
+            cur.execute("SELECT ticker, entry_date, COALESCE(exit_fill_at, exit_date) "
+                        "FROM trade_outcomes WHERE trading_env = %s AND ticker = ANY(%s) "
+                        "AND (exit_date IS NULL OR COALESCE(exit_fill_at, exit_date) >= %s)",
+                        (env, tickers, start))
+            lots = [{"ticker": t, "entry_at": e, "exit_at": x} for t, e, x in cur.fetchall()]
+            # BUY trades rows (times only) for the derived REVISE facts.
+            cur.execute("SELECT symbol, timestamp FROM trades WHERE trading_env = %s "
+                        "AND side = 'BUY' AND symbol = ANY(%s) AND timestamp >= %s",
+                        (env, tickers, start))
+            buys: dict = {}
+            for t, ts in cur.fetchall():
+                buys.setdefault(t, []).append(ts)
+            cur.execute("SELECT symbol, provenance->'plan' FROM signals WHERE trading_env = %s "
+                        "AND timestamp >= %s AND provenance->'plan'->>'relation' = 'REVISE'",
+                        (env, start))
+            revise_rows = [{"ticker": t, "plan": pl if isinstance(pl, dict) else {}}
+                           for t, pl in cur.fetchall()]
+    finally:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        db._put_conn(conn)
+    return {"lots": lots, "buys": buys, "revise_rows": revise_rows}
 
 
 def main() -> None:
@@ -426,13 +617,13 @@ def main() -> None:
     since = date.fromisoformat(args.since)
     from config import TRADING_ENV
     plans, bars = _fetch(since, TRADING_ENV)
+    extra = _fetch_extra(since, TRADING_ENV, sorted({p["ticker"] for p in plans}))
     try:
         head = subprocess.run(["git", "-C", HERE, "rev-parse", "--short", "HEAD"],
                               capture_output=True, text=True).stdout.strip() or "unknown"
     except Exception:
         head = "unknown"
-    text = build(plans, bars, since, TRADING_ENV, head, datetime.now(timezone.utc))
-    text += "\n" + _bar_qa().flag_line(bars) + "\n"   # flag only (scripts/_bar_qa.py)
+    text = build(plans, bars, since, TRADING_ENV, head, datetime.now(timezone.utc), extra)
     if args.out:
         with open(args.out, "w") as f:
             f.write(text)

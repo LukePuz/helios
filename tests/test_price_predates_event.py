@@ -178,5 +178,4 @@ def test_the_analyst_reads_no_new_key():
         s = p.read_text(errors="ignore")
         if any(k in s for k in ("price_predates_event", "after_last_trade")):
             hits.append(p.relative_to(root).as_posix())
-    assert sorted(hits) == ["agents/crew.py", "scripts/price_age_readout.py",   # offline readout
-                            "scripts/shadow_registry_check.py"]
+    assert sorted(hits) == ["agents/crew.py", "scripts/shadow_registry_check.py"]

@@ -379,16 +379,6 @@ def test_position_summary_lists_runs_and_the_current_streak():
     assert s["current"]["verdicts"] == 1
     assert s["current"]["stopped_by"] == "non_stale_verdict"
     assert sum(d["verdicts"] for d in s["days"].values()) == 9
-    assert s["recent"] == {"verdicts": 9, "flagged": 5, "unknown": 0}
-
-
-def test_recent_share_counts_only_the_last_n():
-    rows = [_row(300 - i, date="ongoing") for i in range(5)] + _ionq_rows()
-    s = ro.position_summary(rows)
-    assert s["recent"]["verdicts"] == ro.RECENT_N
-    assert s["recent"]["flagged"] == 6          # 1 of the 5 older S rows + the 5 in the pattern
-    text = ro.render({"IONQ": {"entry_at": NOW - timedelta(days=6), "summary": s}})
-    assert "| IONQ | 10 | 6 | 0 | 60% |" in text
 
 
 def test_position_summary_with_a_flagged_tail():

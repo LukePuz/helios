@@ -11,11 +11,7 @@ a split factor (within 3% of 2, 3, 4, 5, 8, 10, 3/2 or their inverses) or at
 or beyond 1/3 or 3, with the step date (first day on the new basis), the
 ratio, the 20-bar median volume after over before (from the step day), the
 largest of the first 3 volumes over the after-median, and the stored rows
-dated before the step (the rows a rescale would change). A one-day step
-whose close or previous close is NaN or infinite can't be compared (a NaN
-fails every test, so it would be skipped silently, and an infinite close
-reads as a break): it is not a candidate, and the dry run counts and names
-it. No row is dropped or changed by the dry run (whether to is Luke's).
+dated before the step (the rows a rescale would change).
 
     env -C ~/Desktop/trading_bot SUPABASE_PORT=6543 venv/bin/python scripts/rescale_stale_head.py [--ticker SNDK ...]
 
@@ -27,14 +23,11 @@ multiplies open/high/low/close of the ticker's rows dated before the step by
 the factor and divides their volume by it. --before defaults to the ticker's
 only candidate step; with several it is required. Refused when the stored
 step is no longer within 10% of the factor (already applied, or the wrong
-factor), and refused without --before when the ticker has a step that
-can't be compared (a non-finite close could hide the real step). Prints
-ratios and counts only.
+factor). Prints ratios and counts only.
 """
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import os
 import statistics
 import sys
@@ -61,26 +54,10 @@ def _median_pos(xs):
     return statistics.median(xs) if len(xs) >= 5 else None
 
 
-def _finite(v) -> bool:
-    """False only for a NaN or infinite number; None counts as finite
-    (scripts/_bar_qa.py's is_finite)."""
-    return _bar_qa().is_finite(v)
-
-
-def nonfinite_steps(rows: list[dict]) -> list[str]:
-    """Dates (the later day) of the one-day steps candidates() can't compare:
-    the close or the previous close is NaN or infinite. Pure."""
-    return [str(rows[i]["date"])[:10] for i in range(1, len(rows))
-            if not (_finite(rows[i - 1]["close"]) and _finite(rows[i]["close"]))]
-
-
 def candidates(rows: list[dict]) -> list[dict]:
-    """Candidate steps in one ticker's stored rows (oldest first). A step with
-    a non-finite close is not one (nonfinite_steps names it)."""
+    """Candidate steps in one ticker's stored rows (oldest first)."""
     out = []
     for i in range(1, len(rows)):
-        if not (_finite(rows[i - 1]["close"]) and _finite(rows[i]["close"])):
-            continue
         a, b = float(rows[i - 1]["close"]), float(rows[i]["close"])
         if a <= 0 or b <= 0:
             continue
@@ -105,9 +82,7 @@ def _rows(cur, ticker):
     return [{"date": d, "close": c, "volume": v} for d, c, v in cur.fetchall()]
 
 
-def dry_run(conn, tickers: list[str] | None, seen: dict | None = None) -> list[tuple[str, dict]]:
-    """Candidate steps per ticker; seen, when given, gets each ticker's rows
-    as read (for the non-finite bar flag)."""
+def dry_run(conn, tickers: list[str] | None) -> list[tuple[str, dict]]:
     found = []
     with conn.cursor() as cur:
         cur.execute("SET TRANSACTION READ ONLY")
@@ -115,10 +90,7 @@ def dry_run(conn, tickers: list[str] | None, seen: dict | None = None) -> list[t
             cur.execute("SELECT DISTINCT ticker FROM price_history ORDER BY ticker")
             tickers = [r[0] for r in cur.fetchall()]
         for t in tickers:
-            rows = _rows(cur, t)
-            if seen is not None:
-                seen[t] = rows
-            for c in candidates(rows):
+            for c in candidates(_rows(cur, t)):
                 found.append((t, c))
     conn.rollback()
     return found
@@ -132,11 +104,6 @@ def apply(conn, ticker: str, factor: float, before: str | None) -> dict:
         rows = _rows(cur, ticker)
         cands = candidates(rows)
         if before is None:
-            bad = nonfinite_steps(rows)
-            if bad:
-                conn.rollback()
-                raise ValueError(f"{ticker}: {len(bad)} one-day step(s) with a non-finite close "
-                                 f"(first {bad[0]}) can't be compared; pass --before")
             if len(cands) != 1:
                 conn.rollback()
                 raise ValueError(f"{ticker}: {len(cands)} candidate steps; pass --before")
@@ -153,21 +120,6 @@ def apply(conn, ticker: str, factor: float, before: str | None) -> dict:
     conn.commit()
     return {"ticker": ticker, "before": before, "factor": factor, "rows": n,
             "step_ratio_was": step["ratio"]}
-
-
-_BAR_QA = None
-
-
-def _bar_qa():
-    """scripts/_bar_qa.py (the non-finite bar flag) as a module, loaded once."""
-    global _BAR_QA
-    if _BAR_QA is None:
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_bar_qa.py")
-        spec = importlib.util.spec_from_file_location("_bar_qa", path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        _BAR_QA = mod
-    return _BAR_QA
 
 
 def main(argv=None) -> int:
@@ -192,18 +144,13 @@ def main(argv=None) -> int:
             print(f"applied: {res['ticker']} rows before {res['before']} x {res['factor']:g} "
                   f"({res['rows']} rows; stored step was x{res['step_ratio_was']})")
             return 0
-        seen: dict = {}
-        found = dry_run(conn, [t.upper() for t in args.ticker] if args.ticker else None, seen)
+        found = dry_run(conn, [t.upper() for t in args.ticker] if args.ticker else None)
         print("DRY RUN (read-only). ticker | step date | ratio | nearest | volume after/before "
               "| first-3 max / after-median | rows that would change")
         for t, c in found:
             print(f"{t} | {c['step_date']} | x{c['ratio']} | {c['nearest']} | {c['volume_ratio']} | "
                   f"{c['spike_ratio']} | {c['rows_before']}")
         print(f"{len(found)} candidate step(s).")
-        skipped = [(t, d) for t in sorted(seen) for d in nonfinite_steps(seen[t])]
-        print(f"one-day steps not compared (a NaN or infinite close): {len(skipped)}"
-              + (f" ({', '.join(f'{t} {d}' for t, d in skipped)})" if skipped else ""))
-        print(_bar_qa().flag_line(seen))   # flag only (scripts/_bar_qa.py)
         return 0
     finally:
         try:

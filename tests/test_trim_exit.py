@@ -640,7 +640,8 @@ def test_non_live_context_keeps_legacy_routing():
 
 
 def test_earnings_day_is_its_own_context():
-    event = {**PRE_EVENT, "earnings_phase": "day", "earnings_timing": {"time_of_day": "BMO"}}
+    event = {**PRE_EVENT, "earnings_phase": "day",
+             "earnings_timing": {"time_of_day": "BMO", "status": "no_match"}}
     for contexts, owned in ((("earnings_pre",), False), (("earnings_day",), True)):
         result = _result(action="TRIM", pass_to_risk=True)
         with _flags(TRIM_EXIT_LIVE_CONTEXTS=contexts), _db() as log_signal:
@@ -649,6 +650,7 @@ def test_earnings_day_is_its_own_context():
         row = _row(log_signal)
         assert row["context"] == "earnings_day" and row["days_to_print"] == 0
         assert row["earnings_time_of_day"] == "BMO" and row["owns_pass_flag"] is owned
+        assert row["earnings_timing_status"] == "no_match"   # recorded, not read
         # Like general: one unconfirmed verdict sells nothing.
         assert row["would_action"] is None and row["reason"] == "wait_confirm"
         assert (out is result) is (not owned)

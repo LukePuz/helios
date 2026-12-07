@@ -2214,6 +2214,82 @@ def _iso_utc(t) -> str | None:
     return None
 
 
+def _record_mech_sell_quote(ticker: str, path: str, order_result) -> bool:
+    """Record only (limitations audit 2026-12-06 07:23 nit): the
+    sell_quote_at_submit row for a sale sent outside execute_approved
+    (path "profit_target": risk_manager's partial sale; "backstop": the stop
+    backstop), from the bid/ask/last snapshot ibkr.place_market_order took
+    before placeOrder (its quote: market data type and age). Called after
+    the order returned, queued through db.log_activity_queued. No
+    get_priced_quote read here, so quote_stale_at_sell is None. Never
+    raises; True once the row is queued."""
+    try:
+        import db
+        res = order_result if isinstance(order_result, dict) else {}
+        q = res.get("quote") if isinstance(res.get("quote"), dict) else {}
+        extra = {
+            "path": path, "submit_attempted": True, "quote_stale_at_sell": None,
+            "no_quote": not q,
+            "bid": q.get("bid"), "ask": q.get("ask"), "last": q.get("last"),
+            "quote_time": q.get("quote_time"), "quote_age_s": q.get("quote_age_s"),
+            "md_type_label": q.get("md_type_label"),
+            "broker_order_id": res.get("order_id"), "status": res.get("status"),
+            "filled": float(res.get("filled_qty") or 0) > 0 if res else None,
+        }
+        age = q.get("quote_age_s")
+        db.log_activity_queued(
+            "sell_quote_at_submit", ticker,
+            f"{path} sale {ticker}: " + (f"quote {age:g}s old" if isinstance(age, (int, float))
+                                         and not isinstance(age, bool) else "quote age unknown"),
+            "neutral", extra)
+        return True
+    except Exception as e:
+        log.warning(f"[{ticker}] {path} sell quote record failed: {e}")
+        return False
+
+
+def _record_sell_quote(ticker: str, approval: dict, action: str, pq, submitted_at,
+                       submit_attempted: bool | None = None) -> bool:
+    """Record only (limitations audit 2026-12-05 23:23 #3): one activity row
+    (stage sell_quote_at_submit) per TRIM/EXIT that reached the submit point,
+    with the pre-submit quote it went out on (pq, market_data.
+    get_priced_quote's dict, or None): quote_stale_at_sell (its is_stale;
+    None with no quote), price_source ("1min" or "daily_fallback"),
+    age_minutes, bar_time_utc, market_open and the quote price. Queued from
+    execute_approved's finally through db.log_activity_queued, after the
+    order, so nothing is added before placeOrder. submit_attempted: True once
+    the broker place call was made (a raise inside it may still have sent the
+    order), False when something raised before it, so nothing was sent.
+    Nothing is sent or changed. Never raises; True once the row is queued."""
+    try:
+        import db
+        q = pq if isinstance(pq, dict) else {}
+        st = q.get("is_stale")
+        bt = q.get("bar_time_utc")
+        extra = {
+            "path": "execute_approved",
+            "approval_id": approval.get("id"), "action": action,
+            "submitted_at": submitted_at.isoformat() if hasattr(submitted_at, "isoformat")
+                            else submitted_at,
+            "quote_stale_at_sell": bool(st) if st is not None else None,
+            "no_quote": not q,
+            "price_source": q.get("price_source"), "age_minutes": q.get("age_minutes"),
+            "bar_time_utc": bt.isoformat() if hasattr(bt, "isoformat") else bt,
+            "market_open": q.get("market_open"), "quote_price": q.get("price"),
+            "outcome_reason": last_outcome_reason(),
+            "submit_attempted": submit_attempted,
+        }
+        label = ("no quote" if not q else
+                 f"{'stale' if st else 'fresh'} {q.get('price_source') or '?'} quote")
+        verb = "not sent; had a" if submit_attempted is False else "sent on a"
+        db.log_activity_queued("sell_quote_at_submit", ticker,
+                               f"{action} {ticker}: {verb} {label}", "neutral", extra)
+        return True
+    except Exception as e:
+        log.warning(f"[{ticker}] sell quote record failed: {e}")
+        return False
+
+
 def _entry_ref_at_submit(risk_json: dict, pq, submitted_at) -> dict:
     """The price references an OPEN/ADD BUY is sent on, from values already in
     hand at submit (no I/O, so nothing is added before placeOrder): the
@@ -2848,7 +2924,8 @@ def _queue_stale_sizing_yahoo(args: list | None) -> None:
             pass
 
 
-def _log_skipped_sell(ticker: str, action: str, shares, approval: dict) -> None:
+def _log_skipped_sell(ticker: str, action: str, shares, approval: dict,
+                      read_price: bool = True) -> None:
     """Log-only (audit A0903-4): a TRIM/EXIT decided while the market is
     closed is dropped, where a buy is deferred to the open. Record the
     decision and the price then, so the cost of not deferring sells can be
@@ -2856,10 +2933,14 @@ def _log_skipped_sell(ticker: str, action: str, shares, approval: dict) -> None:
     try:
         import db
         import ibkr
-        try:
-            price = ibkr.get_latest_price(ticker)
-        except Exception:
-            price = None
+        price = None
+        # With the broker unreachable the read only burns get_ib's retries
+        # under the ticker's lock to record None (audit 2026-12-06 05:23).
+        if read_price:
+            try:
+                price = ibkr.get_latest_price(ticker)
+            except Exception:
+                price = None
         db.log_signal(ticker, "SELL_SKIPPED_CLOSED", 0.0,
                       f"{action} {shares} not sent: market closed; would defer to the open",
                       provenance={"approval_id": approval.get("id"), "action": action,
@@ -2895,6 +2976,10 @@ def _price_text(price) -> str | None:
         return None
 
 
+class _SkipShadow(Exception):
+    """_stale_buy_outcome: the live Yahoo check ran, so the shadow is not queued."""
+
+
 def _stale_buy_outcome(ticker: str, approval: dict, action: str, pq: dict | None, price,
                        price_at_sizing, gap_retry_attempt: int, price_retry_attempt: int,
                        no_quote: str | None = None) -> bool:
@@ -2908,6 +2993,11 @@ def _stale_buy_outcome(ticker: str, approval: dict, action: str, pq: dict | None
     from config import STALE_PRICE_MAX_RETRIES, STALE_PRICE_RETRY_MINUTES
     shown = _price_text(price)
     try:   # log-only: would a Yahoo quote have been fresh? (off the order path)
+        import config as _cfg
+        if getattr(_cfg, "STALE_QUOTE_FALLBACK_ENABLED", False):
+            # The live check (_stale_quote_fallback) already read Yahoo and
+            # queued its quote_fallback_used row with the same fields.
+            raise _SkipShadow()
         from datetime import datetime as _dt, timezone as _tz
         from tasks import publish_bounded, stale_quote_fallback_shadow
         # A slow broker must not hold this path (m545): publish_bounded makes
@@ -2922,6 +3012,8 @@ def _stale_buy_outcome(ticker: str, approval: dict, action: str, pq: dict | None
             queue="ops", expires=600)
         if st != "ok":
             log.info(f"[{ticker}] quote fallback shadow not queued: {st}")
+    except _SkipShadow:
+        pass
     except Exception as e:
         log.debug(f"[{ticker}] quote fallback shadow not queued: {e}")
     if price_retry_attempt < STALE_PRICE_MAX_RETRIES:
@@ -2972,6 +3064,161 @@ def _stale_buy_outcome(ticker: str, approval: dict, action: str, pq: dict | None
     except Exception:
         pass
     return _outcome("skipped: price still stale after retries")
+
+
+# The whole Yahoo read (_stale_quote_fallback) waits at most this long; a
+# timeout is no fallback. It runs under the ticker's stop lock.
+_STALE_QUOTE_FALLBACK_TIMEOUT_S = 8.0
+
+
+def _fallback_row_gap_fields(gap) -> dict:
+    """The quote_fallback_used row's Yahoo gap fields from the check's gap
+    dict (quote_fallback.fallback_gap): yf_gap_pct and yf_retracement_pct as
+    fractions, as in that dict and check_gap_confirmation's, and
+    yf_rth_bars, the regular-hours bar count the rule read ("pending" is
+    fewer than 10). None when not computed or no read ran. Never raises."""
+    out = {"yf_gap_pct": None, "yf_retracement_pct": None, "yf_rth_bars": None}
+    try:
+        if isinstance(gap, dict):
+            for key, src in (("yf_gap_pct", "gap_pct"), ("yf_retracement_pct", "retracement_pct")):
+                v = gap.get(src)
+                out[key] = round(float(v), 6) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+            n = gap.get("rth_bars")
+            out["yf_rth_bars"] = int(n) if isinstance(n, int) and not isinstance(n, bool) else None
+    except Exception:
+        pass
+    return out
+
+
+def _fallback_row_sizing_fields(approval: dict) -> dict:
+    """The quote_fallback_used row's sizing-price provenance, from the keys
+    crew already writes into risk_json (no new read): risk_json.arrival's
+    sizing_price_source, sizing_price_is_stale and sizing_price_age_s, and
+    the sizing quote's own bars (sizing_price_quote_source: "1min" or
+    "daily_fallback") from risk_json.price_source_buy.fresh_quote_source,
+    else arrival's, as _stale_sizing_drift_record reads them. None when
+    absent. Labels, a flag and an age only. Never raises."""
+    out = {"sizing_price_source": None, "sizing_price_is_stale": None,
+           "sizing_price_quote_source": None, "sizing_price_age_s": None}
+    try:
+        risk_json = (approval or {}).get("risk_json") or {}
+        arr = risk_json.get("arrival") if isinstance(risk_json.get("arrival"), dict) else {}
+        psb = (risk_json.get("price_source_buy")
+               if isinstance(risk_json.get("price_source_buy"), dict) else {})
+        out.update(sizing_price_source=arr.get("sizing_price_source"),
+                   sizing_price_is_stale=arr.get("sizing_price_is_stale"),
+                   sizing_price_quote_source=(psb.get("fresh_quote_source")
+                                              or arr.get("sizing_price_quote_source")),
+                   sizing_price_age_s=arr.get("sizing_price_age_s"))
+    except Exception:
+        pass
+    return out
+
+
+def _stale_quote_fallback(ticker: str, approval: dict, side: str, pq: dict | None,
+                          price_at_sizing, no_quote: str | None = None) -> dict | None:
+    """execute_approved's BUY, at each place it would take _stale_buy_outcome
+    (a stale IBKR quote, none, or a quote check that raised): with config
+    STALE_QUOTE_FALLBACK_ENABLED on and the market open, one bounded Yahoo
+    read (quote_fallback.live_fallback_check). Returns a get_priced_quote-
+    shaped dict built from the Yahoo bar (price_source "yahoo_1m", is_stale
+    False, plus "fallback": the check's record) when every rule passed, so
+    the drift check and the rest of the BUY run on that price; None
+    otherwise, and the caller takes _stale_buy_outcome as before. With the
+    switch off, or for a SELL, returns None having read nothing. When the
+    read ran, one activity row (stage quote_fallback_used, accepted True or
+    False with the reason) is queued. Never raises."""
+    try:
+        import config
+        if side != "BUY" or not getattr(config, "STALE_QUOTE_FALLBACK_ENABLED", False):
+            return None
+        from market_data import is_market_hours
+        if is_market_hours():
+            import quote_fallback
+            rec = quote_fallback.live_fallback_check(
+                ticker, price_at_sizing, getattr(config, "STALE_QUOTE_FALLBACK_MAX_AGE_MIN", None),
+                timeout_s=_STALE_QUOTE_FALLBACK_TIMEOUT_S)
+        else:
+            rec = {"accepted": False, "reason": "market_closed", "source": "yahoo_1m"}
+    except Exception as e:
+        log.warning(f"[{ticker}] quote fallback check raised ({type(e).__name__}); not used")
+        return None
+    accepted = rec.get("accepted") is True
+    try:
+        import db
+        extra = {"approval_id": approval.get("id"), "accepted": accepted,
+                 "reason": rec.get("reason"), "yf_source": rec.get("source"),
+                 "yf_price": rec.get("price"), "yf_bar_at": rec.get("bar_at"),
+                 "yf_age_min": rec.get("age_min"), "bar_in_rth": rec.get("in_rth"),
+                 "max_age_min": rec.get("max_age_min"), "price_at_sizing": price_at_sizing,
+                 "drift_pct": rec.get("drift_pct"),
+                 "would_pass_drift": rec.get("would_pass_drift"),
+                 "yf_gap_status": rec.get("gap_status"), "error": rec.get("error"),
+                 "ibkr_price_source": (pq or {}).get("price_source") if pq else no_quote,
+                 "ibkr_age_min": (pq or {}).get("age_minutes")}
+        extra.update(_fallback_row_gap_fields(rec.get("gap")))
+        extra.update(_fallback_row_sizing_fields(approval))
+        # A NaN or inf (yfinance can return a NaN bar) would make jsonb
+        # reject the whole row: store None for those values instead.
+        import math
+        extra = {k: (None if isinstance(v, float) and not math.isfinite(v) else v)
+                 for k, v in extra.items()}
+        db.log_activity_queued(
+            "quote_fallback_used", ticker,
+            f"BUY {ticker}: Yahoo quote fallback " +
+            ("used" if accepted else f"not used ({rec.get('reason')})"),
+            "neutral", extra)
+    except Exception as e:
+        log.warning(f"[{ticker}] quote fallback record failed: {type(e).__name__}")
+    if not accepted:
+        log.info(f"[{ticker}] Yahoo quote fallback not used: {rec.get('reason')}")
+        return None
+    try:
+        from datetime import datetime, timezone
+        bar = datetime.fromisoformat(rec["bar_at"])
+        bar_utc = bar.astimezone(timezone.utc) if bar.tzinfo is not None else None
+        out = {"price": float(rec["price"]), "is_stale": False, "age_minutes": rec.get("age_min"),
+               "market_open": True, "price_source": rec.get("source") or "yahoo_1m",
+               "bar_time": bar.replace(tzinfo=None),   # wall-clock label, as get_priced_quote
+               "bar_time_utc": bar_utc, "fallback": rec}
+    except Exception as e:
+        log.warning(f"[{ticker}] quote fallback result unusable ({type(e).__name__}); not used")
+        return None
+    log.warning(f"[{ticker}] IBKR quote stale/missing; using the Yahoo 1-min quote "
+                f"${out['price']:.2f} (bar {rec.get('bar_at')}, {rec.get('age_min')} min old, "
+                f"gap {rec.get('gap_status')})")
+    return out
+
+
+def _gap_with_yahoo_fallback(ticker: str, yf_quote: dict) -> dict:
+    """The opening-gap check for a BUY running on a Yahoo fallback quote
+    (_stale_quote_fallback): IBKR's market_data.check_gap_confirmation
+    first; a readable IBKR verdict (no_gap, confirmed, pending, failed)
+    governs as always. When it is "unreadable" or raises (IBKR has no
+    intraday bars yet: the reason the fallback was used), the Yahoo gap
+    gap dict the fallback recorded (quote_fallback.fallback_gap, same fields)
+    stands in for this order only when its status is in LIVE_GAP_USABLE, so
+    the gap section proceeds, waits (pending) or aborts a fade (failed) on
+    it exactly as on IBKR's; otherwise "unreadable" stays. Never raises."""
+    try:
+        from market_data import check_gap_confirmation
+        gap = check_gap_confirmation(ticker)
+        # "no_gap" with no gap_pct is check_gap_confirmation's answer when
+        # IBKR's 1-min request returned only the previous session: no bars
+        # today, the same reason the quote was stale. Not a verdict.
+        prior_session_only = gap.get("status") == "no_gap" and gap.get("gap_pct") is None
+        if gap.get("status") != "unreadable" and not prior_session_only:
+            return gap
+        why = "previous session only" if prior_session_only else "unreadable"
+    except Exception as e:
+        why = f"raised {type(e).__name__}"
+    import quote_fallback
+    yf_gap = ((yf_quote or {}).get("fallback") or {}).get("gap")
+    status = yf_gap.get("status") if isinstance(yf_gap, dict) else None
+    if status not in quote_fallback.LIVE_GAP_USABLE:
+        return {"status": "unreadable"}
+    log.warning(f"[{ticker}] IBKR gap check {why}; using the Yahoo gap status {status!r}")
+    return {**yf_gap, "source": "yahoo_1m"}
 
 
 def _drawdown_blocked_text(ticker: str, action: str, latch: dict | None) -> str:
@@ -3035,6 +3282,75 @@ def _deferral_path(approval: dict, eta) -> tuple[str | None, float | None]:
         return None, None
 
 
+def _broker_unreachable(approval: dict, trigger: str, conn_err) -> bool:
+    """execute_approved's outcome when the pre-flight broker connect fails
+    (limitations audit 2026-12-06 03:23 #3). Outside market hours the order
+    would not have been sent anyway, so it takes the same path as with a
+    broker: an OPEN/ADD is deferred to the next open (the retry runs the
+    whole of execute_approved again, halt check included), a TRIM/EXIT is
+    the closed-market skip. In market hours no order is sent; a TRIM/EXIT
+    is held for one retry, stop left in place. Never raises."""
+    import db
+    ticker, action = approval.get("ticker"), approval.get("action")
+    risk_json = approval.get("risk_json") or {}
+    try:
+        import alerts as alert_module
+    except Exception:
+        alert_module = None
+
+    def send(text):
+        try:
+            if alert_module is not None:
+                alert_module._send(text)
+        except Exception:
+            pass
+
+    try:
+        from market_data import is_market_hours, next_market_open
+        market_open = is_market_hours()
+    except Exception:
+        market_open = True          # unknown: the in-hours path (no order, no deferral)
+    if not market_open and action in ("OPEN", "ADD"):
+        try:
+            from datetime import datetime as _dt
+            from tasks import retry_deferred_entry
+            eta = next_market_open()
+            if not isinstance(eta, _dt):
+                raise TypeError(type(eta).__name__)
+            retry_deferred_entry.apply_async(args=[approval["id"]], eta=eta, queue="ops")
+            try:
+                path, age = _deferral_path(approval, eta)
+            except Exception:
+                path, age = None, None
+            if path in ("reanalyse", "expire_only"):
+                nxt = (f"At the next open it will be {age:.1f}h old, past the {tasks_cap_hours()}h "
+                       f"limit, so it will be expired"
+                       f"{' and the ticker re-analysed' if path == 'reanalyse' else ''} instead of filled.")
+            else:
+                nxt = "It will be retried at the next open with a fresh price, drift and halt check."
+            send(f"⏸️ ORDER DEFERRED — Market Closed\n<b>{ticker}</b> {action} was approved while "
+                 f"the market is closed (and the broker is not connected). Not submitting now. {nxt}")
+            return _outcome("deferred: market closed, retry scheduled for the open (broker unreachable now)")
+        except Exception as e:
+            log.error(f"[{ticker}] {action}: broker unreachable and market-open retry not scheduled: {e}")
+    if not market_open and action in ("TRIM", "EXIT"):
+        send(f"⏸️ {action} NOT SENT — <b>{ticker}</b>\nThe market is closed (and the broker is not "
+             f"connected). The protective stop is unchanged; the next analysis during market "
+             f"hours can repeat the {action}.")
+        _log_skipped_sell(ticker, action, risk_json.get("shares_initial", 0), approval,
+                          read_price=False)
+        return _outcome("skipped: market closed, sell not sent (stop kept)")
+    if market_open and action in ("TRIM", "EXIT"):
+        _schedule_held_sell_retry(approval, trigger)
+        send(f"⚠️ {action} NOT SENT — <b>{ticker}</b>\nThe broker is not connected ({conn_err}). "
+             f"No order was sent and the stop is left in place. One retry in about 5 min. Check TWS.")
+        return _outcome(f"{db.HELD_SELL_BROKER_PREFIX}, sell not sent (stop left in place)")
+    send(f"⚠️ IBKR CONNECTION FAILED\nNo order was sent for <b>{ticker}</b> {action}.\n"
+         f"Error: {conn_err}\nThe approval is not retried; a new verdict will route again.")
+    return _outcome("failed: IBKR unreachable")
+
+
+
 # The whole execution holds the ticker's stop lock: a SELL cancels the stop,
 # sells and re-places it; a BUY places the first stop (stop_lock).
 @locked_by_ticker(lambda approval, *a, **k: approval["ticker"],
@@ -3067,6 +3383,7 @@ def execute_approved(
     action    = approval["action"]
     risk_json = approval.get("risk_json") or {}
     entry_ref = None   # an OPEN/ADD's price references at submit (record only)
+    sell_quote = None  # a TRIM/EXIT's pre-submit quote, recorded from the finally
     fill_stamp = None  # a fill write's deferred completeness stamp (_flush_fill_stamp)
     stale_yahoo_args = None   # published from the finally, after the order (record only)
 
@@ -3076,17 +3393,7 @@ def execute_approved(
         _ibkr_check.get_ib()  # retries 3× internally
     except Exception as conn_err:
         log.error(f"[{ticker}] IBKR not connected — cannot execute order: {conn_err}")
-        try:
-            import alerts as _al
-            _al._send(
-                f"⚠️ IBKR CONNECTION FAILED\n"
-                f"Could not execute approved order for <b>{ticker}</b>.\n"
-                f"Error: {conn_err}\n"
-                f"Manual execution required."
-            )
-        except Exception:
-            pass
-        return _outcome("failed: IBKR unreachable")
+        return _broker_unreachable(approval, trigger, conn_err)
 
     try:
         import ibkr
@@ -3251,6 +3558,74 @@ def execute_approved(
             except Exception:
                 owned = 0.0
             if owned <= 0:
+                # The portfolio cache raises both for "not held" and for a
+                # failed or empty read (just after a reconnect it can be
+                # empty). Ask the pushed position read before giving up, and
+                # hold the sale for one retry when that can't be read either
+                # (limitations audit 2026-12-05 23:23 #2).
+                from market_data import is_market_hours as _imh
+                try:
+                    _open = _imh()
+                except Exception:
+                    _open = True     # on purpose: hold the sale (in-hours path), never skip it as closed
+                if not _open:
+                    # Off-hours the sale is skipped whatever the position read
+                    # says: record and word it as the closed-market skip below,
+                    # not as an unreadable position (audit 2026-12-06 01:23 #2).
+                    log.warning(f"[{ticker}] {action} not sent: market closed; stop left in place")
+                    try:
+                        alert_module._send(
+                            f"⏸️ {action} NOT SENT — <b>{ticker}</b>\n"
+                            f"The market is closed, so the sell order would be cancelled unfilled. "
+                            f"The protective stop is unchanged; the next analysis during market "
+                            f"hours can repeat the {action}."
+                        )
+                    except Exception:
+                        pass
+                    _log_skipped_sell(ticker, action, shares, approval)
+                    return _outcome("skipped: market closed, sell not sent (stop kept)")
+                pushed_owned = _pushed_shares_held(ticker)
+                try:
+                    _has_record = db.get_position_stop(ticker, strict=True) is not None
+                except Exception:
+                    _has_record = True       # record unknown: check the broker afresh
+                if pushed_owned is not None and pushed_owned <= 0 and _has_record:
+                    # Both reads say nothing is held but a stop record says
+                    # otherwise: ask a fresh reqPositions once, as reconcile
+                    # does before it trusts "gone" (audit 2026-12-06 01:23 #3).
+                    try:
+                        fresh = ibkr.get_fresh_stock_positions(timeout=5, reconnect=False)
+                        # Signed: a short stays negative and is "no position" below.
+                        pushed_owned = round(float(fresh.get(ticker, 0) or 0), 4)
+                        log.warning(f"[{ticker}] {action}: both position reads were 0 with a stop "
+                                    f"record; the fresh read shows {pushed_owned:g}")
+                    except Exception as e:
+                        log.warning(f"[{ticker}] {action}: fresh position read failed ({type(e).__name__})")
+                        pushed_owned = None
+                if pushed_owned is not None and pushed_owned > 0 and action == "EXIT":
+                    # An EXIT sells the whole position and its post-fill check
+                    # uses the pushed read too, so that count is safe to use.
+                    log.warning(f"[{ticker}] EXIT: the portfolio cache shows no position, the pushed "
+                                f"position read shows {pushed_owned:g} shares; using that")
+                    owned = pushed_owned
+                elif pushed_owned is None or pushed_owned > 0:
+                    # Unreadable, or a TRIM whose remainder's stop would be sized
+                    # from the same empty cache: hold it, stop left in place, and
+                    # retry once in market hours (review of 2232d91f).
+                    why = "could not be read" if pushed_owned is None else "is missing from the portfolio cache"
+                    log.error(f"[{ticker}] {action} not sent: position {why}; stop left in place")
+                    _schedule_held_sell_retry(approval, trigger)
+                    retry_note = " One retry in about 5 min."
+                    try:
+                        alert_module._send(
+                            f"⚠️ {action} NOT SENT — <b>{ticker}</b>\n"
+                            f"The broker position {why}, so the sell was held and the stop left "
+                            f"in place.{retry_note} Check TWS."
+                        )
+                    except Exception:
+                        pass
+                    return _outcome(f"{db.HELD_SELL_POSITION_PREFIX}, sell not sent (stop left in place)")
+            if owned <= 0:
                 log.error(f"[{ticker}] {action} requested but no position found")
                 return _outcome("failed: no position to sell")
             if action == "EXIT":
@@ -3312,6 +3687,7 @@ def execute_approved(
         current_price_pre = None
         pq = None
         stale_buy_entered = False   # the BUY stale branch below ran (never enter it twice)
+        yf_quote = None   # a BUY's Yahoo quote in place of a stale IBKR one (_stale_quote_fallback)
         try:
             from market_data import get_priced_quote
             pq = get_priced_quote(ticker)
@@ -3342,9 +3718,14 @@ def execute_approved(
                 # the stale branch (bounded re-check, then skip). A SELL
                 # goes on as below.
                 log.warning(f"[{ticker}] No priced quote for the BUY; treated as stale")
-                stale_buy_entered = True
-                return _stale_buy_outcome(ticker, approval, action, None, None, price_at_sizing,
-                                          gap_retry_attempt, price_retry_attempt, no_quote="none")
+                # Off by default (config STALE_QUOTE_FALLBACK_ENABLED): None.
+                yf_quote = _stale_quote_fallback(ticker, approval, side, None, price_at_sizing,
+                                                 no_quote="none")
+                if yf_quote is None:
+                    stale_buy_entered = True
+                    return _stale_buy_outcome(ticker, approval, action, None, None, price_at_sizing,
+                                              gap_retry_attempt, price_retry_attempt, no_quote="none")
+                pq = yf_quote   # fresh, so the stale branch below is not taken
             if pq is None:
                 # No 1-min or daily bar at all: use the latest price, as on
                 # an exception below, so the drift check still runs.
@@ -3379,19 +3760,28 @@ def execute_approved(
                         # Now retries on the same bounded, ever-later-eta
                         # shape as GAP_CONFIRMATION_* instead of giving up
                         # on the first miss.
-                        stale_buy_entered = True
-                        return _stale_buy_outcome(ticker, approval, action, pq, current_price_pre,
-                                                  price_at_sizing, gap_retry_attempt,
-                                                  price_retry_attempt)
-                    try:
-                        alert_module._send(
-                            f"⚠️ STALE PRICE — {ticker}\n"
-                            f"Latest price ${current_price_pre:.2f} is from a stale bar "
-                            f"(market open: {pq['market_open']}). "
-                            f"Order will proceed but verify the price in TWS."
-                        )
-                    except Exception:
-                        pass
+                        #
+                        # Off by default (config STALE_QUOTE_FALLBACK_ENABLED):
+                        # a Yahoo 1-min quote that passes every rule stands in
+                        # for the stale one; else the stale branch as before.
+                        yf_quote = _stale_quote_fallback(ticker, approval, side, pq,
+                                                         price_at_sizing)
+                        if yf_quote is None:
+                            stale_buy_entered = True
+                            return _stale_buy_outcome(ticker, approval, action, pq,
+                                                      current_price_pre, price_at_sizing,
+                                                      gap_retry_attempt, price_retry_attempt)
+                        pq, current_price_pre = yf_quote, yf_quote["price"]
+                    if yf_quote is None:
+                        try:
+                            alert_module._send(
+                                f"⚠️ STALE PRICE — {ticker}\n"
+                                f"Latest price ${current_price_pre:.2f} is from a stale bar "
+                                f"(market open: {pq['market_open']}). "
+                                f"Order will proceed but verify the price in TWS."
+                            )
+                        except Exception:
+                            pass
         except Exception as e:
             if side == "BUY":
                 # The check raised: a BUY takes the stale branch rather than
@@ -3404,16 +3794,22 @@ def execute_approved(
                     return _outcome("failed: stale-price check raised")
                 log.warning(f"[{ticker}] Price freshness check raised ({type(e).__name__}); "
                             f"BUY treated as stale")
-                try:
-                    return _stale_buy_outcome(ticker, approval, action, None, None,
-                                              price_at_sizing, gap_retry_attempt,
-                                              price_retry_attempt,
-                                              no_quote=f"error: {type(e).__name__}")
-                except Exception as e2:
-                    log.error(f"[{ticker}] Stale-price branch raised ({type(e2).__name__}); "
-                              f"{action} not sent")
-                    return _outcome("failed: stale-price check raised")
-            current_price_pre = ibkr.get_latest_price(ticker)
+                # Off by default (config STALE_QUOTE_FALLBACK_ENABLED): None.
+                yf_quote = _stale_quote_fallback(ticker, approval, side, None, price_at_sizing,
+                                                 no_quote=f"error: {type(e).__name__}")
+                if yf_quote is None:
+                    try:
+                        return _stale_buy_outcome(ticker, approval, action, None, None,
+                                                  price_at_sizing, gap_retry_attempt,
+                                                  price_retry_attempt,
+                                                  no_quote=f"error: {type(e).__name__}")
+                    except Exception as e2:
+                        log.error(f"[{ticker}] Stale-price branch raised ({type(e2).__name__}); "
+                                  f"{action} not sent")
+                        return _outcome("failed: stale-price check raised")
+                pq, current_price_pre = yf_quote, yf_quote["price"]
+            else:
+                current_price_pre = ibkr.get_latest_price(ticker)
         if price_at_sizing and current_price_pre:
             drift = abs(current_price_pre - price_at_sizing) / price_at_sizing
             if drift > 0.08:
@@ -3462,7 +3858,10 @@ def execute_approved(
             try:
                 from market_data import check_gap_confirmation
                 from config import GAP_CONFIRMATION_MAX_RETRIES, GAP_CONFIRMATION_RETRY_MINUTES
-                gap = check_gap_confirmation(ticker)
+                if yf_quote is None:
+                    gap = check_gap_confirmation(ticker)
+                else:
+                    gap = _gap_with_yahoo_fallback(ticker, yf_quote)
                 if gap["status"] == "unreadable":
                     # Same path as a raised check: retry, then skip (M148).
                     raise RuntimeError("gap check could not read the bars")
@@ -3643,6 +4042,9 @@ def execute_approved(
             except Exception as e:
                 entry_ref = None
                 log.warning(f"[{ticker}] entry reference record skipped: {e}")
+        elif side == "SELL" and action in ("TRIM", "EXIT"):
+            # Record only, no I/O here; submit_attempted set at the place call.
+            sell_quote = {"pq": pq, "submitted_at": submitted_at, "submit_attempted": False}
         if side == "BUY" and USE_BRACKET_ORDERS and stop_price_for_entry:
             # Native bracket: entry + stop linked by parentId — TWS enforces
             # the pairing atomically, so this can't produce an orphaned stop.
@@ -3693,6 +4095,8 @@ def execute_approved(
                 on_submitted = _with_held_before(on_submitted, early, ticker, held_before_order)
             if entry_ref is not None:
                 entry_ref.update(order_type="MARKET", early=early)
+            if sell_quote is not None:
+                sell_quote["submit_attempted"] = True
             try:
                 order_result = ibkr.place_market_order(ticker, side, shares,
                                                        on_submitted=on_submitted)
@@ -4320,6 +4724,12 @@ def execute_approved(
                 _record_entry_ref_age(ticker, approval, action, entry_ref)
             except Exception as e:
                 log.warning(f"[{ticker}] entry reference record failed: {e}")
+        if sell_quote is not None:
+            try:
+                _record_sell_quote(ticker, approval, action, sell_quote["pq"],
+                                   sell_quote["submitted_at"], sell_quote["submit_attempted"])
+            except Exception as e:
+                log.warning(f"[{ticker}] sell quote record failed: {e}")
         if stale_yahoo_args is not None:
             # Last: the publish waits until the order call and all after it
             # are done (or raised); a raise here must not replace the return.

@@ -304,8 +304,13 @@ def test_positions_unavailable_writes_event_lost_and_still_skips():
          patch("agents.market_regime.get_cached_regime", return_value={"regime": "Neutral"}), \
          patch("agents.analyst.analyze") as analyze, \
          patch("agents.crew._route_guarded") as route, \
+         patch("tasks._reconcile_alert_due", return_value=True) as due, \
+         patch("alerts._send") as send, \
          patch("db.log_signal") as log_signal:
         result = crew.deep_analyze(dict(_EVENT), {"relevant": True})
+    due.assert_called_once_with("analysis_positions_unavailable")
+    (text,) = [c.args[0] for c in send.call_args_list]
+    assert "ANALYSIS DROPPED" in text and "NVDA" in text and "event analysis" in text
     assert result["action"] == "SKIP" and result["pass_to_risk"] is False
     analyze.assert_not_called()
     route.assert_not_called()
@@ -314,3 +319,18 @@ def test_positions_unavailable_writes_event_lost_and_still_skips():
     d = row.kwargs["decision"]
     assert d["task"] == "tasks.deep_analyze_event" and d["reason"] == "positions_unavailable"
     assert d["title"] == _EVENT["title"] and d["item_id"] == _EVENT["url"] and "text" not in d
+
+
+def test_positions_unavailable_alert_is_throttled_and_never_raises():
+    from unittest.mock import MagicMock
+    for due_kw in ({"return_value": False}, {"side_effect": RuntimeError("db down")}):
+        with patch("ibkr.IBKRClient", return_value=MagicMock()), \
+             patch("agents.crew._get_positions", return_value=None), \
+             patch("agents.analyst.analyze") as analyze, \
+             patch("tasks._reconcile_alert_due", **due_kw), \
+             patch("alerts._send") as send, \
+             patch("db.log_signal"):
+            result = crew.deep_analyze(dict(_EVENT), {"relevant": True})
+        assert result["action"] == "SKIP"
+        send.assert_not_called()
+        analyze.assert_not_called()

@@ -392,8 +392,7 @@ def test_the_registry_stages():
 
 def test_nothing_reads_the_new_keys():
     """Tripwire: whoever adds a reader (a readout, a gate) updates this."""
-    allowed = {"agents/plans.py", "config.py", "scripts/shadow_registry_check.py",
-               "scripts/plan_revision_readout.py"}   # offline readout (read-only)
+    allowed = {"agents/plans.py", "config.py", "scripts/shadow_registry_check.py"}
     keys = ("t1_edge_margin_atr", "t1_edge_inside_atr", "stop_edge_margin_atr",
             "stop_edge_inside_atr", "rung_count", "add_trigger_now", "ladder_snapshot",
             "quote_vs_ladder_close_pct", "quote_session")

@@ -7,6 +7,14 @@ import execution
 import tasks
 
 
+@__import__("pytest").fixture(autouse=True)
+def _fallback_off(monkeypatch):
+    """The shadow is the switch-off path (with the live fallback on,
+    execution queues quote_fallback_used rows instead)."""
+    import config
+    monkeypatch.setattr(config, "STALE_QUOTE_FALLBACK_ENABLED", False)
+
+
 def _approval(action="ADD", price_at_sizing=100.0):
     return {"id": 1, "ticker": "NVDA", "action": action, "conviction": 7,
             "thesis_bucket": "Accelerator", "stop_loss_price": 90.0,

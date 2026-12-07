@@ -52,21 +52,6 @@ def _switch_off(monkeypatch, config, name, value):
         monkeypatch.setattr(config, name, value)
 
 
-_SESSION_COMMIT_LOG_DIR = os.path.join(tempfile.mkdtemp(prefix="helios-test-commitlog-"), "commitlog")
-
-
-@pytest.fixture(autouse=True, scope="session")
-def _commit_log_dir_session_temp():
-    """config.HASH_COMMIT_LOG_DIR defaults to ~/helios-private/commitlog, the
-    real private store. Set once for the session and never undone (both
-    modes), so the commit log's writer thread lands on a temp dir even after a
-    test's own monkeypatch of the dir is undone; a test that patches it gets
-    this value back, not the real path."""
-    import config
-    config.HASH_COMMIT_LOG_DIR = _SESSION_COMMIT_LOG_DIR
-    yield
-
-
 def pytest_report_header(config):
     return ("config switches: SHIPPED DEFAULTS (HELIOS_TEST_SHIPPED_DEFAULTS=1)"
             if SHIPPED_DEFAULTS else "config switches: conftest switch-off defaults")
@@ -286,6 +271,43 @@ def _no_recheck_contradiction_read(monkeypatch):
     tests/test_recheck_contradiction.py turns it on."""
     import config
     _switch_off(monkeypatch, config, "RECHECK_CONTRADICTION_SHADOW_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_stale_quote_fallback(monkeypatch):
+    """A BUY whose IBKR quote is stale reads Yahoo first when
+    config.STALE_QUOTE_FALLBACK_ENABLED is on (execution._stale_quote_fallback).
+    Off here so existing stale-price tests take the stale branch as before;
+    tests/test_stale_quote_fallback_live.py turns it on."""
+    import config
+    _switch_off(monkeypatch, config, "STALE_QUOTE_FALLBACK_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_yahoo_live_check(monkeypatch):
+    """Shipped-defaults mode only (the fallback is on there): the live Yahoo
+    check returns a rejected record without any network read, so stale-price
+    tests take the stale branch and never wait on Yahoo.
+    tests/test_stale_quote_fallback_live.py restores the real check."""
+    if not SHIPPED_DEFAULTS:
+        return
+    import quote_fallback
+
+    def _blocked(ticker, price_at_sizing, max_age_min, timeout_s=8.0, at=None):
+        return {"accepted": False, "reason": "fetch_error", "price": None, "bar_at": None,
+                "age_min": None, "in_rth": None, "source": quote_fallback.SOURCE,
+                "drift_pct": None, "would_pass_drift": None, "gap_status": None, "gap": None,
+                "max_age_min": max_age_min, "error": "blocked in tests"}
+    monkeypatch.setattr(quote_fallback, "live_fallback_check", _blocked)
+
+
+@pytest.fixture(autouse=True)
+def _no_yahoo_fetch_cooldown(monkeypatch):
+    """A Yahoo fetch timeout starts a 60 s per-process cooldown
+    (quote_fallback._fetch_timeout_at); each test starts without one, so a
+    timeout test can't make a later test skip Yahoo."""
+    import quote_fallback
+    monkeypatch.setattr(quote_fallback, "_fetch_timeout_at", None)
 
 
 @pytest.fixture(autouse=True)

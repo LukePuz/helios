@@ -3,7 +3,6 @@ analyst did in each session's close-to-close window. Pure parts plus the
 read's shape; no DB."""
 import importlib.util
 import os
-import re
 from datetime import date, datetime, timedelta
 from unittest.mock import MagicMock
 from zoneinfo import ZoneInfo
@@ -114,52 +113,6 @@ def test_render_has_no_prices():
     text = bmc.render(res, d, d, 75)
     assert "| 2026-11-05 | APP | +31.0 | +6.6 |" in text and "$" not in text
     assert "k = 2 ATR" in text and "window:" in text
-
-
-# --- non-finite values (eng-candidates 2026-11-26 #2) ------------------------
-
-NAN, INF = float("nan"), float("inf")
-
-
-def test_a_nan_close_is_not_measured_and_never_reads_as_big():
-    bars = _bars([100.0] * 16 + [NAN, 100.0])
-    rows = bmc.day_moves({"X": bars}, bars[-2]["date"], bars[-1]["date"])
-    assert [r.get("nonfinite") for r in rows] == [True, True]   # the NaN day and the day after
-    assert all(r["move_pct"] is None and r["atr_mult_raw"] is None for r in rows)
-    res = bmc.coverage(rows, [], k=2)
-    assert res["n_big"] == 0 and res["n_ordinary"] == 0 and res["n_ticker_days_no_atr"] == 0
-    assert res["n_ticker_days_nonfinite"] == 2
-    assert res["nonfinite_days"] == [f"X {bars[-2]['date']}", f"X {bars[-1]['date']}"]
-
-
-def test_a_nan_high_inside_the_atr_window_is_not_measured():
-    bars = _bars([100.0] * 16 + [110.0])
-    bars[5] = {**bars[5], "high": INF}                       # inside the last day's 15-bar window
-    rows = bmc.day_moves({"X": bars}, bars[-1]["date"], bars[-1]["date"])
-    assert rows[0]["nonfinite"] is True and rows[0]["atr_mult"] is None
-    bars = _bars([100.0] * 17 + [110.0])
-    bars[0] = {**bars[0], "high": NAN}                       # older than that window: not read
-    rows = bmc.day_moves({"X": bars}, bars[-1]["date"], bars[-1]["date"])
-    assert "nonfinite" not in rows[0] and rows[0]["atr_mult"] == 5.0
-
-
-def test_without_15_sessions_only_the_two_closes_are_read():
-    bars = _bars([100.0, 100.0, 110.0])
-    bars[0] = {**bars[0], "low": NAN}
-    rows = bmc.day_moves({"X": bars}, bars[-1]["date"], bars[-1]["date"])
-    assert "nonfinite" not in rows[0] and rows[0]["move_pct"] == 10.0 and rows[0]["atr_mult"] is None
-
-
-def test_render_names_the_days_not_measured():
-    bars = _bars([100.0] * 16 + [NAN, 120.0, 100.0])
-    rows = bmc.day_moves({"X": bars}, bars[16]["date"], bars[-1]["date"])
-    res = bmc.coverage(rows, [], k=2)
-    text = bmc.render(res, bars[16]["date"], bars[-1]["date"], 1)
-    assert (f"- Ticker-days not measured (a NaN or infinite close, or high/low/close in the ATR "
-            f"window; out of every count here, no bar dropped): 3 (X {bars[16]['date']}, "
-            f"X {bars[17]['date']}, X {bars[18]['date']})") in text
-    assert "ticker-days with an ATR: 0 (without: 0)" in text
-    assert not re.search(r"\b(nan|inf)\b", text) and "- nonfinite:" in text
 
 
 def test_fetch_is_read_only_and_rolls_back():

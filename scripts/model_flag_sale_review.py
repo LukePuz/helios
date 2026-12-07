@@ -29,6 +29,17 @@ Definitions:
   - Prior: the latest verdict on the ticker at or before the event (looking
     back 30 days). Next: the first verdict after the event within 24 h.
     "none" when there is no such row.
+  - Closed-market skip: a sale approval with a SELL_SKIPPED_CLOSED signals
+    row (same ticker, at or after it) whose provenance.approval_id is the
+    approval's id: decided while the market was closed and not sent
+    (execution._log_skipped_sell; buys are deferred instead). Shown as
+    "+closed" on the status and counted in the summary.
+  - Plan at the sale: the trigger verdict's stored plan record
+    (signals.provenance.plan, joined on pending_approvals.signal_id):
+    relation (FOLLOW / DIVERGE / INVALIDATE / ...), plan_says and
+    plan_required (none / exit_review / trim_review). "-" when the approval
+    has no signal_id or the verdict had no active plan. Stop, trail and
+    target fills are not covered (no plan record at the fill).
   - Reversed: a model-flag sale (approval or blocked) whose next verdict
     within 24 h is HOLD, ADD or OPEN.
 """
@@ -50,6 +61,7 @@ NY = ZoneInfo("America/New_York")
 DEFAULT_SINCE = "2026-12-07"
 SALE_ACTIONS = ("TRIM", "EXIT", "SELL")
 GUARD_SIGNAL = "SELL_GUARD_SKIPPED"
+CLOSED_SKIP_SIGNAL = "SELL_SKIPPED_CLOSED"
 NEXT_WINDOW_H = 24
 LOOKBACK_DAYS = 30
 REVERSAL_LABELS = ("HOLD", "ADD", "OPEN")
@@ -123,12 +135,14 @@ def build_records(approvals: list[dict], guards: list[dict], verdicts: list[dict
         recs.append({"kind": "approval", "id": a["id"], "ticker": a["ticker"],
                      "action": a["action"], "conviction": a["conviction"],
                      "status": a.get("status"), "timestamp": a["timestamp"],
-                     "source": source_of(a.get("risk_json"))})
+                     "source": source_of(a.get("risk_json")),
+                     "skipped_closed": bool(a.get("skipped_closed")),
+                     "plan": a.get("plan")})
     for g in guards:
         recs.append({"kind": "blocked", "id": g["id"], "ticker": g["ticker"],
                      "action": g.get("action"), "conviction": g.get("conviction"),
                      "status": "BLOCKED", "timestamp": g["timestamp"],
-                     "source": "model_flag"})
+                     "source": "model_flag", "skipped_closed": False, "plan": None})
     for r in recs:
         r.update(neighbours(r["timestamp"], r["ticker"], verdicts))
         nxt = r["next"]
@@ -145,6 +159,11 @@ def summarise(recs: list[dict]) -> dict:
         "approvals_by_source": {s: by.get(("approval", s), 0) for s in ("rule", "model_flag")},
         "blocked_model_flag": by.get(("blocked", "model_flag"), 0),
         "model_flag_total": by.get(("approval", "model_flag"), 0) + by.get(("blocked", "model_flag"), 0),
+        "skipped_closed": [r["id"] for r in recs if r.get("skipped_closed")],
+        # Plan relation of each sale approval's trigger verdict ("-" = none).
+        "plan_relation": dict(sorted(Counter(
+            ((r.get("plan") or {}).get("relation") or "-") for r in recs
+            if r["kind"] == "approval").items())),
         "reversed_within_24h": len(rev),
         "reversed_approvals": [r["id"] for r in rev if r["kind"] == "approval"],
         "reversed_blocked": [r["id"] for r in rev if r["kind"] == "blocked"],
@@ -165,17 +184,25 @@ def _v(v, key) -> str:
     return f"{v['label']}/{c} {sign}{h:g}h"
 
 
+def _plan(p) -> str:
+    if not p or not p.get("relation"):
+        return "-"
+    req = p.get("plan_required")
+    return (f"{p['relation']} ({p.get('plan_says') or '?'}"
+            + (f", required {req}" if req and req != "none" else "") + ")")
+
+
 def render(recs: list[dict], summary: dict, since: date, until: date, env: str) -> str:
     hdr = ("kind", "id", "ticker", "action", "conv", "status", "time (ET)", "source",
-           "trigger verdict", "prior verdict", "next verdict", "rev")
+           "trigger verdict", "prior verdict", "next verdict", "rev", "plan at sale")
     rows = []
     for r in recs:
         ts = _aware(r["timestamp"]).astimezone(NY).strftime("%m-%d %H:%M")
         conv = "?" if r["conviction"] is None else f"{r['conviction']:g}"
         rows.append((r["kind"], str(r["id"]), r["ticker"] or "?", r["action"] or "?", conv,
-                     r["status"] or "?", ts, r["source"], _v(r["trigger"], "trigger"),
+                     (r["status"] or "?") + ("+closed" if r.get("skipped_closed") else ""), ts, r["source"], _v(r["trigger"], "trigger"),
                      _v(r["prior"], "prior"),
-                     _v(r["next"], "next"), "yes" if r["reversed"] else ""))
+                     _v(r["next"], "next"), "yes" if r["reversed"] else "", _plan(r.get("plan"))))
     widths = [max(len(h), *(len(x[i]) for x in rows)) if rows else len(h)
               for i, h in enumerate(hdr)]
     fmt = lambda row: "  ".join(c.ljust(w) for c, w in zip(row, widths)).rstrip()
@@ -187,20 +214,31 @@ def render(recs: list[dict], summary: dict, since: date, until: date, env: str) 
               f"  approvals: rule {s['approvals_by_source']['rule']}, "
               f"model_flag {s['approvals_by_source']['model_flag']}",
               f"  sales blocked by the guard (SELL_GUARD_SKIPPED): {s['blocked_model_flag']}",
+              f"  sale approvals not sent, market closed ({CLOSED_SKIP_SIGNAL}): "
+              f"{len(s['skipped_closed'])} {s['skipped_closed'] or ''}".rstrip(),
               f"  model-flag sales (approved + blocked) {s['model_flag_total']}; next verdict within "
               f"{NEXT_WINDOW_H} h was {'/'.join(REVERSAL_LABELS)}: {s['reversed_within_24h']} "
               f"(approvals {s['reversed_approvals'] or 'none'}, blocked {s['reversed_blocked'] or 'none'})",
+              f"  plan relation of the sale approvals' trigger verdicts: "
+              f"{', '.join(f'{k} {v}' for k, v in s['plan_relation'].items()) or 'none'}",
               f"  reversals by approval status (APPROVED is not proof of a fill): "
               f"{', '.join(f'{k} {v}' for k, v in s['reversed_by_status'].items()) or 'none'}"]
     return "\n".join(lines) + "\n"
 
 
 _APPROVALS_SQL = """
-SELECT id, timestamp, ticker, action, conviction, status, risk_json
-FROM pending_approvals
-WHERE trading_env = %(env)s AND action IN %(actions)s
-  AND timestamp >= %(start)s AND timestamp < %(end)s
-ORDER BY timestamp, id
+SELECT pa.id, pa.timestamp, pa.ticker, pa.action, pa.conviction, pa.status, pa.risk_json,
+       EXISTS (SELECT 1 FROM signals s
+               WHERE s.symbol = pa.ticker AND s.signal = %(closed_skip)s
+                 AND s.timestamp >= pa.timestamp
+                 AND s.provenance->>'approval_id' = pa.id::text) AS skipped_closed,
+       sv.provenance->'plan'->>'relation', sv.provenance->'plan'->>'plan_says',
+       sv.provenance->'plan'->>'plan_required'
+FROM pending_approvals pa
+LEFT JOIN signals sv ON sv.id = pa.signal_id
+WHERE pa.trading_env = %(env)s AND pa.action IN %(actions)s
+  AND pa.timestamp >= %(start)s AND pa.timestamp < %(end)s
+ORDER BY pa.timestamp, pa.id
 """
 
 _GUARDS_SQL = """
@@ -223,6 +261,49 @@ WHERE symbol = ANY(%(tickers)s) AND timestamp >= %(vstart)s AND timestamp < %(ve
   AND NOT (COALESCE(decision, '{}'::jsonb) ? %(copy_key)s)
 ORDER BY timestamp, id
 """
+
+
+def _fetch(start: datetime, end: datetime, env: str) -> tuple[list, list, list]:
+    """Sale approvals, guard-skipped sales and the neighbouring verdicts in
+    [start, end), read-only. db must be importable (main puts the deployed
+    clone on sys.path; weekly_readouts runs inside it)."""
+    import db
+    conn = db._get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute("SET LOCAL statement_timeout = %s", (STATEMENT_TIMEOUT_MS,))
+            cur.execute(_APPROVALS_SQL, {"env": env, "actions": SALE_ACTIONS,
+                                         "start": start, "end": end,
+                                         "closed_skip": CLOSED_SKIP_SIGNAL})
+            approvals = []
+            for r in cur.fetchall():
+                a = dict(zip(("id", "timestamp", "ticker", "action", "conviction",
+                              "status", "risk_json", "skipped_closed"), r[:8]))
+                rel, says, req = r[8:11]
+                a["plan"] = ({"relation": rel, "plan_says": says, "plan_required": req}
+                             if rel else None)
+                approvals.append(a)
+            cur.execute(_GUARDS_SQL, {"env": env, "guard": GUARD_SIGNAL,
+                                      "start": start, "end": end})
+            guards = [{"id": i, "timestamp": t, "ticker": s, "action": a,
+                       "conviction": None if c is None else round(float(c) * 10, 1)}
+                      for i, t, s, a, c in cur.fetchall()]
+            tickers = sorted({x["ticker"] for x in approvals + guards if x["ticker"]})
+            raw = []
+            if tickers:
+                cur.execute(_VERDICTS_SQL, {
+                    "tickers": tickers, "vstart": start - timedelta(days=LOOKBACK_DAYS),
+                    "vend": end + timedelta(hours=NEXT_WINDOW_H), "non_analyst": tuple(db._NON_ANALYST_SIGNALS),
+                    "env": env, "degraded": db.DEGRADED_SIGNAL_PREFIX + "%",
+                    "copy_key": db._VERDICT_COPY_KEY})
+                raw = cur.fetchall()
+    finally:
+        try:
+            conn.rollback()
+        finally:
+            db._put_conn(conn)
+    return approvals, guards, raw
 
 
 def main(argv=None) -> int:
@@ -257,34 +338,7 @@ def main(argv=None) -> int:
               "env -C ~/Desktop/trading_bot. Not connecting.", file=sys.stderr)
         return 2
     env = db.TRADING_ENV
-    conn = db._get_conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SET TRANSACTION READ ONLY")
-            cur.execute("SET LOCAL statement_timeout = %s", (STATEMENT_TIMEOUT_MS,))
-            cur.execute(_APPROVALS_SQL, {"env": env, "actions": SALE_ACTIONS,
-                                         "start": start, "end": end})
-            approvals = [dict(zip(("id", "timestamp", "ticker", "action", "conviction",
-                                   "status", "risk_json"), r)) for r in cur.fetchall()]
-            cur.execute(_GUARDS_SQL, {"env": env, "guard": GUARD_SIGNAL,
-                                      "start": start, "end": end})
-            guards = [{"id": i, "timestamp": t, "ticker": s, "action": a,
-                       "conviction": None if c is None else round(float(c) * 10, 1)}
-                      for i, t, s, a, c in cur.fetchall()]
-            tickers = sorted({x["ticker"] for x in approvals + guards if x["ticker"]})
-            raw = []
-            if tickers:
-                cur.execute(_VERDICTS_SQL, {
-                    "tickers": tickers, "vstart": start - timedelta(days=LOOKBACK_DAYS),
-                    "vend": end + timedelta(hours=NEXT_WINDOW_H), "non_analyst": tuple(db._NON_ANALYST_SIGNALS),
-                    "env": env, "degraded": db.DEGRADED_SIGNAL_PREFIX + "%",
-                    "copy_key": db._VERDICT_COPY_KEY})
-                raw = cur.fetchall()
-    finally:
-        try:
-            conn.rollback()
-        finally:
-            db._put_conn(conn)
+    approvals, guards, raw = _fetch(start, end, env)
     recs = build_records(approvals, guards, build_verdicts(raw))
     summary = summarise(recs)
     if args.json:

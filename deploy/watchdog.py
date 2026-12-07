@@ -962,8 +962,23 @@ def main() -> None:
     # took action must always arrive.
     if heal_notes:
         msg = "🔧 <b>Helios self-heal</b>\n" + "\n".join(heal_notes)
-        _say(f"{msg}")
-        _send_telegram(msg)
+        declined_only = all(n.startswith("⛔️ Self-heal declined") for n in heal_notes)
+        if not declined_only:
+            _say(f"{msg}")
+            _send_telegram(msg)
+            _clear_alert_state("watchdog_heal_declined_at")
+        elif _alert_due("watchdog_heal_declined_at", _problems_fingerprint(heal_notes)):
+            # A decline is a repeating condition, not an action: throttled
+            # like an alert (30, 60, 120 min, then 4-hourly), so an exhausted
+            # heal budget doesn't page every 10 min all day (limitations
+            # audit 2026-12-06 03:23 #2). A real heal still always goes out.
+            _say(f"{msg}")
+            if not _send_telegram(msg):
+                _clear_alert_state("watchdog_heal_declined_at")
+        else:
+            _say(f"(throttled, not re-sent) {msg}")
+    elif not problems:
+        _clear_alert_state("watchdog_heal_declined_at")
 
 
 if __name__ == "__main__":

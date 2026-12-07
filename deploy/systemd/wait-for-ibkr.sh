@@ -48,6 +48,19 @@ HOST="${HOST:-127.0.0.1}"
 PORT="$(_env_var IB_PORT)"
 PORT="${PORT:-$DEFAULT_PORT}"
 TIMEOUT_S="${1:-180}"
+# Capped below the installed unit's start timeout (90 s while the 300 s
+# drop-in isn't installed, roadmap 04dc): past it systemd kills this script,
+# the start fails and Restart= loops until the start limit, so nothing runs
+# at all while the gateway waits for a login. Exiting 1 first lets the
+# "-" prefix ignore it and main.py start without the broker (7406e0c), so
+# ingestion, the dashboard and alerts keep running (limitations audit
+# 2026-12-06 03:23 #1). Event analyses and held reviews do NOT: they need a
+# strict broker positions read and are skipped (EVENT_LOST / REVIEW_SKIPPED)
+# until the gateway is back (audit 2026-12-06 05:23 #1).
+WAIT_MAX_S="${WAIT_FOR_IBKR_MAX:-75}"
+if (( TIMEOUT_S > WAIT_MAX_S )); then
+    TIMEOUT_S="$WAIT_MAX_S"
+fi
 
 echo "wait-for-ibkr: TRADING_ENV=${TRADING_ENV} -> waiting for ${HOST}:${PORT}"
 

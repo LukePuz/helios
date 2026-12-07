@@ -198,9 +198,8 @@ def test_readout_insufficient_pending_and_only_the_given_horizons():
     stop = next(ln for ln in text.splitlines() if ln.startswith("| stopout |"))
     assert "mean +17.5%, median +17.5% (n=6)" in stop                  # 5..30% at +5
     trend = next(ln for ln in text.splitlines() if ln.startswith("| trend |"))
-    assert "insufficient (n=0) | 1 | 0 | insufficient (n=0) | 1 | 0 |" in trend
-    assert ("| 5 sessions | pending at 5 | non-finite at 5 | 20 sessions | pending at 20 | "
-            "non-finite at 20 |") in text
+    assert "insufficient (n=0) | 1 | insufficient (n=0) | 1 |" in trend
+    assert "| 5 sessions | pending at 5 | 20 sessions | pending at 20 |" in text
     assert "10 sessions" not in text
     assert "$" not in text and "abc1234" in text
     assert "| all | 7 | 6 | 1 | 7 | 6 | 54% (n=13) |" in text           # blocked vs passed
@@ -309,11 +308,6 @@ def _rc(ticker, blocked_at, event, gates=("trend",), sessions=None, env="live"):
             "gates": list(gates), **({"sessions": sessions} if sessions is not None else {})}
 
 
-# reclaim_tally's non-finite keys on a group with no non-finite row
-_NF0 = {"nonfinite_rows": {}, "nonfinite_tickers": [], "closed_nonfinite": {},
-        "closed_nonfinite_tickers": []}
-
-
 def test_reclaim_tally_groups_records_by_gates_and_skips_other_envs():
     rows = [_rc("NVDA", "t1", "forward_5"), _rc("NVDA", "t1", "reclaim", sessions=3),
             _rc("NVDA", "t1", "expired"),
@@ -323,9 +317,9 @@ def test_reclaim_tally_groups_records_by_gates_and_skips_other_envs():
             _rc("MU", "t4", "reclaim", sessions=1, env="paper")]
     out = egr.reclaim_tally(rows)
     assert out["trend"] == {"records": 2, "reclaimed": 2, "sessions": [3, 2], "closed": 1,
-                            "closed_unreclaimed": 0, "superseded": 0, **_NF0}
+                            "closed_unreclaimed": 0, "superseded": 0}
     assert out["stopout+trend"] == {"records": 1, "reclaimed": 0, "sessions": [], "closed": 1,
-                                    "closed_unreclaimed": 1, "superseded": 0, **_NF0}
+                                    "closed_unreclaimed": 1, "superseded": 0}
     assert "MU" not in str(out)
 
 
@@ -339,7 +333,7 @@ def test_reclaim_tally_counts_superseded_records_and_dedupes_by_shadow_key():
             _rc("AMD", "t3", "expired"), _rc("AMD", "t3", "expired")]
     out = egr.reclaim_tally(rows)
     assert out["trend"] == {"records": 3, "reclaimed": 1, "sessions": [3], "closed": 1,
-                            "closed_unreclaimed": 1, "superseded": 1, **_NF0}
+                            "closed_unreclaimed": 1, "superseded": 1}
 
 
 def test_reclaim_section_prints_counts_and_sessions_only():
@@ -382,94 +376,3 @@ def test_main_prints_the_reclaim_rows(monkeypatch, capsys):
         assert egr.main(["--since", "2026-11-23", "--until", "2026-11-23"]) == 0
     fr.assert_called_once_with(d)
     assert "| trend | 1 | 1 | insufficient (n=1) | 0 | 0 | 0 |" in capsys.readouterr().out
-
-
-# --- non-finite closes (eng-candidates 2026-11-26 #2) ------------------------
-
-def _nan_text(names, poison):
-    """readout text with the given (ticker, session index) closes set to NaN."""
-    days = _sessions(date(2026, 10, 1), 40)
-    bars = _bars(days, names=names)
-    for t, i in poison:
-        d, _c = bars[t][i]
-        bars[t][i] = (d, float("nan"))
-    rows = [(n, "ENTRY_GATE_BLOCKED", _ts(days[i0]), _live(stopout=True))
-            for n, (i0, _a, _b) in names.items()]
-    s = egr.session_range(days[0], days[5])
-    t = egr.tally(s, rows, {d: {"passed": 1} for d in s})
-    return egr.readout(s, t, egr.forward_groups(rows, bars), "abc1234",
-                       datetime(2026, 11, 30, 21, tzinfo=UTC), days[-1])
-
-
-def test_a_nan_close_is_named_out_of_pending_and_the_move():
-    names = {f"N{i}": (i, 0.05 * (i + 1), 0.01) for i in range(6)}
-    text = _nan_text(names, [("N2", 2 + 5)])                 # N2's 5-session close
-    stop = next(ln for ln in text.splitlines() if ln.startswith("| stopout |"))
-    cells = [c.strip() for c in stop.split("|")[1:-1]]
-    assert cells[2].endswith("(n=5)") and "nan" not in cells[2]
-    assert cells[3:5] == ["0", "1 (N2)"]                         # pending 0, non-finite N2
-    assert cells[6:8] == ["0", "0"]                              # +20 unaffected
-    assert "nan" not in text and "non-finite at 5" in text
-
-
-def test_a_nan_spy_close_names_spy():
-    names = {f"N{i}": (0, 0.05, 0.01) for i in range(6)}
-    text = _nan_text(names, [("SPY", 0)])                    # every row's SPY base
-    stop = next(ln for ln in text.splitlines() if ln.startswith("| stopout |"))
-    cells = [c.strip() for c in stop.split("|")[1:-1]]
-    assert cells[2] == "insufficient (n=0)" and cells[3:5] == ["0", "6 (SPY)"]
-    assert cells[5] == "insufficient (n=0)" and cells[6:8] == ["0", "6 (SPY)"]
-
-
-# --- non-finite reclaim rows (batch 1136 row 6; eng-candidates 2026-11-27 #1) ---
-
-def _rc_nf(ticker, blocked_at, event, gates=("trend",), side="forward", **kw):
-    """A row-6 non-finite row: its own ':nonfinite' key, nonfinite true, no move."""
-    return {"shadow_key": f"live:{ticker}:{blocked_at}:{event}:nonfinite", "event": event,
-            "gates": list(gates), "nonfinite": True, "move_pct": None, "nonfinite_side": side, **kw}
-
-
-def test_a_nonfinite_reclaim_row_is_not_a_second_record_or_a_reclaim():
-    t1 = "2026-11-23T15:00:00+00:00"
-    rows = [_rc("SNDK", t1, "forward_5"), _rc_nf("SNDK", t1, "reclaim", sessions=3),
-            _rc_nf("SNDK", t1, "forward_10"), _rc_nf("SNDK", t1, "forward_10"),   # repeat: once
-            {**_rc("SNDK", t1, "expired"), "nonfinite_events": ["forward_10", "reclaim"]}]
-    out = egr.reclaim_tally(rows)
-    assert out["trend"] == {"records": 1, "reclaimed": 0, "sessions": [], "closed": 1,
-                            "closed_unreclaimed": 1, "superseded": 0,
-                            "nonfinite_rows": {"reclaim": 1, "forward_10": 1},
-                            "nonfinite_tickers": ["SNDK"],
-                            "closed_nonfinite": {"forward_10": 1, "reclaim": 1},
-                            "closed_nonfinite_tickers": ["SNDK"]}
-
-
-def test_a_finite_reclaim_after_a_repaired_bar_still_counts_once():
-    t1 = "2026-11-23T15:00:00+00:00"
-    rows = [_rc_nf("SNDK", t1, "reclaim", sessions=2), _rc("SNDK", t1, "reclaim", sessions=4),
-            {**_rc("SNDK", t1, "expired"), "nonfinite_events": []},
-            _rc("AMD", "t2", "reclaim", sessions=1)]
-    o = egr.reclaim_tally(rows)["trend"]
-    assert (o["records"], o["reclaimed"], o["sessions"], o["closed_unreclaimed"]) == (2, 2, [4, 1], 0)
-    assert o["nonfinite_rows"] == {"reclaim": 1} and o["nonfinite_tickers"] == ["SNDK"]
-    assert o["closed_nonfinite"] == {} and o["closed_nonfinite_tickers"] == []
-
-
-def test_a_nonfinite_flag_without_the_key_suffix_is_still_counted_apart():
-    rows = [{**_rc("SNDK", "t1", "superseded"), "nonfinite": True}]
-    o = egr.reclaim_tally(rows)["trend"]
-    assert (o["records"], o["superseded"], o["nonfinite_rows"]) == (1, 0, {"superseded": 1})
-
-
-def test_the_reclaim_section_prints_the_nonfinite_columns():
-    s = [date(2026, 11, 23)]
-    t1 = "2026-11-23T15:00:00+00:00"
-    rc = egr.reclaim_tally([_rc(f"T{i}", "t", "reclaim", sessions=i + 1) for i in range(5)]
-                           + [_rc_nf("SNDK", t1, "forward_5"), _rc_nf("SNDK", t1, "reclaim"),
-                              {**_rc("SNDK", t1, "expired"), "nonfinite_events": ["reclaim"]}])
-    text = egr.readout(s, egr.tally(s, [], {}), {}, "h", datetime(2026, 11, 24, tzinfo=UTC), None, rc)
-    assert ("| superseded | non-finite rows | closed with non-finite events |") in text
-    assert ("| trend | 6 | 5 | median 3 (n=5) | 1 | 1 | 0 | forward_5 1, reclaim 1 (SNDK) | "
-            "reclaim 1 (SNDK) |") in text
-    assert "Whether such rows are dropped or repaired is Luke's" in text
-    low = text.lower()                          # the help text names "a NaN"; no value does
-    assert not any(v in low for v in ("+nan", "-nan", "nan%", "| nan")) and "$" not in text

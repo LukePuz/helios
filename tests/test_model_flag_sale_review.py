@@ -98,3 +98,43 @@ def test_render_has_no_rows_and_rows():
     txt = M.render(recs, M.summarise(recs), datetime(2026, 12, 7).date(),
                    datetime(2026, 12, 9).date(), "live")
     assert "model_flag" in txt and "TRIM/? -1h" in txt and "none" in txt
+
+
+def test_closed_market_skips_marked_and_counted():
+    a = approval(30, ticker="AAA")
+    a["skipped_closed"] = True
+    recs = M.build_records([a, approval(31, ticker="BBB")],
+                           [{"id": 40, "ticker": "CCC", "action": "EXIT", "conviction": None,
+                             "timestamp": T0}], [])
+    s = M.summarise(recs)
+    assert s["skipped_closed"] == [30]
+    txt = M.render(recs, s, T0.date(), T0.date(), "live")
+    assert "+closed" in txt and "market closed (SELL_SKIPPED_CLOSED): 1 [30]" in txt
+    assert M.summarise([])["skipped_closed"] == []
+
+
+def test_approvals_sql_matches_the_skip_by_approval_id():
+    sql = M._APPROVALS_SQL
+    assert "%(closed_skip)s" in sql and "provenance->>'approval_id' = pa.id::text" in sql
+    assert M.CLOSED_SKIP_SIGNAL == "SELL_SKIPPED_CLOSED"
+
+
+def test_plan_at_sale_column_and_tally():
+    a = approval(50, ticker="AAA")
+    a["plan"] = {"relation": "FOLLOW", "plan_says": "hold", "plan_required": "trim_review"}
+    b = approval(51, ticker="BBB")
+    b["plan"] = {"relation": "DIVERGE", "plan_says": "hold", "plan_required": "none"}
+    recs = M.build_records([a, b, approval(52, ticker="CCC")],
+                           [{"id": 60, "ticker": "DDD", "action": "EXIT", "conviction": None,
+                             "timestamp": T0}], [])
+    s = M.summarise(recs)
+    assert s["plan_relation"] == {"-": 1, "DIVERGE": 1, "FOLLOW": 1}   # guard row not counted
+    txt = M.render(recs, s, T0.date(), T0.date(), "live")
+    assert "FOLLOW (hold, required trim_review)" in txt and "DIVERGE (hold)" in txt
+    assert "plan relation of the sale approvals' trigger verdicts: -" in txt
+
+
+def test_approvals_sql_joins_the_trigger_verdicts_plan():
+    sql = M._APPROVALS_SQL
+    assert "LEFT JOIN signals sv ON sv.id = pa.signal_id" in sql
+    assert "sv.provenance->'plan'->>'relation'" in sql

@@ -131,6 +131,12 @@ def fixtures(monkeypatch):
         calls.append(("plan_forward", since, env))
         return [], {}
     monkeypatch.setattr(wr._load("plan_forward_readout"), "_fetch", pf_fetch)
+    monkeypatch.setattr(wr._load("post_exit_readout"), "_fetch", lambda env, since: ([], []))
+    monkeypatch.setattr(wr._load("model_flag_sale_review"), "_fetch",
+                        lambda start, end, env: ([], [], []))
+    monkeypatch.setattr(wr._load("deferred_entry_readout"), "_fetch", lambda since, env: ([], {}))
+    monkeypatch.setattr(wr._load("universe_attention_readout"), "_fetch", lambda weeks, env: ({}, []))
+    monkeypatch.setattr(wr._load("forward_readout"), "_fetch_held", lambda since, env: ([], {}))
     return {"calls": calls, "fl": fl, "mp": monkeypatch}
 
 
@@ -199,7 +205,7 @@ def test_run_writes_one_file_prunes_and_logs_one_row(fixtures, tmp_path, monkeyp
     assert len(out["removed"]) == 3
     assert len(rows) == 1
     stage, ticker, msg, sent, extra = rows[0]
-    assert stage == "weekly_readouts" and sent == "neutral" and "11 of 11 sections ok" in msg
+    assert stage == "weekly_readouts" and sent == "neutral" and "16 of 16 sections ok" in msg
     assert extra["sections"] == out["sections"] and extra["weeks"] == 8
     assert extra["path"].endswith("weekly-2026-11-27.md")
 
@@ -248,7 +254,8 @@ def test_reads_only_and_sends_nothing():
     assert "subprocess" not in sections and "_fetch(" in sections
     for name in ("forward_readout", "vol_shadow_readout", "fill_lag_readout", "plan_level_readout",
                  "entry_funnel", "shadow_outcomes", "compile_plan_readout", "verdict_flip_readout",
-                 "plan_forward_readout"):
+                 "plan_forward_readout", "post_exit_readout", "model_flag_sale_review",
+                 "deferred_entry_readout", "universe_attention_readout"):
         fetch = inspect.getsource(wr._load(name)._fetch)
         assert "SET TRANSACTION READ ONLY" in fetch and "rollback()" in fetch
 
@@ -282,6 +289,12 @@ def test_empty_window_still_writes_every_section(monkeypatch):
     monkeypatch.setattr(wr._load("compile_plan_readout"), "_fetch", lambda since, env: ([], [], {}, [], {}))
     monkeypatch.setattr(wr._load("verdict_flip_readout"), "_fetch", lambda since, until, env, ticker: [])
     monkeypatch.setattr(wr._load("plan_forward_readout"), "_fetch", lambda since, env: ([], {}))
+    monkeypatch.setattr(wr._load("post_exit_readout"), "_fetch", lambda env, since: ([], []))
+    monkeypatch.setattr(wr._load("model_flag_sale_review"), "_fetch",
+                        lambda start, end, env: ([], [], []))
+    monkeypatch.setattr(wr._load("deferred_entry_readout"), "_fetch", lambda since, env: ([], {}))
+    monkeypatch.setattr(wr._load("universe_attention_readout"), "_fetch", lambda weeks, env: ({}, []))
+    monkeypatch.setattr(wr._load("forward_readout"), "_fetch_held", lambda since, env: ([], {}))
     text, statuses = wr.build(NOW, "live", "abc1234")
     assert statuses == {k: "ok" for k, _, _ in wr.SECTIONS}, statuses
 
@@ -289,3 +302,38 @@ def test_empty_window_still_writes_every_section(monkeypatch):
 def test_plan_forward_since_is_the_scripts_own_default():
     src = inspect.getsource(wr._load("plan_forward_readout").main)
     assert f'"--since", default="{wr.PLAN_FORWARD_SINCE.isoformat()}"' in src
+
+
+def test_sale_sections_get_the_window(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(wr._load("post_exit_readout"), "_fetch",
+                        lambda env, since: seen.update(pe=(env, since)) or ([], []))
+    monkeypatch.setattr(wr._load("model_flag_sale_review"), "_fetch",
+                        lambda start, end, env: seen.update(sr=(start, end, env)) or ([], [], []))
+    since = NOW.astimezone(wr.NY).date() - wr.timedelta(weeks=wr.READOUT_WEEKS)
+    assert isinstance(wr._post_exit(since, "live", "abc1234"), str)
+    wr._sale_review(since, "live", "abc1234")
+    assert seen["pe"] == ("live", since)
+    start, end, env = seen["sr"]
+    assert env == "live" and start.date() == since and end > start
+
+
+def test_held_verdict_groups():
+    fr = wr._load("forward_readout")
+    assert fr.held_label("TRIM", {"held_review": True, "final_conviction": 6}) == "held TRIM c5+"
+    assert fr.held_label("EXIT", {"held_at_gate": True, "final_conviction": 5}) == "held EXIT c5+"
+    assert fr.held_label("HOLD", {"held_at_gate": True, "final_conviction": 4}) is None
+    assert fr.held_label("HOLD", {"held_at_gate": False, "final_conviction": 8}) is None
+    assert fr.held_label("HOLD", {"held_review": "true", "final_conviction": 8}) is None
+    assert fr.held_label("HOLD", None) is None
+    d0 = date(2026, 11, 2)
+    days = [d0 + timedelta(days=i) for i in range(30)]
+    bars = {"SPY": [(d, 100.0) for d in days], "NVDA": [(d, 100.0 + i) for i, d in enumerate(days)]}
+    ts = datetime(2026, 11, 2, 15, tzinfo=timezone.utc)
+    rows = [("NVDA", "TRIM", ts, {"held_review": True, "final_conviction": 6}),
+            ("NVDA", "HOLD", ts, {"held_at_gate": True, "final_conviction": 3}),
+            ("AMD", "EXIT", ts, {"held_at_gate": False, "final_conviction": 9})]
+    groups = fr.held_groups(rows, bars)
+    assert list(groups) == ["held TRIM c5+"] and groups["held TRIM c5+"][0]["symbol"] == "NVDA"
+    src = inspect.getsource(fr._fetch_held)
+    assert "SET TRANSACTION READ ONLY" in src and "rollback()" in src

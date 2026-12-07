@@ -304,5 +304,4 @@ def test_nothing_reads_it():
         if "downside_anchor" in s or "anchor_pair" in s:
             hits.append(p.relative_to(root).as_posix())
     assert sorted(hits) == ["agents/analyst.py", "agents/downside_anchor.py", "config.py",
-                            "scripts/anchor_readout.py",   # offline readout (read-only)
                             "scripts/shadow_registry_check.py"]

@@ -6,8 +6,6 @@ import importlib.util
 import inspect
 import os
 import re
-
-import pytest
 from datetime import date, datetime, timedelta, timezone
 
 _PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -295,47 +293,128 @@ def test_readout_has_distance_section_for_both_pairs_and_rules():
     assert "| <1 | 6 | 0 of 6 (0%) | 6 of 6 (100%) | 0 of 6 (0%) | 0 of 6 (0%) |" in text
 
 
-# --- non-finite values (eng-candidates 2026-11-26 #2) ------------------------
+# --- chains, position episodes and REVISE counts (audit 2256) -----------------------
 
-NAN, INF = float("nan"), float("inf")
-
-
-def test_a_nan_low_before_the_first_hit_is_non_finite_not_no_hit():
-    s = [_bar(DAYS[1], 100.0), _bar(DAYS[2], 100.0, lo=NAN), _bar(DAYS[3], 85.0)]
-    r = _score(s)
-    assert r == {"outcome": "non-finite", "index": None, "date": None,
-                 "nonfinite": str(DAYS[2])}
-    # The close rule doesn't read the low: it still scores.
-    assert _score(s, rule="close")["outcome"] == "down first"
+def test_chain_roots_follow_replaces_id_back():
+    plans = [_plan(1), _plan(2, replaces_id=1), _plan(3, replaces_id=2), _plan(4),
+             _plan(5, replaces_id=99)]                 # predecessor outside the data
+    assert pfr.chain_roots(plans) == {1: 1, 2: 1, 3: 1, 4: 4, 5: 5}
 
 
-def test_a_nan_bar_after_the_first_hit_does_not_matter():
-    s = [_bar(DAYS[1], 85.0), _bar(DAYS[2], NAN)]
-    assert _score(s)["outcome"] == "down first" and _score(s, rule="close")["outcome"] == "down first"
+def test_chain_roots_stop_on_a_cycle():
+    plans = [_plan(1, replaces_id=2), _plan(2, replaces_id=1)]
+    roots = pfr.chain_roots(plans)
+    assert set(roots) == {1, 2}
 
 
-def test_a_nan_close_with_nothing_hit_is_non_finite():
-    s = [_bar(DAYS[1], 100.0), _bar(DAYS[2], NAN, hi=101.0, lo=99.0)]
-    assert _score(s, rule="close")["outcome"] == "non-finite"
-    assert _score(s)["outcome"] == "neither, horizon over"     # intraday reads finite low/high
+def test_position_episodes_merge_overlapping_lots_and_keep_open_ones():
+    lots = [{"ticker": "NVDA", "entry_at": _et(DAYS[0], 10), "exit_at": _et(DAYS[3], 15)},
+            {"ticker": "NVDA", "entry_at": _et(DAYS[2], 10), "exit_at": _et(DAYS[5], 15)},
+            {"ticker": "NVDA", "entry_at": _et(DAYS[8], 10), "exit_at": None},
+            {"ticker": "NVDA", "entry_at": _et(DAYS[9], 10), "exit_at": _et(DAYS[12], 10)},
+            {"ticker": "AMD", "entry_at": DAYS[1], "exit_at": DAYS[4]},
+            {"ticker": "AMD", "entry_at": None, "exit_at": None}]
+    eps = pfr.position_episodes(lots)
+    assert eps["NVDA"] == [(_et(DAYS[0], 10), _et(DAYS[5], 15)), (_et(DAYS[8], 10), None)]
+    assert eps["AMD"] == [(datetime.combine(DAYS[1], datetime.min.time(), tzinfo=NY),
+                           datetime.combine(DAYS[4], datetime.min.time(), tzinfo=NY))]
 
 
-@pytest.mark.parametrize("kw", [{"down": NAN}, {"up": INF}, {"entry": NAN}])
-def test_a_non_finite_level_or_entry_is_non_finite(kw):
-    assert _score([_bar(DAYS[1], 100.0)], **kw)["nonfinite"] == "level"
+def test_episode_of_puts_a_pre_fill_plan_in_the_next_position():
+    eps = {"NVDA": [(_et(DAYS[1], 10), _et(DAYS[3], 15)), (_et(DAYS[6], 10), None)]}
+    assert pfr.episode_of(_plan(1, created=_et(DAYS[1], 9, 45)), eps) == 0   # OPEN before its fill
+    assert pfr.episode_of(_plan(2, created=_et(DAYS[2], 11)), eps) == 0
+    assert pfr.episode_of(_plan(3, created=_et(DAYS[4], 11)), eps) == 1    # after the first closed
+    assert pfr.episode_of(_plan(4, ticker="AMD"), eps) is None
+    closed = {"NVDA": [(_et(DAYS[1], 10), _et(DAYS[3], 15))]}
+    assert pfr.episode_of(_plan(5, created=_et(DAYS[4], 11)), closed) is None
 
 
-def test_readout_names_non_finite_pairs_and_keeps_them_unscored():
-    plans, bars = _fixture(3)
-    bars["NVDA"][0] = _bar(DAYS[1], NAN)
-    plans[1]["t1"] = NAN
+def test_revise_derived_uses_buys_between_the_two_plans():
+    plans = [_plan(1, created=_et(DAYS[0], 11), catalyst_date=DAYS[0] - timedelta(days=3)),
+             _plan(2, created=_et(DAYS[2], 11), replaces_id=1, catalyst_date=DAYS[5]),
+             _plan(3, created=_et(DAYS[4], 11), replaces_id=2, catalyst_date=None),
+             _plan(4, created=_et(DAYS[6], 11), replaces_id=3)]
+    buys = {"NVDA": [_et(DAYS[3], 10)]}                  # between plans 2 and 3
+    d = {x["plan_id"]: x for x in pfr.revise_derived(plans, buys)}
+    assert set(d) == {2, 3, 4}
+    assert d[2]["from_unexecuted"] is True
+    assert d[3]["from_unexecuted"] is False
+    assert d[4]["from_unexecuted"] is True
+    assert d[2]["catalyst_before_created"] is True     # plan 1's catalyst before its creation
+    assert d[3]["catalyst_before_created"] is False
+    assert d[4]["catalyst_before_created"] is None
+
+
+def test_revise_derived_counts_a_buy_at_the_revision_time_not_at_the_plan_time():
+    plans = [_plan(1, created=_et(DAYS[0], 11)), _plan(2, created=_et(DAYS[2], 11), replaces_id=1)]
+    at_plan = pfr.revise_derived(plans, {"NVDA": [_et(DAYS[0], 11)]})
+    at_rev = pfr.revise_derived(plans, {"NVDA": [_et(DAYS[2], 11)]})
+    assert at_plan[0]["from_unexecuted"] is True
+    assert at_rev[0]["from_unexecuted"] is False
+
+
+def _chain_fixture():
+    plans, bars = _fixture(6)
+    for i, p in enumerate(plans):
+        p["created_at"] = _et(DAYS[0], 10, i)
+        p["replaces_id"] = plans[i - 1]["id"] if 0 < i < 4 else None
+    extra = {"lots": [{"ticker": "NVDA", "entry_at": _et(DAYS[0], 10, 30), "exit_at": None}],
+             "buys": {},
+             "revise_rows": [{"ticker": "NVDA", "plan": {"revise_from_unexecuted": True,
+                                                         "catalyst_date_before_created": False}},
+                             {"ticker": "NVDA", "plan": {"revise_from_unexecuted": None}},
+                             {"ticker": "NVDA", "plan": {}}]}
+    return plans, bars, extra
+
+
+def test_readout_chain_and_episode_sections():
+    plans, bars, extra = _chain_fixture()
+    text = pfr.build(plans, bars, date(2026, 11, 1), "live", "abc1234", NOW, extra)
+    assert "## First plan per revision chain" in text
+    assert "Chains: 3 from 6 plans. Plans per chain: min 1, median 1, max 4." in text
+    assert "## First plan per position episode" in text
+    assert "Episodes with a plan: 1. Plans in no episode: 0." in text
+    assert "| NVDA | 6 | 3 | 4 | 1 | 0 |" in text
+    assert "| down first | 3 of 3 (insufficient) |" in text      # one first plan per chain
+
+
+def test_readout_revise_counts_recorded_and_derived():
+    plans, bars, extra = _chain_fixture()
+    text = pfr.build(plans, bars, date(2026, 11, 1), "live", "abc1234", NOW, extra)
+    assert "signals provenance.plan, since the record shipped): 3 rows." in text
+    assert "- revise_from_unexecuted: true 1, false 0, unknown 1; not recorded 1." in text
+    assert "- catalyst_date_before_created: true 0, false 1, unknown 0; not recorded 2." in text
+    assert "in the data: 3 revisions." in text
+    assert "- from_unexecuted: true 3, false 0, unknown 0." in text
+    assert "| NVDA | 3 | 3 | 0 |" in text
+
+
+def test_readout_without_extra_has_no_chain_sections():
+    plans, bars, _ = _chain_fixture()
     text = pfr.build(plans, bars, date(2026, 11, 1), "live", "abc1234", NOW)
-    assert "| outcome | plans (of 0 scored) |" in text
-    assert ("Non-finite (NaN or infinite level, or bar value at or before the first hit; not "
-            f"scored, no bar dropped): 3: NVDA plan 1 ({DAYS[1]}), NVDA plan 2 ({DAYS[1]}), "
-            f"NVDA plan 3 ({DAYS[1]}).") in text
-    assert "level missing 0, non-finite 3." in text
-    assert f"NVDA plan 2 (level)" in text                       # the compiled pair's NaN t1
-    assert not re.search(r"\b(nan|inf)\b", text)
-    clean = pfr.build(*_fixture(3), date(2026, 11, 1), "live", "abc1234", NOW)
-    assert "not scored, no bar dropped): 0." in clean
+    assert "revision chain" not in text
+    assert "## Per plan" in text
+
+
+def test_chain_sections_have_no_prices():
+    plans, bars, extra = _chain_fixture()
+    text = pfr.build(plans, bars, date(2026, 11, 1), "live", "abc1234", NOW, extra)
+    assert "$" not in text
+    for raw in ("91.37", "118.25", "90.5", "119.0", "100.0"):
+        assert raw not in text
+
+
+def test_int_spread_is_plain_counts():
+    assert pfr._int_spread([1, 1, 38, 2]) == "min 1, median 1.5, max 38"
+    assert pfr._int_spread([3]) == "min 3, median 3, max 3"
+    assert pfr._int_spread([]) == "-"
+
+
+def test_fetch_extra_is_read_only_and_fetch_still_returns_two():
+    src = inspect.getsource(pfr._fetch_extra)
+    assert "SET TRANSACTION READ ONLY" in src
+    assert "rollback()" in src
+    for word in ("INSERT", "UPDATE", "DELETE", "commit("):
+        assert word not in src
+    assert "return plans, bars\n" in inspect.getsource(pfr._fetch)   # weekly_readouts unpacks it

@@ -211,8 +211,7 @@ def test_deep_analyze_queues_and_leaves_brief_and_price_unchanged(monkeypatch):
     assert y["status"] == "queued" and y["error"] is None
     args = on["aa"].call_args.kwargs["args"]
     assert args[:3] == ["NVDA", 100.0, on["trigger"]["brief_built_at"]]   # the join key
-    drop = {"brief_price_yahoo", "brief_built_at", "brief_price_age_s",
-            "brief_price_quote_age_s"}   # clock-relative, like brief_price_age_s
+    drop = {"brief_price_yahoo", "brief_built_at", "brief_price_age_s"}
     assert ({k: v for k, v in on["trigger"].items() if k not in drop}
             == {k: v for k, v in off["trigger"].items() if k not in drop})
     assert on["trigger"]["brief_price"] == 100.0

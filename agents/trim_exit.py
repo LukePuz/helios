@@ -399,6 +399,10 @@ def _gather(result: dict, cfg: dict, now: datetime, *, path: str, event: dict | 
         "verdict_signal_id": prov.get("signal_id"),
         "earnings_date": _iso(earnings_date), "earnings_phase": event.get("earnings_phase"),
         "days_to_print": days, "earnings_time_of_day": timing.get("time_of_day"),
+        # Record only (audit 2026-12-06 07:23 #3): crew._earnings_timing's
+        # check of the calendar date against yfinance ("ok", "no_match", an
+        # error class, or None when no check ran). The context ignores it.
+        "earnings_timing_status": timing.get("status"),
         "earnings_calendar_date": None, "earnings_calendar_confirmed": None,
         "owned": owned, "price": price, "entry_price": entry,
         # crew._get_positions falls back to the entry price when the broker

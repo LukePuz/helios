@@ -700,7 +700,8 @@ class TestStalePriceBuyGuard:
             result = execution.execute_approved(approval, price_retry_attempt=attempt)
         return result, mock_order, mock_retry_task, mock_shadow, mock_alert, mock_latest
 
-    def test_no_quote_at_all_buy_defers_like_a_stale_quote(self):
+    @patch("config.STALE_QUOTE_FALLBACK_ENABLED", False)   # the stale branch with its shadow
+    def test_no_quote_at_all_buy_defers_like_a_stale_quote(self, _off=None):
         """No priced quote at all used to run the drift check on the ageless
         latest price and then buy; the BUY now takes the stale branch: a
         bounded re-check, no order, no latest-price read."""
@@ -715,7 +716,8 @@ class TestStalePriceBuyGuard:
         args = shadow.apply_async.call_args.kwargs["args"]
         assert args[3] is None and args[5:] == [100.0, "none"]
 
-    def test_a_raising_freshness_check_defers_the_buy(self):
+    @patch("config.STALE_QUOTE_FALLBACK_ENABLED", False)   # the stale branch with its shadow
+    def test_a_raising_freshness_check_defers_the_buy(self, _off=None):
         result, order, retry, shadow, alert, latest = self._buy(quote_exc=RuntimeError("hmds"))
         assert result is False
         order.assert_not_called()

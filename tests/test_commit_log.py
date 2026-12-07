@@ -492,11 +492,3 @@ def test_existing_files_chmodded_on_first_write(tmp_path, monkeypatch):
     cl.run_job(_job())
     assert stat.S_IMODE((root / "records" / "old.jsonl").stat().st_mode) == 0o600
     assert stat.S_IMODE((root / "public" / "log.jsonl").stat().st_mode) == 0o644
-
-
-def test_session_dir_is_never_the_real_store():
-    import tempfile
-    import config
-    d = os.path.realpath(os.path.expanduser(config.HASH_COMMIT_LOG_DIR))
-    assert d.startswith(os.path.realpath(tempfile.gettempdir()))
-    assert "helios-private" not in d

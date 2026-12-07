@@ -50,3 +50,26 @@ def test_a_failed_row_never_raises():
         tasks._on_event_task_revoked(sender=None, request=request, expired=True)
         _join()
     tasks._on_event_task_revoked(sender=None, request=None, expired=True)   # no name: nothing
+
+
+def test_a_lost_red_flag_review_backs_off_its_key():
+    from agents import red_flag
+    request = SimpleNamespace(id="t3", task_name="tasks.review_red_flag_hit",
+                              args=["NVDA", "late_filing", "t", "2026-12-07"])
+    with patch("db.log_activity_queued") as act, patch.object(red_flag, "backoff") as bo:
+        tasks._on_event_task_revoked(sender=tasks.review_red_flag_hit, request=request, expired=True)
+        _join()
+    bo.assert_called_once_with("NVDA", "late_filing", day="2026-12-07")
+    assert act.call_args.args[4]["task"] == "tasks.review_red_flag_hit"
+
+
+def test_red_flag_backoff_failure_never_raises_and_other_tasks_skip_it():
+    from agents import red_flag
+    with patch.object(red_flag, "backoff", side_effect=RuntimeError("x")):
+        tasks._red_flag_revoked(SimpleNamespace(args=["NVDA", "late_filing"]))
+    tasks._red_flag_revoked(SimpleNamespace(args=None))
+    with patch("db.log_activity_queued"), patch.object(red_flag, "backoff") as bo:
+        tasks._on_event_task_revoked(sender=None, request=SimpleNamespace(
+            id="t4", task_name="tasks.review_positions", args=["NVDA", "x"]), expired=False)
+        _join()
+    bo.assert_not_called()

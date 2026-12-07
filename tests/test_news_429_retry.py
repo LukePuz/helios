@@ -45,8 +45,8 @@ def _poll(responses, on, caplog):
     return out, get
 
 
-def test_shipped_default_is_off():
-    assert config.NEWS_429_RETRY_ENABLED is False
+def test_shipped_default_is_on():
+    assert config.NEWS_429_RETRY_ENABLED is True
 
 
 def test_is_429():

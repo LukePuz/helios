@@ -1421,13 +1421,13 @@ class TestReviewPositionsStalePriority:
                 {"ticker": "SNOW", "days_held": 20, "pct_move": 0.01},
             ]
             tasks.review_positions.run()
-        mock_review.assert_called_once_with(max_per_run=10, priority_tickers=["SNOW"])
+        mock_review.assert_called_once_with(max_per_run=10, priority_tickers=["SNOW"], report={})
 
     def test_flagging_failure_falls_through_to_unprioritized_review(self):
         with patch("tasks._get_client", side_effect=Exception("IBKR down")), \
              patch("agents.crew.review_all_held_positions") as mock_review:
             tasks.review_positions.run()
-        mock_review.assert_called_once_with(max_per_run=10, priority_tickers=[])
+        mock_review.assert_called_once_with(max_per_run=10, priority_tickers=[], report={})
 
 
 class TestBackfillCatalystTrackingTask:
@@ -2262,7 +2262,10 @@ class TestRetryHeldSell:
         assert upd.call_args.args[1] == "FAILED"
 
     def test_no_retry_when_nothing_is_held(self):
-        ex, upd, _ = self._run(held=0.0)
+        # The pushed position read confirms the empty cache.
+        with patch("execution._pushed_shares_held", return_value=0.0), \
+             patch("db.get_position_stop", return_value=None):
+            ex, upd, _ = self._run(held=0.0)
         ex.assert_not_called()
         assert "no position held" in upd.call_args.kwargs["reason"]
 
@@ -2320,7 +2323,8 @@ def test_claim_failed_sell_for_retry_sql():
     sql, params = cur.execute.call_args[0]
     assert "status='FAILED'" in sql and "IN ('TRIM','EXIT')" in sql and "NOT LIKE" in sql
     assert "RETURNING status_reason" in sql and "SET status='PROCESSING'" in sql
-    assert params == (81, "skipped: resting stops unreadable%", "%retried at%", "%swept:%")
+    assert params == (81, "skipped: resting stops unreadable%", "skipped: position unreadable%",
+                      "skipped: IBKR unreachable%", "%retried at%", "%swept:%")
 
 
 def test_has_newer_ticker_activity_checks_approvals_then_verdicts():

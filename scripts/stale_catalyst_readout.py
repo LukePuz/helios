@@ -15,12 +15,7 @@ rule re-run on the stored reply, the sizing bucket and the row time:
     flagged): verdicts, ET sessions, the first flag, what ended the run;
   runs: each run of consecutive flagged verdicts (start, end, verdicts,
     sessions); an unknown flag ends a run;
-  per ET day: verdicts, flagged, unknown;
-  recent share: flagged and unknown among the last RECENT_N verdicts. The
-    streak stops at the first unflagged verdict, and whether a roll is
-    flagged depends on whether its reply wrote a catalyst date, so a name
-    flagged on most rolls can still show short runs (audit 2026-12-03
-    09:23 #1, roadmap 04go); the share shows that.
+  per ET day: verdicts, flagged, unknown.
 One READ ONLY transaction with a statement timeout, rolled back. Refuses to
 run unless SUPABASE_PORT is 6543 (the transaction pooler).
 """
@@ -39,7 +34,6 @@ from agents import stale_catalyst as sc      # noqa: E402
 
 READ_PORT = 6543
 STATEMENT_TIMEOUT_MS = 30000
-RECENT_N = 10
 
 
 def position_summary(rows: list[dict]) -> dict:
@@ -50,9 +44,6 @@ def position_summary(rows: list[dict]) -> dict:
            "unknown": sum(f is None for _, f, _ in flags),
            "derived": sum(b == "derived" for _, _, b in flags), "current": None,
            "runs": [], "days": {}}
-    recent = flags[-RECENT_N:]
-    out["recent"] = {"verdicts": len(recent), "flagged": sum(f is True for _, f, _ in recent),
-                     "unknown": sum(f is None for _, f, _ in recent)}
     if rows:
         newest, f, _ = flags[-1]
         out["current"] = sc.streak(f, newest["ts"], [r for r, _, _ in reversed(flags[:-1])])
@@ -98,13 +89,6 @@ def render(positions: dict) -> str:
     for t in sorted(positions):
         for r in positions[t]["summary"]["runs"]:
             out.append(f"| {t} | {_t(r['start'])} | {_t(r['end'])} | {r['verdicts']} | {r['sessions']} |")
-    out += ["", f"### Recent share (last {RECENT_N} verdicts)", "",
-            "| ticker | verdicts | flagged | unknown | flagged share |", "|---|---|---|---|---|"]
-    for t in sorted(positions):
-        r = positions[t]["summary"].get("recent") or {}
-        n, k = r.get("verdicts", 0), r.get("verdicts", 0) - r.get("unknown", 0)
-        share = f"{r.get('flagged', 0) / k:.0%}" if k else "-"
-        out.append(f"| {t} | {n} | {r.get('flagged', 0)} | {r.get('unknown', 0)} | {share} |")
     out += ["", "### Per ET day", "", "| ticker | ET day | verdicts | flagged | unknown |",
             "|---|---|---|---|---|"]
     for t in sorted(positions):

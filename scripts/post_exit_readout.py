@@ -330,6 +330,41 @@ def code_version() -> str:
         return "unknown"
 
 
+def _fetch(env: str, since: date | None) -> tuple[list, list]:
+    """The closed episodes (exit day on or after since, when given) and their
+    bars plus the benchmark's, read-only. db must be importable (main puts
+    the deployed clone on sys.path; weekly_readouts runs inside it)."""
+    import db
+    conn = db._get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute("SET LOCAL statement_timeout = %s", (STATEMENT_TIMEOUT_MS,))
+            cur.execute(_EPISODES_SQL, {"env": env})
+            eps = [e for e in cur.fetchall() if since is None or _day(e[1]) >= since]
+            raw = []
+            if eps:
+                cur.execute(_BARS_SQL, {"tickers": sorted({e[0] for e in eps} | {BENCH}),
+                                        "start": min(_day(e[1]) for e in eps)})
+                raw = cur.fetchall()
+    finally:
+        try:
+            conn.rollback()
+        finally:
+            db._put_conn(conn)
+    return eps, raw
+
+
+def assemble(eps: list, raw: list) -> tuple[list[dict], dict, dict]:
+    """Per-episode records, the window bars and the bar-quality flags."""
+    bars = group_bars(raw)
+    records = [episode_record(e, bars) for e in eps]
+    wbars = window_bars(records, bars)
+    flags = {"nonfinite": _load("_bar_qa").flag_line(wbars),
+             "splits": split_steps(wbars, _load("rescale_stale_head").candidates)}
+    return records, wbars, flags
+
+
 def main(argv=None, now: datetime | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--env", default="live")
@@ -357,28 +392,8 @@ def main(argv=None, now: datetime | None = None) -> int:
         print(f"No SUPABASE_HOST after importing {getattr(db, '__file__', 'db')} (no .env beside "
               "it?); run with env -C ~/Desktop/trading_bot. Not connecting.", file=sys.stderr)
         return 2
-    conn = db._get_conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SET TRANSACTION READ ONLY")
-            cur.execute("SET LOCAL statement_timeout = %s", (STATEMENT_TIMEOUT_MS,))
-            cur.execute(_EPISODES_SQL, {"env": args.env})
-            eps = [e for e in cur.fetchall() if since is None or _day(e[1]) >= since]
-            raw = []
-            if eps:
-                cur.execute(_BARS_SQL, {"tickers": sorted({e[0] for e in eps} | {BENCH}),
-                                        "start": min(_day(e[1]) for e in eps)})
-                raw = cur.fetchall()
-    finally:
-        try:
-            conn.rollback()
-        finally:
-            db._put_conn(conn)
-    bars = group_bars(raw)
-    records = [episode_record(e, bars) for e in eps]
-    wbars = window_bars(records, bars)
-    flags = {"nonfinite": _load("_bar_qa").flag_line(wbars),
-             "splits": split_steps(wbars, _load("rescale_stale_head").candidates)}
+    eps, raw = _fetch(args.env, since)
+    records, wbars, flags = assemble(eps, raw)
     head = code_version()
     text = render(records, flags, args.env, since, head, now)
     if args.json:

@@ -161,7 +161,7 @@ def backoff(ticker: str, cls: str, redis=None, day: str | None = None,
 
 
 def maybe_queue(ticker: str, title, held: bool, enqueue=None, redis=None,
-                names_ticker=None, others_named=None) -> dict | None:
+                names_ticker=None, others_named=None, unattributed=None) -> dict | None:
     """Queue one red-flag review when a held ticker's title matches a class
     not yet reviewed today. names_ticker False (the title names another
     company, screener._title_names_ticker) records the match but queues
@@ -187,6 +187,14 @@ def maybe_queue(ticker: str, title, held: bool, enqueue=None, redis=None,
             rec["others_named"] = list(others_named)[:10]
             log.info(f"[{ticker}] red flag ({', '.join(found)}) in a title that also names "
                      f"{', '.join(rec['others_named'])}; not queued")
+            return rec
+        if unattributed:
+            # screener._red_flag_unattributed: the phrase is about another,
+            # non-watchlist company (limitations audit 2026-12-05 21:23 #1).
+            rec["skipped"] = "not_about_ticker"
+            rec["attribution"] = str(unattributed)[:40]
+            log.info(f"[{ticker}] red flag ({', '.join(found)}) not pinned on {ticker} "
+                     f"({rec['attribution']}); not queued")
             return rec
         try:
             if redis is None:

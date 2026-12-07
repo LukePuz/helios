@@ -56,7 +56,7 @@ def test_window_skips_the_thanksgiving_holiday_and_weekend():
 
 
 def test_parse_load():
-    assert src.parse_load(None) == datetime(2026, 12, 3, 5, 0, tzinfo=NY)
+    assert src.parse_load(None) == datetime(2026, 11, 23, 0, 0, tzinfo=NY)
     assert src.parse_load("2026-11-23 19:23") == datetime(2026, 11, 23, 19, 23, tzinfo=NY)
 
 

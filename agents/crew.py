@@ -570,6 +570,9 @@ def deep_analyze(event: dict, screening: dict | None = None) -> dict:
                 _log_event_lost("tasks.deep_analyze_event", "positions_unavailable", [event])
             except Exception as e:
                 log.warning(f"[{ticker}] EVENT_LOST log failed: {e}")
+            # Event analyses are lost (not deferred) while the broker is down,
+            # so say so once per throttle window (audit 2026-12-06 05:23 #1a).
+            _positions_unavailable_alert("event analysis", ticker)
             return {"action": "SKIP", "ticker": ticker, "conviction": 0, "pass_to_risk": False,
                     "reasoning": "Skipped: broker positions unavailable"}
         # Held tickers get a price via the CURRENT PORTFOLIO section; anything
@@ -775,11 +778,127 @@ def _alert_route_error(ticker: str, error_class: str, now: datetime | None = Non
         return False
 
 
+_SALE_EVENT_WINDOW_DAYS = 3
+
+
+def _same_day_sell_consensus(ticker: str, result: dict, now=None) -> dict | None:
+    """Record only (limitations audit 2026-12-06 11:23 #2): the ticker's
+    earlier analyst verdicts since ET midnight before this TRIM/EXIT route,
+    from the same bounded db.get_same_day_verdicts read the OPEN/ADD record
+    uses (current verdict excluded by signal_id): n_earlier; n_sell_grade
+    (stored final_pass_to_risk True on a TRIM/EXIT), sell_grade_share;
+    n_sell_grade_c5 (those at conviction 5+); n_model_sell (the model's own
+    TRIM/EXIT with its own pass_to_risk); median_conviction; n_distinct_stories.
+    Lets a readout tell a sale the day's verdicts backed from one outlier
+    draw. Same switch and limits as _same_day_consensus_record. None with
+    the record off. Nothing reads it to decide. Never raises."""
+    try:
+        import config
+        if not getattr(config, "SAME_DAY_CONSENSUS_RECORD_ENABLED", False):
+            return None
+        timeout_ms = int(config.SAME_DAY_CONSENSUS_READ_TIMEOUT_MS)
+        limit = int(config.SAME_DAY_CONSENSUS_LIMIT)
+    except Exception:
+        return None
+    from datetime import datetime, time as dtime, timezone
+    from zoneinfo import ZoneInfo
+    rec = {"read": None, "n_earlier": None, "n_sell_grade": None, "sell_grade_share": None,
+           "n_sell_grade_c5": None, "n_model_sell": None, "median_conviction": None,
+           "n_distinct_stories": None, "limit_hit": None,
+           "basis": "same ET day, before this route; sell-grade = stored final_pass_to_risk "
+                    "on a TRIM/EXIT verdict"}
+    try:
+        import statistics
+        import db
+        now = now or datetime.now(timezone.utc)
+        et = ZoneInfo("America/New_York")
+        start = datetime.combine(now.astimezone(et).date(), dtime(0), et)
+        prov = result.get("provenance")
+        sid = prov.get("signal_id") if isinstance(prov, dict) else None
+        sid = sid if isinstance(sid, int) and not isinstance(sid, bool) else None
+        try:
+            rows = db.get_same_day_verdicts(ticker, start, now, limit=limit, timeout_ms=timeout_ms)
+        except Exception as e:
+            canceled = type(e).__name__ == "QueryCanceled" or "statement timeout" in str(e)
+            rec["read"] = "skipped_budget" if canceled else f"error: {type(e).__name__}"
+            return rec
+        raw = [r for r in rows or [] if isinstance(r, dict)]
+        day = [r for r in raw if sid is None or r.get("signal_id") != sid]
+        sells = [r for r in day if r.get("signal") in ("TRIM", "EXIT")
+                 and r.get("final_pass_to_risk") is True]
+        def conv(r):
+            c = r.get("conviction")
+            return c if isinstance(c, (int, float)) and not isinstance(c, bool) else None
+        convs = [conv(r) for r in day if conv(r) is not None]
+        keys = [r["story_key"] for r in day if r.get("story_key")]
+        rec.update(read="ok", n_earlier=len(day), n_sell_grade=len(sells),
+                   sell_grade_share=round(len(sells) / len(day), 4) if day else None,
+                   n_sell_grade_c5=sum(1 for r in sells if (conv(r) or 0) >= 5),
+                   n_model_sell=sum(1 for r in day if r.get("model_action") in ("TRIM", "EXIT")
+                                    and r.get("model_pass_to_risk") is True),
+                   median_conviction=statistics.median(convs) if convs else None,
+                   n_distinct_stories=len(set(keys)) if keys else None,
+                   limit_hit=len(raw) >= limit)
+    except Exception as e:
+        rec["read"] = f"error: {type(e).__name__}"
+    return rec
+
+
+def _model_sale_context(result: dict, now=None) -> None:
+    """Record only (limitations audit 2026-12-06 01:23 #1 and #4): one
+    model_sale_context activity row for a TRIM/EXIT about to be routed, with
+    the nearest calendar event (macro, sector or the ticker's own) within
+    _SALE_EVENT_WINDOW_DAYS days (event_ahead), whether the verdict's
+    conviction is 5+ (thesis_may_hold: the prompt's "sell now even though the
+    thesis may still hold" bar), and whether the mechanical profit target was
+    already taken (mech_target_taken). Lets a readout tell event-risk sales
+    apart and see what follows them (R-ERS). Changes nothing. Never raises."""
+    try:
+        action = str(result.get("action") or "").upper()
+        if action not in ("TRIM", "EXIT") or not result.get("pass_to_risk"):
+            return
+        from datetime import date, datetime, timezone
+        import db
+        ticker = result.get("ticker") or ""
+        today = (now or datetime.now(timezone.utc)).date()
+        event, status = None, "ok"
+        try:
+            from catalyst_service.client import upcoming_events
+            evs = upcoming_events(ticker=ticker, days_ahead=_SALE_EVENT_WINDOW_DAYS) or []
+            def _d(e):
+                v = e.get("event_date")
+                return v if isinstance(v, date) else date.fromisoformat(str(v)[:10])
+            evs = sorted((e for e in evs if 0 <= (_d(e) - today).days <= _SALE_EVENT_WINDOW_DAYS), key=_d)
+            if evs:
+                e = evs[0]
+                event = {"scope": e.get("scope"), "event_type": e.get("event_type"),
+                         "event_date": _d(e).isoformat(), "days_ahead": (_d(e) - today).days}
+        except Exception as e:
+            status = f"calendar_error:{type(e).__name__}"
+        try:
+            ctx = db.get_position_context(ticker) or {}
+            mech = bool(ctx["profit_target_taken"]) if "profit_target_taken" in ctx else None
+        except Exception:
+            mech = None
+        conv = result.get("conviction")
+        db.log_activity_queued("model_sale_context", ticker,
+                               f"{action} verdict to route; event ahead: {event['event_type'] if event else 'none'}",
+                               extra={"action": action, "conviction": conv,
+                                      "thesis_may_hold": isinstance(conv, (int, float)) and conv >= 5,
+                                      "event_ahead": event, "window_days": _SALE_EVENT_WINDOW_DAYS,
+                                      "calendar_status": status, "mech_target_taken": mech,
+                                      "path": result.get("path") or (result.get("provenance") or {}).get("path"),
+                                      "same_day_consensus": _same_day_sell_consensus(ticker, result, now)})
+    except Exception as e:
+        log.debug(f"model_sale_context not recorded: {e}")
+
+
 def _route_guarded(result: dict, regime: dict, client) -> None:
     """_route_to_approval for a verdict already written. A raise here used to
     reach the Celery task, whose retry re-ran the analysis: a second verdict
     and a second route. Now ERROR plus a ROUTE_ERROR row, and the caller
     goes on."""
+    _model_sale_context(result)     # record only
     try:
         _route_to_approval(result, regime, client)
     except Exception as e:
@@ -963,8 +1082,17 @@ def _analyze_held_position(ticker: str, client, positions: dict, regime: dict,
         "ticker": ticker, "source": "portfolio_review", "type": "scheduled review",
         "title": f"Periodic position review — {ticker}", "text": "",
     }
-    price = positions.get(ticker, {}).get("current_price") or _get_price(ticker, client)
+    # Record only (audit 2026-12-05 23:23 #4): where the held brief's price
+    # came from, as the event path records it; the price is unchanged.
+    price_info: dict = {}
+    price = positions.get(ticker, {}).get("current_price")
+    if price:
+        price_info = {"source": "portfolio_cache", "as_of": None, "is_stale": None,
+                      "as_of_utc": None, "quote_price_source": None}
+    else:
+        price = _get_price(ticker, client, info=price_info)
     brief = assemble_brief(event, positions, client, current_price=price)
+    brief_built_at = datetime.now(timezone.utc).isoformat()
 
     wl_entry = get_watchlist_entry(ticker) or {}
     if "role" not in wl_entry:
@@ -986,9 +1114,17 @@ def _analyze_held_position(ticker: str, client, positions: dict, regime: dict,
 
     from agents.analyst import trigger_record
     path = path or ("earnings_review" if event.get("type") == "earnings review" else "scheduled_review")
+    trigger = trigger_record(path, event)
+    try:
+        trigger["brief_built_at"] = brief_built_at
+        trigger["brief_price"] = price
+        trigger.update(_brief_price_record(price_info, brief_built_at))
+        trigger.update(_brief_price_stale_record(trigger, brief_built_at))
+    except Exception as e:
+        log.debug(f"[{ticker}] held brief price record unavailable: {e}")
     try:
         return analyze(candidate, situation_brief=brief, regime_packet=regime,
-                       trigger=trigger_record(path, event))
+                       trigger=trigger)
     except Exception as exc:
         log.error(f"[{ticker}] analyze() raised: {exc}", exc_info=True)
         return {
@@ -1236,6 +1372,8 @@ def review_plan_level(ticker: str, kind: str, level, price: float | None) -> dic
 
     client = IBKRClient()
     positions = _get_positions(client, strict=True)
+    if positions is None:
+        _positions_unavailable_alert("plan-level review", ticker)
     if not positions or ticker not in positions:
         log.info(f"[{ticker}] Plan-level review skipped: not held (or positions unavailable)")
         return None
@@ -1285,6 +1423,7 @@ def review_red_flag(ticker: str, cls: str, title: str, day: str | None = None) -
         # Not "not held": free today's key so the next red-flag item retries.
         log.warning(f"[{ticker}] Red-flag review not run: broker positions unreadable")
         red_flag.release(ticker, cls, day=day)
+        _positions_unavailable_alert("red-flag review", ticker)
         return None
     if ticker not in positions:
         log.info(f"[{ticker}] Red-flag review skipped: not held")
@@ -1308,9 +1447,10 @@ def review_red_flag(ticker: str, cls: str, title: str, day: str | None = None) -
         log.warning(f"[{ticker}] Red-flag review gave no usable verdict; "
                     f"retry allowed in {red_flag._BACKOFF_S // 60} min")
         red_flag.backoff(ticker, cls, day=day)
-        result = result or {}
-    if result:
-        _capture_latest_thesis(ticker, result)
+        # Nothing to route or record as a trim/exit rule row (limitations
+        # audit 2026-12-05 21:23 #3).
+        return result or None
+    _capture_latest_thesis(ticker, result)
     # Trim/exit rule, as in review_held_position (a red-flag review is the
     # rule's general context).
     from agents import trim_exit
@@ -1335,7 +1475,8 @@ def log_review_skipped(symbol: str, reasoning: str, decision: dict) -> None:
         log.warning(f"REVIEW_SKIPPED log failed: {e}")
 
 
-def review_all_held_positions(max_per_run: int = 10, priority_tickers: list[str] | None = None) -> list[dict]:
+def review_all_held_positions(max_per_run: int = 10, priority_tickers: list[str] | None = None,
+                              report: dict | None = None) -> list[dict]:
     """
     Batch driver (tasks.review_positions) — capped per run since each review
     is a full 72B call that competes with new-candidate analysis on the same
@@ -1353,6 +1494,10 @@ def review_all_held_positions(max_per_run: int = 10, priority_tickers: list[str]
     timestamp updated like any other reviewed position -- this only
     changes ORDER, not whether a position is eligible or how many run per
     cycle.
+
+    report (optional dict): set report["skipped"] = "positions_unavailable"
+    when the run is skipped for an unreadable positions read, so
+    tasks.review_positions can tell that from an empty book.
     """
     import json
     from datetime import datetime, timezone
@@ -1369,6 +1514,9 @@ def review_all_held_positions(max_per_run: int = 10, priority_tickers: list[str]
                            {"task": "review_all_held_positions",
                             "reason": "positions_unavailable",
                             "priority_tickers": list(priority_tickers or [])})
+        _positions_unavailable_alert("held position review", "portfolio")
+        if report is not None:
+            report["skipped"] = "positions_unavailable"
         return []
     regime = get_cached_regime()
 
@@ -6295,6 +6443,34 @@ def _report_auto_execution_not_done(feed_emit, send, ticker: str, action: str,
         )
     except Exception:
         pass
+
+
+def _positions_unavailable_alert(what: str, ticker: str) -> None:
+    """One alert per throttle window (tasks._reconcile_alert_due, key
+    analysis_positions_unavailable) when an analysis is dropped because the
+    strict broker positions read failed: event analyses, held reviews,
+    plan-level and red-flag reviews (audits 2026-12-06 05:23 #1a, 07:23 #1b).
+    A send that fails re-arms the key for _HELD_ALERT_RETRY_S instead of
+    spending the whole window (07:23 nit). Never raises."""
+    key = "analysis_positions_unavailable"
+    try:
+        from tasks import _reconcile_alert_due
+        if not _reconcile_alert_due(key):
+            return
+        import alerts as alert_module
+        sent = alert_module._send(
+            f"⚠️ ANALYSIS DROPPED — broker positions unavailable\n"
+            f"A {what} for <b>{str(ticker).upper()}</b> was skipped. While IBKR is unreachable, "
+            f"event analyses and held, plan-level and red-flag reviews are skipped and logged, "
+            f"not retried. Next note in a few hours if it continues.")
+        if not sent:
+            try:
+                from tasks import _reconcile_alert_retry_soon
+                _reconcile_alert_retry_soon(key)
+            except Exception as e:
+                log.warning(f"[{ticker}] positions-unavailable alert retry stamp failed: {e}")
+    except Exception as e:
+        log.warning(f"[{ticker}] positions-unavailable alert failed: {e}")
 
 
 def _get_positions(client, strict: bool = False) -> dict | None:

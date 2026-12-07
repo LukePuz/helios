@@ -381,6 +381,22 @@ GAP_CONFIRMATION_RETRY_MINUTES = 5
 # gives up rather than deferring forever.
 STALE_PRICE_MAX_RETRIES = 4
 STALE_PRICE_RETRY_MINUTES = 3
+# Yahoo 1-minute quote fallback for a BUY whose IBKR quote is stale or
+# missing (execution._stale_quote_fallback, quote_fallback.live_fallback_check).
+# IBKR's intraday bars arrive ~09:44, after the STALE_PRICE_* window above
+# gives up, so deferred-to-open buys never execute. When on, and the market
+# is open, one bounded Yahoo read is tried before the stale-price branch; its
+# price is used only when the bar started in regular hours, is at most
+# STALE_QUOTE_FALLBACK_MAX_AGE_MIN old (measured from the bar's start, so the
+# price can be up to N+1 min old) and price_at_sizing is known. Otherwise the
+# stale-price branch runs unchanged. A used price then goes through the
+# normal 8% drift abort and opening-gap section; when IBKR's gap check has
+# no bars for today, the gap rule run on Yahoo bars stands in (pending
+# waits on the gap re-check chain, failed aborts as a fade).
+# OWNER'S DECISION (G61 option a): on, with N = 2 min (Luke via
+# claude-jarvis@pc, bus #567, 2026-12-06; N delegated to Jarvis, who chose 2).
+STALE_QUOTE_FALLBACK_ENABLED = True
+STALE_QUOTE_FALLBACK_MAX_AGE_MIN = 2
 # Stale-sizing drift shadow (execution.py:_stale_sizing_drift_shadow): a BUY
 # whose sizing price came from a stale or daily-bar-fallback quote, or an
 # unknown source (risk_json.arrival, price_source_buy), and that passed the
@@ -1059,10 +1075,22 @@ NEWS_OPTION_PAGE_FILTER_ENABLED = False
 # logs the 429'd tickers. True: after the loop, wait NEWS_429_RETRY_WAIT_S
 # and fetch each 429'd ticker's Google feed once more, NEWS_429_RETRY_GAP_S
 # apart; the items join the poll like any other (same seen, age, entity and
-# cap checks), so this only restores items the feed already serves. False
-# (shipped): the line says "would retry" and nothing else changes. Not read
-# from .env.
-NEWS_429_RETRY_ENABLED = False
+# cap checks), so this only restores items the feed already serves. False:
+# the line says "would retry" and nothing else changes. Not read from .env.
+# On from the deploy after 2026-12-06 (audit 2026-12-06 09:23 #3): the
+# retry fetches are booked under google_news_retry since deploy-2026-12-05,
+# so feed stats don't double-count; held ANET/NVDA were 429'd in 7 polls
+# on 12-04.
+NEWS_429_RETRY_ENABLED = True
+# Per-ticker news dispatch (tasks.poll_news, ingestion.news.poll_once
+# on_ticker; limitations audit 2026-12-06 09:23 #2a): when on, each ticker's
+# new items are dispatched to the screener as soon as that ticker's feeds
+# are read, instead of after the whole watchlist loop (388-447 s on 12-04).
+# Items from the 429 retry pass are dispatched after the loop as before.
+# Same items, same order within a ticker; only the dispatch time moves, and
+# the dispatch work then sits inside the loop, so later tickers are fetched
+# later. Off until a week of news_dispatch_timing rows sizes it.
+NEWS_PER_TICKER_DISPATCH_ENABLED = False
 NEWS_429_RETRY_WAIT_S = 5.0
 NEWS_429_RETRY_GAP_S = 1.0
 
@@ -1123,6 +1151,14 @@ AUTO_EXECUTE_PROTECTIVE_SELLS = True
 # condition. Re-alert the same issue at most once per this many hours;
 # genuinely new issues or resolved-this-cycle actions always alert.
 RECONCILE_ALERT_THROTTLE_HOURS = 4
+
+# A scheduled held review skipped because the broker positions read failed
+# re-queues itself every HELD_REVIEW_CATCH_UP_MINUTES until it runs or the
+# next try would land after HELD_REVIEW_CATCH_UP_LAST_ET (same session only;
+# a live late review, not a backfill). Limitations audit 2026-12-06 07:23 #1a.
+HELD_REVIEW_CATCH_UP_ENABLED = True
+HELD_REVIEW_CATCH_UP_MINUTES = 30
+HELD_REVIEW_CATCH_UP_LAST_ET = "15:30"
 
 # Record-only stop-fill listener (stop_fill_listener.py): a separate process
 # with its own IB connection (STOP_FILL_LISTENER_CLIENT_ID) that watches the

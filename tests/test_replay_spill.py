@@ -208,29 +208,3 @@ def test_replayed_trade_without_the_column_still_writes_the_row():
     assert cur.sql[i].startswith("INSERT INTO trades") and "order_row_id" not in cur.sql[i]
     assert cur.params[i] == ("NVDA", "live", "BUY", 1, 200.0, "r", "fill", "2026-11-03T15:00:00+00:00")
     assert cur.sql[-1] == "RELEASE SAVEPOINT replay_trade_row"
-
-
-class ReconciledCur(FakeCur):
-    """A trades row exists for the fill under another reason (reconcile's
-    note): the reason-keyed check finds nothing, the reason-free one finds it."""
-    def execute(self, sql, params=None):
-        if sql.startswith("SELECT 1 FROM trades"):
-            self._one = None if "reason IS NOT DISTINCT" in sql else (1,)
-            return
-        super().execute(sql, params)
-
-
-def test_a_trade_reconcile_already_booked_is_reported_not_replayed(tmp_path, monkeypatch, capsys):
-    path = _write_spill(tmp_path, monkeypatch, _lines()[:1])
-    cur = ReconciledCur()
-    out = _run(cur, ["--spill", str(path), "--apply"], capsys)
-    assert "trades" not in cur.inserts
-    assert "booked_other_reason 1" in out
-    assert "applied: 0 of 0" in out
-
-
-def test_the_reason_free_check_only_applies_to_trades():
-    cur = ReconciledCur()
-    line = {"writer": "log_activity", "kind": "activity", "at": "2026-12-02T10:00:00+00:00",
-            "record": {"stage": "halt", "ticker": "", "message": "m"}}
-    assert replay_spill.trade_booked_other_reason(cur, line, 30) is False

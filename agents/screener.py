@@ -592,6 +592,25 @@ def _title_names_ticker(ticker: str, title: str) -> bool | None:
         return None
 
 
+_RF_TICKER_TAG = re.compile(r"\((?:[A-Za-z]+:\s*)?\$?[A-Z][A-Z.]{0,5}\)[,;]?$")
+
+
+def _rf_closes_aside(words) -> bool:
+    """Does the word just before a red-flag phrase close an aside ("X,
+    backed by Y, delays 10-Q")? words: the last one or two words before the
+    phrase (a list), or one word. A ticker tag like "(NVDA)", "(NASDAQ:NVDA)"
+    or "(NASDAQ: NVDA)" does not. Never raises."""
+    try:
+        if isinstance(words, str):
+            words = [words]
+        last = words[-1]
+        return (last.endswith((",", ";", ")"))
+                and not _RF_TICKER_TAG.search(" ".join(words[-2:]))
+                and not _RF_TICKER_TAG.match(last))
+    except Exception:
+        return False
+
+
 def _red_flag_others_named(ticker: str, title: str) -> list | None:
     """Other watchlist tickers a red-flag title names when the red flag
     can't be pinned on ticker (limitations audit 2026-12-05 19:23 #1:
@@ -618,7 +637,7 @@ def _red_flag_others_named(ticker: str, title: str) -> list | None:
             return []
         start = red_flag.match_start(title)
         words = title[:start].split() if start else []
-        if words and words[-1].endswith((",", ";", ")")):
+        if words and _rf_closes_aside(words[-2:]):
             # "CoreWeave, backed by Nvidia, delays 10-Q": the name nearest the
             # phrase closes an aside, so it is not the subject; skip both
             # (re-review of d81008f7, M1).
@@ -632,6 +651,86 @@ def _red_flag_others_named(ticker: str, title: str) -> list | None:
             if held_hit or other_hit:
                 return others
         return others
+    except Exception:
+        return None
+
+
+# Red-flag attribution beyond the watchlist (limitations audit 2026-12-05
+# 21:23 #1): "Nvidia supplier Super Micro delays 10-K" names no other
+# watchlist company, yet the filing is Super Micro's. High-precision rules
+# only (review of d8516afd): a skip removes a genuine review, so open-ended
+# capitalized-word or preposition rules are not used.
+_RF_HYPHEN_OWNER = re.compile(r"(?i)-(?:backed|owned|funded|controlled)\b")
+_RF_COUNTERPARTIES = re.compile(
+    r"(?i)\b(?:Super\s*Micro|Supermicro|SMCI|OpenAI|Anthropic|xAI|TSMC|Taiwan\s+Semiconductor|"
+    r"Dell|Foxconn|Hon\s+Hai|Wistron|Inventec|Samsung|SK\s+Hynix|Hewlett\s+Packard|HPE|"
+    r"Lenovo|Quanta\s+Computer|Pegatron|Wiwynn)\b")
+_RF_AT_NAME = re.compile(r"^[^\w;,]*(?:[^\s;,]+\s+){0,3}?(?i:at)\s+([A-Z][^\s;,]*(?:\s+[^\s;,]+){0,2})")
+
+
+def _red_flag_unattributed(ticker: str, title: str) -> str | None:
+    """Why a red-flag title can't be pinned on ticker though no other
+    watchlist company is nearer before the phrase
+    (screener._red_flag_others_named), or None when it can:
+    "counterparty" (a frequent non-watchlist company, Super Micro, OpenAI,
+    TSMC ..., sits between ticker's nearest mention and the phrase, or
+    precedes the phrase when ticker is named only after it),
+    "hyphen_owner" (ticker's nearest mention is "Microsoft-backed X"),
+    "aside" (the word before the phrase closes a comma aside and a
+    counterparty precedes it: "Super Micro, an Nvidia partner, delays"),
+    "at_other" ("auditor resigns at Nvidia" for held AMD: the phrase is
+    followed within a few words by "at" and a counterparty or another
+    watchlist company), "other_subject" (the capitalized words directly
+    before the phrase name someone else, in a title that isn't title case:
+    "AMD slides as Smart Global Holdings delays 10-K"). A skip removes a review, so anything vaguer is
+    left queued; the analyst sees the title. None also when it can't be
+    read. Never raises."""
+    try:
+        from ingestion.news import mentions_company
+        from knowledge_loader import load_watchlist
+        from agents import red_flag
+        title = title or ""
+        wl = load_watchlist() or {}
+        name = lambda t: (wl.get(t) or {}).get("company", "")
+        spans = [m.span() for _, rx in red_flag._RX for m in [rx.search(title)] if m]
+        if not spans:
+            return None
+        start, end = min(spans)
+        pre = title[:start]
+        m = _RF_AT_NAME.search(title[end:end + 60])
+        if m:
+            at = m.group(1)
+            if _RF_COUNTERPARTIES.search(at) or _RF_HYPHEN_OWNER.search(at) or any(
+                    t != ticker and mentions_company(t, name(t), at) for t in wl):
+                return "at_other"
+        words = pre.split()
+        hit = next((k for k in range(1, len(words) + 1)
+                    if mentions_company(ticker, name(ticker), " ".join(words[-k:]))), None)
+        if hit is None:
+            return "counterparty" if _RF_COUNTERPARTIES.search(pre) else None
+        between = " ".join(words[len(words) - hit:])
+        if _RF_HYPHEN_OWNER.search(between):
+            return "hyphen_owner"
+        if _RF_COUNTERPARTIES.search(" ".join(words[len(words) - hit + 1:])):
+            return "counterparty"
+        if _rf_closes_aside(words[-2:]) and _RF_COUNTERPARTIES.search(pre):
+            return "aside"
+        # The capitalized name directly before the phrase is someone else:
+        # "AMD slides as Smart Global Holdings delays 10-K". Not in title-case
+        # titles, where every word is capitalized.
+        alpha = [w for w in title.split() if w[:1].isalpha()]
+        if alpha and sum(w[0].isupper() for w in alpha) < 0.6 * len(alpha):
+            run = []
+            for w in reversed(words):
+                if not w[:1].isupper() or w.endswith(":") or (run and w.endswith((",", ";"))):
+                    break
+                run.insert(0, w)
+            # A name has a word with lowercase letters ("Wolfspeed"), unlike
+            # Q3, WSJ, CFO or SEC (review of 8d612e3a, item 1).
+            named = any(re.search(r"[a-z]", w) and len(re.sub(r"\W", "", w)) >= 3 for w in run)
+            if run and named and not mentions_company(ticker, name(ticker), " ".join(run)):
+                return "other_subject"
+        return None
     except Exception:
         return None
 
@@ -1257,7 +1356,8 @@ def screen(event: dict) -> dict:
     red_flag_rec = red_flag.maybe_queue(
         ticker, title, held,
         names_ticker=_title_names_ticker(ticker, title) if _rf_match else None,
-        others_named=_red_flag_others_named(ticker, title) if _rf_match else None)
+        others_named=_red_flag_others_named(ticker, title) if _rf_match else None,
+        unattributed=_red_flag_unattributed(ticker, title) if _rf_match else None)
     _log_would_bypass_post_print(result, event, ticker, source, title, held)   # log-only
     # Log-only: would a deterministic opinion-headline check have dropped
     # what the screener passed? Changes nothing in result.

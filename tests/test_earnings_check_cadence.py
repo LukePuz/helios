@@ -159,8 +159,7 @@ def test_nothing_reads_the_estimate():
     root = pathlib.Path(ec.__file__).resolve().parent.parent
     hits = subprocess.run(["git", "-C", str(root), "grep", "-l", "est_next_print_from_cadence",
                            "--", "*.py", ":!tests"], capture_output=True, text=True).stdout.split()
-    assert sorted(hits) == ["config.py", "ingestion/earnings_calendar.py",   # the writer and its comment
-                            "scripts/held_side_readout.py"]                  # offline readout (read-only)
+    assert sorted(hits) == ["config.py", "ingestion/earnings_calendar.py"]   # the writer and its comment
 
 
 # --- last_print follows the cadence rule -------------------------------------------------

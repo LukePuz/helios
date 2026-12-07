@@ -54,6 +54,28 @@ def test_stop_is_cancelled_then_replaced_for_remaining_shares_at_breakeven():
     send.assert_not_called()
 
 
+def test_sale_writes_the_profit_target_quote_row_after_the_order():
+    order = []
+    with patch("db.get_position_stop", return_value={"stop_price": 90.0}), \
+         patch("db.log_trade"), patch("db.log_order", return_value=1), \
+         patch("db.update_order_fill"), patch("db.set_stop_broker_order_id"), \
+         patch("db.log_activity_queued",
+               side_effect=lambda *a, **k: order.append(a[0]) if a[0] == "sell_quote_at_submit"
+               else None) as q, \
+         patch("tasks.manage_cancel_stop_orders_for"), \
+         patch("ibkr.place_market_order",
+               side_effect=lambda *a: order.append("sell") or {"filled_qty": 30, "order_id": 7}), \
+         patch("ibkr.get_client", return_value=_client(70)), \
+         patch("ibkr.cached_stock_qty", return_value=70.0), \
+         patch("tasks.manage_stop_place", return_value={"order_id": 8}), \
+         patch("alerts._send"):
+        result = _rm()._partial_sell_and_resize_stop("NVDA", 100, 30, 100.0)
+    assert result == {"filled_qty": 30, "order_id": 7, "new_stop": 100.0}
+    assert order == ["sell", "sell_quote_at_submit"]
+    (row,) = [c.args for c in q.call_args_list if c.args[0] == "sell_quote_at_submit"]
+    assert row[4]["path"] == "profit_target" and row[4]["filled"] is True
+
+
 def test_failed_sale_restores_the_original_stop_for_the_full_position():
     with patch("db.get_position_stop", return_value={"stop_price": 90.0}), \
          patch("tasks._resting_sell_stops", return_value=[]), \

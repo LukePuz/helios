@@ -235,6 +235,9 @@ def _note_feed(feed: str, ticker: str, raw: int = 0, returned: int = 0, error=No
 # The fetches stay sequential; nothing reads these but the INFO line.
 _FEED_TIMES: dict[str, dict] = {}
 _POLL_TIMES: dict = {}
+# When each ticker's fetches finished this poll (UTC ISO), for the
+# dispatch-latency record in tasks.poll_news (audit 2026-12-06 09:23 #2c).
+_FETCHED_AT: dict[str, str] = {}
 _feed_clock = time.monotonic
 
 
@@ -533,10 +536,16 @@ def _retry_rate_limited(companies: dict, batch_keys: set, all_items: list) -> No
         _RETRY_PASS = False
 
 
-def poll_once() -> list[dict]:
+def poll_once(on_ticker=None) -> list[dict]:
     """
     Fetches new news items for every watchlist ticker from both free sources.
     Deduped persistently across restarts via db.seen_items.
+
+    on_ticker(ticker, items): called right after each ticker's feeds are
+    read, with that ticker's new (batch-deduped) items, when there are any.
+    A raise there is logged and the poll goes on. Every item is still in the
+    returned list, including the 429 retry pass's (never given to
+    on_ticker), so the caller dispatches what on_ticker did not.
     """
     from knowledge_loader import get_all_tickers
     try:
@@ -557,6 +566,7 @@ def poll_once() -> list[dict]:
     _RATE_LIMITED.clear()
     _FEED_TIMES.clear()
     _POLL_TIMES.clear()
+    _FETCHED_AT.clear()
     loop_t0 = _feed_clock()
     for ticker in get_all_tickers():
         tick_t0 = _feed_clock()
@@ -565,6 +575,7 @@ def poll_once() -> list[dict]:
         fetched += _timed_fetch("google_news", ticker, _google_news_rss, ticker,
                                 companies.get(ticker, ""))
         time.sleep(0.3)  # be polite to Google's unofficial RSS endpoint
+        _FETCHED_AT[ticker] = datetime.now(timezone.utc).isoformat()
         try:
             tick_s = _feed_clock() - tick_t0
             if _POLL_TIMES.get("max_ticker_s") is None or tick_s > _POLL_TIMES["max_ticker_s"]:
@@ -573,12 +584,19 @@ def poll_once() -> list[dict]:
             log.debug(f"news poll timing failed: {e}")
         # Items are only marked seen after dispatch, so the same headline from
         # both feeds used to pass in one poll (TSLA analysed 3x on 10-26).
+        fresh = []
         for it in fetched:
             key = (ticker, _title_key(it["title"]))
             if key in batch_keys:
                 continue
             batch_keys.add(key)
             all_items.append(it)
+            fresh.append(it)
+        if on_ticker is not None and fresh:
+            try:
+                on_ticker(ticker, fresh)
+            except Exception as e:
+                log.warning(f"[{ticker}] per-ticker news dispatch failed: {type(e).__name__}: {e}")
     _retry_rate_limited(companies, batch_keys, all_items)
     if _ENTITY_DROPS:
         log.info(f"News entity filter dropped {sum(_ENTITY_DROPS.values())} Google News item(s) "

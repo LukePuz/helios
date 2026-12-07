@@ -409,6 +409,64 @@ def _fetch(kinds: list[str], since: date, env: str, by_conviction: bool = False)
     return rows, bars
 
 
+HELD_KINDS = ("HOLD", "TRIM", "EXIT")
+HELD_MIN_CONVICTION = 5
+
+
+def held_label(kind: str, fields) -> str | None:
+    """A held-name verdict's group ("held HOLD c5+" etc.), or None for a
+    verdict on an unheld name or under HELD_MIN_CONVICTION (audit
+    2026-12-06 09:23 #1b: sales route on the model's flag at c5+ from
+    12-07). Held = decision.held_review, or the broker read the gates used
+    (provenance.brief_exposure.held_at_gate)."""
+    f = fields if isinstance(fields, dict) else {}
+    if not (f.get("held_review") is True or f.get("held_at_gate") is True):
+        return None
+    c = conviction_of(f)
+    if c is None or c < HELD_MIN_CONVICTION:
+        return None
+    return f"held {kind} c{HELD_MIN_CONVICTION}+"
+
+
+def held_groups(rows, bars) -> dict[str, list[dict]]:
+    """Forward returns of held-name HOLD/TRIM/EXIT verdicts at c5+, one per
+    name per session 0 per group (_fetch_held's rows)."""
+    keep = [r for r in rows if held_label(r[1], r[3]) is not None]
+    return collect(keep, bars, label_fn=held_label)
+
+
+def _fetch_held(since: date, env: str):
+    """HOLD/TRIM/EXIT verdict rows with the fields held_label reads, and the
+    bars, read-only."""
+    import db
+    conn = db._get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")   # this transaction only, not the pooled conn
+            cur.execute("SELECT symbol, signal, timestamp, jsonb_build_object("
+                        "'final_conviction', decision->'final_conviction', 'confidence', confidence, "
+                        "'held_review', decision->'held_review', "
+                        "'held_at_gate', provenance->'brief_exposure'->'held_at_gate') "
+                        "FROM signals WHERE signal = ANY(%s) AND timestamp >= %s "
+                        "AND trading_env = %s AND decision ? 'final_action'",
+                        (list(HELD_KINDS), datetime.combine(since, time(0), tzinfo=NY), env))
+            rows = cur.fetchall()
+            tickers = sorted({r[0] for r in rows} | {BENCHMARK})
+            cur.execute("SELECT ticker, date, close FROM price_history "
+                        "WHERE ticker = ANY(%s) AND date >= %s",
+                        (tickers, since - timedelta(days=7)))
+            bars: dict[str, list] = {}
+            for t, d, c in cur.fetchall():
+                bars.setdefault(t, []).append((d, c))
+    finally:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        db._put_conn(conn)
+    return rows, bars
+
+
 def _bar_qa():
     """scripts/_bar_qa.py (the non-finite bar flag) as a module."""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_bar_qa.py")

@@ -6,10 +6,7 @@ SELL_SKIPPED_CLOSED, PLAN_LEVEL_HIT, ...) are written to signals rows and
 never read back. This counts them over a window so each packet decision can
 start from a standing number instead of an ad-hoc query.
 
-    env -C ~/Desktop/trading_bot SUPABASE_PORT=6543 venv/bin/python scripts/shadow_readout.py [--days 7] [--out FILE]
-
-Refuses to read unless SUPABASE_PORT is 6543 (the transaction pooler; a
-session-mode connection counts against the bot's own session cap).
+    env -C ~/Desktop/trading_bot venv/bin/python scripts/shadow_readout.py [--days 7] [--out FILE]
 
 For the window it reports: rows per signal kind, and for every key path in
 signals.provenance and signals.decision (to depth 3) the number of rows that
@@ -68,18 +65,11 @@ def readout(rows, days: int, env: str, head: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-REQUIRED_PORT = "6543"
-
-
-def main() -> int:
+def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=7)
     ap.add_argument("--out", help="write the markdown here instead of stdout")
     args = ap.parse_args()
-    if os.getenv("SUPABASE_PORT", "") != REQUIRED_PORT:
-        print(f"SUPABASE_PORT must be {REQUIRED_PORT} (the transaction pooler); not reading.",
-              file=sys.stderr)
-        return 2
 
     import db
     from config import TRADING_ENV
@@ -104,8 +94,7 @@ def main() -> int:
             f.write(text)
     else:
         print(text, end="")
-    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

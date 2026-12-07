@@ -1,11 +1,12 @@
 """Startup reconciliation waits for the orders worker (audit 00:53 A0053-3)."""
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import main
 
 
 def test_reconcile_runs_once_the_orders_worker_answers():
     with patch("main._orders_worker_ready", return_value=True), \
+         patch("main._broker_port_open", return_value=True), \
          patch("main._reconcile_positions") as pos, \
          patch("main._reconcile_open_orders") as orders:
         main._startup_reconcile()
@@ -155,3 +156,40 @@ def test_overrun_reconcile_failure_is_sent_as_a_critical_alert():
     assert alert_policy.classify(ok) == (alert_policy.LOW, "startup_info")
     old_failure = "ℹ️ <b>Startup reconciliation</b> failed after 412s: broker hung."
     assert alert_policy.classify(old_failure)[0] == alert_policy.CRITICAL
+
+
+def test_reconcile_skipped_with_alert_when_broker_port_closed():
+    with patch("main._orders_worker_ready", return_value=True), \
+         patch("main._broker_port_open", return_value=False), \
+         patch("main._reconcile_positions") as pos, \
+         patch("main._reconcile_open_orders") as orders, \
+         patch("db.set_state") as state, \
+         patch("alerts._send") as send:
+        main._startup_reconcile()
+    pos.assert_not_called()
+    orders.assert_not_called()
+    assert state.call_args.args[0] == "startup_reconcile_skipped_at"
+    (text,) = [c.args[0] for c in send.call_args_list]
+    assert "IBKR unreachable" in text and "restart helios-local" in text
+
+
+def test_broker_port_probe_is_closed_on_error():
+    with patch("socket.create_connection", side_effect=OSError("refused")) as conn, \
+         patch("main.time.sleep") as nap:
+        assert main._broker_port_open() is False
+    assert conn.call_count == 3 and nap.call_count == 2
+    with patch("socket.create_connection", side_effect=[OSError("restarting"), MagicMock()]), \
+         patch("main.time.sleep"):
+        assert main._broker_port_open() is True
+    with patch("socket.create_connection") as conn:
+        assert main._broker_port_open() is True
+    conn.assert_called_once()
+
+
+def test_a_pass_that_reaches_the_broker_marks_any_skip_done():
+    with patch("main._orders_worker_ready", return_value=True), \
+         patch("main._broker_port_open", return_value=True), \
+         patch("main._reconcile_positions"), patch("main._reconcile_open_orders"), \
+         patch("db.set_state") as state:
+        main._startup_reconcile()
+    assert state.call_args_list[0].args[0] == "startup_reconcile_rerun_at"

@@ -4069,6 +4069,11 @@ class RiskManager:
                     )
             return None
 
+        try:   # record only, after the order (never raises)
+            import execution
+            execution._record_mech_sell_quote(ticker, "profit_target", order_result)
+        except Exception:
+            pass
         if float(order_result.get("filled_qty") or 0) <= 0:
             # Not restored automatically: a late fill plus a full-size stop
             # could short. Not marked taken, so the target can fire again.

@@ -173,6 +173,58 @@ def _plan_forward(since: date, env: str, head: str) -> str:
                     datetime.now(timezone.utc))
 
 
+def _held_verdicts(since: date, env: str, head: str) -> str:
+    """Forward returns of held-name HOLD vs TRIM vs EXIT verdicts at c5+
+    (audit 2026-12-06 09:23 #1b). Record only."""
+    fr = _load("forward_readout")
+    rows, bars = fr._fetch_held(since, env)
+    return fr.readout(fr.held_groups(rows, bars), since, env, head)
+
+
+def _post_exit(since: date, env: str, head: str) -> str:
+    """Closed positions since `since` and what each name did after the
+    exit (scripts/post_exit_readout.py). Record only (audit 2026-12-06
+    09:23 #1a: model-flag sales route from 12-07)."""
+    pe = _load("post_exit_readout")
+    eps, raw = pe._fetch(env, since)
+    records, _wbars, flags = pe.assemble(eps, raw)
+    return pe.render(records, flags, env, since, head, datetime.now(timezone.utc))
+
+
+def _sale_review(since: date, env: str, head: str) -> str:
+    """Sale approvals and guard-skipped sales since `since`, each beside the
+    verdict before and after it (scripts/model_flag_sale_review.py). Record
+    only (audit 2026-12-06 09:23 #1a)."""
+    sr = _load("model_flag_sale_review")
+    until = datetime.now(timezone.utc).astimezone(NY).date() + timedelta(days=1)
+    start = datetime.combine(since, datetime.min.time(), tzinfo=NY)
+    end = datetime.combine(until, datetime.min.time(), tzinfo=NY)
+    approvals, guards, raw = sr._fetch(start, end, env)
+    recs = sr.build_records(approvals, guards, sr.build_verdicts(raw))
+    return sr.render(recs, sr.summarise(recs), since, until, env)
+
+
+def _deferred_entries(since: date, env: str, head: str) -> str:
+    """OPEN/ADD approvals by session (in session or outside) and outcome,
+    cumulative from the script's own default start, so the in-session vs
+    deferred tally stays comparable week to week (scripts/
+    deferred_entry_readout.py). Record only (audit 2026-12-06 11:23 #1)."""
+    de = _load("deferred_entry_readout")
+    first = date.fromisoformat(de.DEFAULT_SINCE)
+    recs = de.build_records(*de._fetch(first, env))
+    return de.render(recs, de.summarise(recs), first, env)
+
+
+def _universe(since: date, env: str, head: str) -> str:
+    """Each watchlist name's screens, relevant screens, verdicts and routed
+    approvals over the last 8 weeks, and candidate-scan recurrence
+    (scripts/universe_attention_readout.py). Record only; universe changes
+    are the owner's (audit 2026-12-06 09:23 #4)."""
+    ua = _load("universe_attention_readout")
+    weeks = ua.DEFAULT_WEEKS
+    return ua.render(ua.build(ua.read_watchlist(ROOT), *ua._fetch(weeks, env)), weeks, env)
+
+
 SECTIONS = (
     ("gate", "Forward returns by entry gate", _gate),
     ("conviction", "Forward returns by conviction", _conviction),
@@ -185,6 +237,12 @@ SECTIONS = (
     ("compile_plan", "Compiled plan vs placed stop", _compile_plan),
     ("verdict_flips", "Analyst verdict flips", _verdict_flips),
     ("plan_forward", "Plan forward readout", _plan_forward),
+    ("held_verdicts", "Forward returns of held-name HOLD, TRIM and EXIT verdicts (c5+)",
+     _held_verdicts),
+    ("post_exit", "After the exit: closed positions", _post_exit),
+    ("sale_review", "Sales and guard-skipped sales beside their verdicts", _sale_review),
+    ("deferred_entries", "Buy approvals by session and outcome", _deferred_entries),
+    ("universe", "Attention per watchlist name and candidate recurrence", _universe),
 )
 
 

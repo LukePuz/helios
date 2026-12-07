@@ -886,6 +886,15 @@ app.conf.beat_schedule = {
         "schedule": crontab(minute="*/4", hour="5-18", day_of_week="mon-fri"),
         "options":  {"queue": "ops", "expires": 180},
     },
+    # Yahoo fallback warm-up (config STALE_QUOTE_FALLBACK_ENABLED; the task
+    # is a no-op when off): one bounded yfinance read before the open so an
+    # ops fork has its cookie and crumb before 09:30 (audit 2026-12-06 15:23
+    # #4). Two runs, since each warms only the fork that takes it.
+    "warm-yahoo-fallback": {
+        "task":     "tasks.warm_yahoo_fallback",
+        "schedule": crontab(hour=9, minute="20,27", day_of_week="mon-fri"),
+        "options":  {"queue": "ops", "expires": 60},
+    },
     # ChromaDB collection integrity — hourly. The 2026-07-17 write-lock fix
     # (vector_store._write_lock) stopped concurrent-write races from
     # corrupting a collection, but a process that crashes/gets killed
@@ -922,6 +931,14 @@ app.conf.beat_schedule = {
         "options":  {"expires": 72 * 3600},
     },
     # News (yfinance + Google News RSS) — every 15 minutes
+    # A startup reconcile skipped because the broker port was closed runs
+    # once the gateway is back, if that is before 09:25 ET the same day
+    # (audit 2026-12-06 03:23 #4 follow-up; tasks.rerun_startup_reconcile).
+    "rerun-startup-reconcile": {
+        "task":     "tasks.rerun_startup_reconcile",
+        "schedule": crontab(minute="*/5", hour="5-9", day_of_week="mon-fri"),
+        "options":  {"queue": "ops", "expires": 240},
+    },
     # IPO watch (Luke, 2026-10-28): is a pending company listed yet?
     "ipo-watch": {
         "task":     "tasks.check_ipo_watch",
@@ -1278,6 +1295,23 @@ def _log_task_lost(name: str, reason: str, request) -> None:
         log.debug(f"task_lost record failed for {name}: {e}")
 
 
+def _red_flag_revoked(request) -> None:
+    """A red-flag review that expired in the held queue or was revoked never
+    reached crew.review_red_flag, so its dedupe key would block that class
+    for the rest of the session: shorten it to the review backoff instead,
+    so a later red-flag item can retry (limitations audit 2026-12-05 21:23
+    #2). Never raises."""
+    try:
+        args = list(getattr(request, "args", None) or [])
+        if len(args) >= 2:
+            from agents import red_flag
+            red_flag.backoff(args[0], args[1], day=args[3] if len(args) > 3 else None)
+            log.warning(f"[{args[0]}] red-flag review ({args[1]}) lost before it ran; "
+                        f"retry allowed in {red_flag._BACKOFF_S // 60} min")
+    except Exception:
+        pass
+
+
 @task_revoked.connect
 def _on_event_task_revoked(sender=None, request=None, terminated=None, signum=None,
                            expired=None, **_):
@@ -1285,6 +1319,8 @@ def _on_event_task_revoked(sender=None, request=None, terminated=None, signum=No
     gets an EVENT_LOST row; any other task a task_lost row."""
     name = getattr(sender, "name", None) or getattr(request, "task_name", None)
     if name not in _EVENT_TASKS:
+        if name == "tasks.review_red_flag_hit":
+            _red_flag_revoked(request)
         if name:
             _log_task_lost(name, "expired" if expired else "revoked", request)
         return
@@ -1972,9 +2008,11 @@ def retry_deferred_entry(self, approval_id: int, gap_retry_attempt: int = 1, pri
     than deferring indefinitely. recheck_attempt counts the re-size retries
     (an unreadable re-size check) against DEFERRED_RECHECK_MAX_ATTEMPTS.
 
-    Approvals older than DEFERRED_ENTRY_MAX_AGE_HOURS are expired and sent
+    Approvals older than DEFERRED_ENTRY_MAX_AGE_HOURS at the first retry
+    after a deferral (every attempt counter at 1) are expired and sent
     back through a fresh 72B analysis instead (2026-10-27), or only expired
-    when config.STALE_ENTRY_EXPIRE_ONLY is on. Younger ones do
+    when config.STALE_ENTRY_EXPIRE_ONLY is on; a later run of a gap,
+    stale-price or re-size chain is not aged out. Younger ones do
     NOT re-run the analysis — they reuse execute_approved's own price-drift, gap-confirmation, and price-
     freshness guards as the safety check against firing a now-stale
     decision. If the market is somehow still closed when this fires
@@ -2014,14 +2052,25 @@ def retry_deferred_entry(self, approval_id: int, gap_retry_attempt: int = 1, pri
 
     ticker = approval.get("ticker", "?")
     _note_deferred_retry_ran(approval_id)
-    if gap_retry_attempt == 1 and price_retry_attempt == 1 and recheck_attempt == 1:
+    # The first retry after a deferral: every counter at 1. The gap, stale-
+    # price and re-size chains each schedule their next run with their own
+    # counter + 1 (a gap re-check passes only gap_retry_attempt, so the
+    # others restart at 1), so a later run of a chain never matches; a
+    # market-closed re-deferral schedules all three at 1 again, a new first
+    # run.
+    first_run = gap_retry_attempt == 1 and price_retry_attempt == 1 and recheck_attempt == 1
+    if first_run:
         _pending_entry_news(approval)   # record only; first retry after each deferral
 
     # Stale decisions get re-analysed instead of executed (2026-10-27,
     # limitations audit finding 13). A Friday-evening approval used to fill at
     # Monday's open on 60-hour-old reasoning, guarded only by price drift.
+    # Age is judged once, on the first run (limitations audit 2026-12-06
+    # 15:23 #5), as _deferral_path predicts at the deferral: a gap or stale
+    # chain already running is bounded by its own retry cap and is not cut
+    # mid-way by the hours it spends.
     age_h = _approval_age_hours(approval)
-    if age_h is not None and age_h > DEFERRED_ENTRY_MAX_AGE_HOURS:
+    if first_run and age_h is not None and age_h > DEFERRED_ENTRY_MAX_AGE_HOURS:
         # Conditional: of several duplicate deliveries only the one that
         # moves the row FAILED -> EXPIRED queues the re-analysis.
         from config import STALE_ENTRY_EXPIRE_ONLY
@@ -2078,9 +2127,10 @@ def retry_deferred_entry(self, approval_id: int, gap_retry_attempt: int = 1, pri
     if shares_now == _RESIZE_UNREADABLE:
         # The concentration check failed closed (0 room) because positions
         # couldn't be read: not a real 0, so the approval stays FAILED and is
-        # retried, not expired. Not executed either. The age cap above bounds
-        # the retries, and so does recheck_attempt: an approval whose age
-        # can't be read, or that ran out of attempts, is expired instead.
+        # retried, not expired. Not executed either. recheck_attempt bounds
+        # the retries (the age cap above runs on the first run only): an
+        # approval whose age can't be read, or that ran out of attempts, is
+        # expired instead.
         why = ("its age can't be read" if age_h is None
                else f"{recheck_attempt} re-size attempts" if recheck_attempt >= DEFERRED_RECHECK_MAX_ATTEMPTS
                else None)
@@ -2207,6 +2257,28 @@ def retry_held_sell(self, approval_id: int):
         log.warning(f"retry_held_sell: [{ticker}] #{approval_id} position read failed ({e})")
         skip("position read failed")
         return
+    if held <= 0:
+        # The portfolio cache can stay empty after a reconnect (the reason a
+        # sale is held as "position unreadable"): confirm with the pushed
+        # position read before calling it not held (review of 2232d91f).
+        from execution import _pushed_shares_held
+        pushed = _pushed_shares_held(ticker)
+        try:
+            has_record = db.get_position_stop(ticker, strict=True) is not None
+        except Exception:
+            has_record = True        # record unknown: check the broker afresh
+        if pushed is not None and pushed <= 0 and has_record:
+            # Both reads 0 while a stop record exists: one fresh reqPositions,
+            # as execute_approved does before failing (review of 557595f7).
+            try:
+                pushed = float(ibkr.get_fresh_stock_positions(timeout=5).get(ticker, 0) or 0)
+            except Exception as e:
+                log.warning(f"retry_held_sell: [{ticker}] #{approval_id} fresh position read failed ({e})")
+                pushed = None
+        if pushed is None:
+            skip("position read failed")
+            return
+        held = max(0.0, pushed)
     if held <= 0:
         held_reason = db.claim_failed_sell_for_retry(approval_id)
         if held_reason:
@@ -7560,8 +7632,187 @@ def _log_exit_routes() -> None:
         log.warning(f"exit_routes log failed: {e}")
 
 
+def _queue_review_catch_up(catch_up_of: str | None, attempt: int, now=None) -> bool:
+    """After a held review skipped for an unreadable positions read: queue
+    tasks.review_positions again in HELD_REVIEW_CATCH_UP_MINUTES when that
+    lands in today's regular session at or before HELD_REVIEW_CATCH_UP_LAST_ET
+    (limitations audit 2026-12-06 07:23 #1a). catch_up_of is the skipped
+    slot's start (UTC ISO), carried through the chain. A live late review the
+    same session, not a backfill: nothing runs after that cut-off or on
+    another day. True when queued. Never raises."""
+    try:
+        import config
+        from datetime import datetime, timedelta, timezone
+        from zoneinfo import ZoneInfo
+        from market_calendar import is_regular_session
+        if not getattr(config, "HELD_REVIEW_CATCH_UP_ENABLED", False):
+            return False
+        now = now or datetime.now(timezone.utc)
+        mins = float(config.HELD_REVIEW_CATCH_UP_MINUTES)
+        eta_et = (now + timedelta(minutes=mins)).astimezone(ZoneInfo("America/New_York"))
+        hh, mm = (int(x) for x in str(config.HELD_REVIEW_CATCH_UP_LAST_ET).split(":"))
+        now_et = now.astimezone(ZoneInfo("America/New_York"))
+        if (eta_et.date() != now_et.date() or (eta_et.hour, eta_et.minute) > (hh, mm)
+                or is_regular_session(eta_et) is not True):
+            log.warning("review_positions: positions unavailable; no catch-up left today, "
+                        "next review at the next scheduled slot")
+            return False
+        # The beat entry's queue (the held LLM lane, serialised with the other
+        # held reviews), and an expiry so a backlog can't run it later.
+        review_positions.apply_async(
+            kwargs={"catch_up_of": catch_up_of or now.isoformat(), "attempt": attempt + 1},
+            countdown=int(mins * 60), queue=LLM_QUEUE_HELD, expires=int(mins * 60) + 1800)
+        log.warning(f"review_positions: positions unavailable; catch-up {attempt + 1} "
+                    f"queued for {eta_et:%H:%M} ET")
+        return True
+    except Exception as e:
+        log.warning(f"review_positions: catch-up not queued: {e}")
+        return False
+
+
+def _review_catch_up_expired(now=None) -> bool:
+    """True when a catch-up run of tasks.review_positions starts outside
+    today's regular session or after HELD_REVIEW_CATCH_UP_LAST_ET (a late
+    pickup), so it does nothing. Errors count as expired. Never raises."""
+    try:
+        import config
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+        from market_calendar import is_regular_session
+        now_et = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo("America/New_York"))
+        hh, mm = (int(x) for x in str(config.HELD_REVIEW_CATCH_UP_LAST_ET).split(":"))
+        return (now_et.hour, now_et.minute) > (hh, mm) or is_regular_session(now_et) is not True
+    except Exception:
+        return True
+
+
+def _log_review_catch_up_ran(catch_up_of: str | None, attempt: int) -> None:
+    """Record only: one activity row (stage review_catch_up) when a catch-up
+    run of tasks.review_positions got a positions read, with the skipped
+    slot's start and the delay in minutes. Never raises."""
+    try:
+        import db
+        from datetime import datetime, timezone
+        delay = None
+        try:
+            delay = round((datetime.now(timezone.utc)
+                           - datetime.fromisoformat(str(catch_up_of))).total_seconds() / 60, 1)
+        except Exception:
+            pass
+        db.log_activity_queued("review_catch_up", "PORTFOLIO",
+                               f"held review ran as catch-up {attempt}"
+                               + (f", {delay:g} min after the skipped slot" if delay is not None
+                                  else ""),
+                               "neutral", {"catch_up_of": catch_up_of, "attempt": attempt,
+                                           "delay_min": delay})
+    except Exception as e:
+        log.warning(f"review catch-up record failed: {e}")
+
+
+_RERUN_RECONCILE_LAST_ET = (9, 25)
+
+
+def _startup_reconcile_rerun_due(now=None) -> str | None:
+    """The skipped startup reconcile's stamp (startup_reconcile_skipped_at,
+    UTC ISO) when tasks.rerun_startup_reconcile should run it now: it is
+    set, not yet re-run (startup_reconcile_rerun_at older than it), dated
+    today in ET, and now is before _RERUN_RECONCILE_LAST_ET. Pre-open
+    nothing of Helios' is working at the broker (off-hours entries are
+    deferred, sales skipped), as at boot; at or after 09:25 a stale market
+    BUY may already be live and fills race the cancel, so it is left to the
+    next restart, with one alert. Never raises; None when not due."""
+    try:
+        import db
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+        et = ZoneInfo("America/New_York")
+        skipped = db.get_state("startup_reconcile_skipped_at")
+        if not skipped:
+            return None
+        done = db.get_state("startup_reconcile_rerun_at")
+        if done and str(done) >= str(skipped):
+            return None
+        now = now or datetime.now(timezone.utc)
+        now_et = now.astimezone(et)
+        sk_et = datetime.fromisoformat(str(skipped)).astimezone(et)
+        if sk_et.date() != now_et.date():
+            return None
+        if (now_et.hour, now_et.minute) >= _RERUN_RECONCILE_LAST_ET:
+            db.set_state("startup_reconcile_rerun_at", now.isoformat())
+            try:
+                import alerts
+                alerts._send("⚠️ <b>Startup reconciliation still not run</b>\n"
+                             "The broker was not back before 09:25, so stale market BUYs and "
+                             "unstopped positions were not checked today. Restart helios-local "
+                             "after the close (or before tomorrow's open) to run it.")
+            except Exception:
+                pass
+            return None
+        return str(skipped)
+    except Exception as e:
+        log.warning(f"startup reconcile re-run check failed: {e}")
+        return None
+
+
+@app.task(name="tasks.rerun_startup_reconcile", ignore_result=True)
+def rerun_startup_reconcile():
+    """Runs main._startup_reconcile once when the startup pass was skipped
+    for a closed broker port and the port is open again before 09:25 ET
+    (_startup_reconcile_rerun_due). Claims the run first (state
+    startup_reconcile_rerun_at), so overlapping beats run it once. If the
+    port is closed the run is not claimed and the next beat tries again."""
+    import db
+    from datetime import datetime, timezone
+    skipped = _startup_reconcile_rerun_due()
+    if not skipped:
+        return
+    import main
+    if not main._broker_port_open():
+        return
+    # The API must answer, not only the port: just after a 2FA login the
+    # gateway can accept TCP before its session reads work (audit
+    # 2026-12-06 09:23). Left unclaimed for the next beat otherwise.
+    # The reconcile adopts from the ib.portfolio() cache, which can read
+    # empty or short after a reconnect (ibkr.get_fresh_stock_positions): wait
+    # until the cache holds every symbol a fresh reqPositions read returns
+    # (audit 2026-12-06 11:23 nit).
+    try:
+        import ibkr
+        fresh = ibkr.get_fresh_stock_positions(timeout=5)
+        cached = {p.symbol for p in ibkr.get_client().get_all_positions()}
+        ibkr.get_open_orders()
+    except Exception as e:
+        log.warning(f"Startup reconciliation re-run: broker port open but reads failed "
+                    f"({type(e).__name__}); next beat retries")
+        return
+    missing = sorted(set(fresh) - cached)
+    if missing:
+        log.warning(f"Startup reconciliation re-run: portfolio cache not yet synced with the "
+                    f"broker's positions (missing {', '.join(missing)}); next beat retries")
+        return
+    # Atomic claim, so two overlapping beats can't both run it.
+    try:
+        import stop_lock
+        if not stop_lock._redis().set(f"helios:rerun_startup_reconcile:{skipped}", "1",
+                                      nx=True, ex=6 * 3600):
+            return
+    except Exception as e:
+        log.warning(f"Startup reconciliation re-run: claim unavailable ({e}); not run")
+        return
+    db.set_state("startup_reconcile_rerun_at", datetime.now(timezone.utc).isoformat())
+    log.warning(f"Startup reconciliation skipped at {skipped}; broker back, running it now")
+    try:
+        main._startup_reconcile()
+        import alerts
+        alerts._send("🔧 <b>Startup reconciliation run</b>\nThe broker is back before the open; "
+                     "the stale-BUY check and unstopped-position adoption that were skipped at "
+                     "startup have run now.")
+    except Exception as e:
+        log.error(f"Startup reconciliation re-run failed: {e}")
+
+
 @app.task(name="tasks.review_positions", bind=True, max_retries=2)
-def review_positions(self):
+def review_positions(self, catch_up_of: str | None = None, attempt: int = 0):
     """Scheduled reassessment of already-held positions for TRIM/EXIT/HOLD
     — see agents/crew.py's review_all_held_positions docstring for why this
     exists (nothing else ever asked this question on a schedule).
@@ -7573,6 +7824,9 @@ def review_positions(self):
     waiting weeks behind other holdings in the normal rotation. Flagging
     failure doesn't block the review itself running -- falls through to
     the unprioritized rotation, same as if nothing were stale."""
+    if catch_up_of and _review_catch_up_expired():
+        log.warning(f"review_positions: catch-up {attempt} picked up too late; not run")
+        return
     try:
         from agents.crew import review_all_held_positions
         stale_tickers: list[str] = []
@@ -7584,7 +7838,12 @@ def review_positions(self):
             log.warning(f"review_positions: stale-position flagging failed, "
                         f"proceeding without priority: {e}")
         _log_exit_routes()
-        review_all_held_positions(max_per_run=10, priority_tickers=stale_tickers)
+        report: dict = {}
+        review_all_held_positions(max_per_run=10, priority_tickers=stale_tickers, report=report)
+        if report.get("skipped") == "positions_unavailable":
+            _queue_review_catch_up(catch_up_of, attempt)
+        elif catch_up_of:
+            _log_review_catch_up_ran(catch_up_of, attempt)
     except Exception as e:
         log.error(f"review_positions failed: {e}")
         if self.request.retries >= self.max_retries:
@@ -7620,6 +7879,22 @@ def _monitor_price_fields(r: dict) -> dict:
             "pct_vs_stop": round((cur / stop - 1) * 100, 2) if cur is not None and stop else None}
 
 
+def _monitor_print_window() -> dict | None:
+    """Record only (limitations audit 2026-12-06 07:23 #2): today's timed
+    macro print (FOMC, CPI, jobs; tighten_sizing calendar events) and the
+    minutes since it, from agents.crew._macro_print_window, for the
+    monitor_action rows. None when none is dated today. Never raises."""
+    try:
+        from catalyst_service.client import upcoming_events
+        from agents.crew import _macro_print_window
+        rows = [{"date": e.get("event_date"), "event_type": e.get("event_type")}
+                for e in upcoming_events(None, days_ahead=0, include_sector=False)
+                if (e.get("action_flags") or {}).get("tighten_sizing")]
+        return _macro_print_window(rows)
+    except Exception as e:
+        return {"error": type(e).__name__}
+
+
 def _record_monitor_actions(task: str, results) -> None:
     """One activity row (stage monitor_action) per action a price monitor
     returned, with how far into the session it ran: the monitors run every
@@ -7647,12 +7922,15 @@ def _record_monitor_actions(task: str, results) -> None:
     def _write():
         try:
             import db
+            # On this thread: the calendar read must not delay the monitor.
+            print_window = _monitor_print_window()
             for ticker, action, px in rows:
                 db.log_activity_direct(
                     "monitor_action", ticker,
                     f"{task}: {action or 'triggered'} at {mins} min after the open", "neutral",
                     {"task": task, "action": action, "minutes_since_open": mins,
-                     "market_session": session, **px, "env": db.TRADING_ENV})
+                     "market_session": session, **px, "macro_print_window": print_window,
+                     "env": db.TRADING_ENV})
         except Exception as e:
             log.warning(f"monitor action record failed ({task}): {e}")
     try:
@@ -8026,6 +8304,11 @@ def _execute_backstop_sell(ticker: str, alert: dict, _is_retry: bool = False) ->
                 return False
         stop_lock.assert_held(ticker)  # professor M69
         result = ibkr.place_market_order(ticker, "SELL", owned)
+        try:   # record only, after the order (never raises)
+            from execution import _record_mech_sell_quote
+            _record_mech_sell_quote(ticker, "backstop", result)
+        except Exception:
+            pass
         filled = float(result.get("filled_qty") or 0)
         if filled <= 0:
             log.error(f"[{ticker}] Backstop sell submitted but no fill confirmed "
@@ -8977,6 +9260,47 @@ def poll_analyst_ratings(self):
         raise self.retry(exc=e, countdown=300)
 
 
+def _log_news_dispatch_timing(items, fetched_at: dict, dispatched_at: dict | None = None) -> None:
+    """Record only (audit 2026-12-06 09:23 #2c): one activity row (stage
+    news_dispatch_timing) per news poll with items, saying how long each
+    ticker's items waited between its own fetch and their dispatch. Without
+    dispatched_at that is the batch dispatch (poll_once returns only after
+    the whole watchlist loop); with it (config
+    NEWS_PER_TICKER_DISPATCH_ENABLED), each ticker's own dispatch time
+    (ISO), a ticker absent from it being dispatched with the batch. Per
+    ticker with items: n, fetched_at, wait_s, per_ticker. Counts and seconds
+    only. Never raises."""
+    try:
+        import db
+        from datetime import datetime, timezone
+        if not items:
+            return
+        now = datetime.now(timezone.utc)
+        per: dict = {}
+        for it in items:
+            t = str((it or {}).get("ticker") or "")
+            per.setdefault(t, {"n": 0, "fetched_at": (fetched_at or {}).get(t), "wait_s": None,
+                               "per_ticker": bool(dispatched_at and t in dispatched_at)})
+            per[t]["n"] += 1
+        for t, rec in per.items():
+            try:
+                sent = (datetime.fromisoformat(dispatched_at[t]) if rec["per_ticker"] else now)
+                rec["wait_s"] = round((sent - datetime.fromisoformat(rec["fetched_at"]))
+                                      .total_seconds(), 1)
+            except Exception:
+                pass
+        waits = [r["wait_s"] for r in per.values() if r["wait_s"] is not None]
+        mx = max(waits) if waits else None
+        db.log_activity_queued(
+            "news_dispatch_timing", "",
+            f"news: {len(items)} item(s) from {len(per)} ticker(s) dispatched"
+            + (f", longest wait after fetch {mx:g}s" if mx is not None else ""),
+            "neutral", {"dispatched_at": now.isoformat(), "n_items": len(items),
+                        "max_wait_s": mx, "tickers": per})
+    except Exception as e:
+        log.warning(f"news dispatch timing record failed: {e}")
+
+
 @app.task(name="tasks.poll_news", bind=True, max_retries=3)
 def poll_news(self):
     """Polls free news sources (yfinance + Google News RSS) for the watchlist."""
@@ -8986,16 +9310,12 @@ def poll_news(self):
         from knowledge_loader import load_watchlist
         import db
 
-        items = poll_once()
-        log.info(f"News: {len(items)} new item(s)")
-        from ingestion import news as _news
-        _log_ingest_coverage("news", {
-            "cap_hits": {k: sorted(v) for k, v in _news._CAP_HITS.items()},
-            "aged_out_n": sum(_news._AGED_OUT.values()),
-            "aged_out": dict(sorted(_news._AGED_OUT.items()))},
-            change_key=frozenset(_news._AGED_OUT), always=bool(_news._CAP_HITS))
+        import config
+        from datetime import datetime, timezone
         watchlist = load_watchlist()
-        for item in items:
+        sent_ids, dispatched_at = set(), {}
+
+        def _send(item):
             # Logged for the public research site's News section regardless
             # of the screener's trade-relevance verdict below -- a reader
             # wants every headline Yahoo/Google published, not just the
@@ -9016,6 +9336,28 @@ def poll_news(self):
             except Exception as e:
                 log.debug(f"log_news_item failed: {e}")
             _dispatch_event(item)
+            sent_ids.add(id(item))
+
+        def _on_ticker(ticker, fresh):
+            for item in fresh:
+                _send(item)
+            dispatched_at[ticker] = datetime.now(timezone.utc).isoformat()
+
+        per_ticker = bool(getattr(config, "NEWS_PER_TICKER_DISPATCH_ENABLED", False))
+        items = poll_once(on_ticker=_on_ticker) if per_ticker else poll_once()
+        log.info(f"News: {len(items)} new item(s)"
+                 + (f", {len(sent_ids)} dispatched per ticker" if per_ticker else ""))
+        from ingestion import news as _news
+        _log_ingest_coverage("news", {
+            "cap_hits": {k: sorted(v) for k, v in _news._CAP_HITS.items()},
+            "aged_out_n": sum(_news._AGED_OUT.values()),
+            "aged_out": dict(sorted(_news._AGED_OUT.items()))},
+            change_key=frozenset(_news._AGED_OUT), always=bool(_news._CAP_HITS))
+        for item in items:
+            if id(item) not in sent_ids:
+                _send(item)
+        _log_news_dispatch_timing(items, _news._FETCHED_AT,
+                                  dispatched_at if per_ticker else None)
         _heartbeat_ok("news", len(items))
     except Exception as e:
         log.error(f"poll_news failed: {e}")
@@ -14061,6 +14403,39 @@ def ollama_keep_warm():
     return out
 
 
+# How long the pre-open Yahoo warm-up waits on its read (execution's own
+# Yahoo read waits 8 s too). A read still running after that finishes on its
+# own thread and still leaves the crumb behind.
+_WARM_YAHOO_TIMEOUT_S = 8.0
+
+
+@app.task(name="tasks.warm_yahoo_fallback", ignore_result=True, soft_time_limit=30, time_limit=45)
+def warm_yahoo_fallback():
+    """Ops, weekdays 09:20 and 09:27 ET (beat warm-yahoo-fallback), only
+    with config STALE_QUOTE_FALLBACK_ENABLED on: one bounded Yahoo read of
+    SPY (quote_fallback.warm_fetch) so the stale-quote fallback's first live
+    read at the open doesn't also pay for yfinance's cookie and crumb fetch.
+    yfinance keeps those per process, and beat can't target a given fork of
+    the prefork ops worker: each run warms whichever fork takes it, so two
+    runs raise the odds that more than one is warm. Off the order path;
+    logs one line and returns what happened. Never raises."""
+    try:
+        import config
+        if not getattr(config, "STALE_QUOTE_FALLBACK_ENABLED", False):
+            log.debug("yahoo fallback warm-up: off")
+            return "off"
+        import time
+        import quote_fallback
+        t0 = time.monotonic()
+        out = quote_fallback.warm_fetch("SPY", _WARM_YAHOO_TIMEOUT_S)
+        log.info(f"yahoo fallback warm-up: {out} in {time.monotonic() - t0:.1f} s "
+                 f"(pid {os.getpid()})")
+        return out
+    except Exception as e:
+        log.warning(f"yahoo fallback warm-up failed: {type(e).__name__}")
+        return f"error:{type(e).__name__}"
+
+
 _VECTOR_STORE_CHECK_SCRIPT = """
 import sys
 import vector_store as vs
@@ -14544,6 +14919,36 @@ def prune_seen_items(self):
         raise self.retry(exc=e, countdown=300)
 
 
+def _weekly_readout_note(now=None) -> str:
+    """One line for the self-review's Telegram text (audit 2026-12-06 09:23
+    #1c): where this week's weekly_readouts file is and which sections
+    failed, read from the file's header. Not given to the model or stored in
+    vector memory. "" when there is no file for today. Never raises."""
+    try:
+        import os
+        import re
+        import weekly_readouts as wr
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+        now = now or datetime.now(timezone.utc)
+        name = f"weekly-{now.astimezone(ZoneInfo('America/New_York')):%Y-%m-%d}.md"
+        path = os.path.join(wr.OUT_DIR, name)
+        if not os.path.exists(path):
+            return ""
+        with open(path) as f:
+            head = f.read(4000)
+        m = re.search(r"Section status: (.*?)\.\n", head, re.S)
+        parts = [p.strip() for p in (m.group(1).split(",") if m else []) if p.strip()]
+        failed = [p.split(" ", 1)[0] for p in parts if " failed" in p]
+        rel = os.path.relpath(path, wr.ROOT)
+        status = (f"{len(parts) - len(failed)} of {len(parts)} sections ok"
+                  + (f", failed: {', '.join(failed)}" if failed else "")) if parts else "status unread"
+        return f"\n\n📊 Weekly readouts: {rel} ({status})"
+    except Exception as e:
+        log.warning(f"weekly readout note failed: {e}")
+        return ""
+
+
 @app.task(name="tasks.weekly_self_review", bind=True, max_retries=1)
 def weekly_self_review(self):
     """
@@ -14640,7 +15045,7 @@ def weekly_self_review(self):
         if not summary:
             summary = context[:1500]
 
-        alerts._send(f"🗓️ <b>Weekly Self-Review</b>\n\n{summary}")
+        alerts._send(f"🗓️ <b>Weekly Self-Review</b>\n\n{summary}{_weekly_readout_note()}")
 
         try:
             import vector_store

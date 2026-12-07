@@ -16,7 +16,8 @@ def _claim_wins():
 
 
 def test_ibkr_unreachable_reason():
-    with patch("ibkr.get_ib", side_effect=ConnectionError("down")), patch("alerts._send"):
+    with patch("ibkr.get_ib", side_effect=ConnectionError("down")), patch("alerts._send"), \
+         patch("market_data.is_market_hours", return_value=True):
         assert execution.execute_approved({"ticker": "AMD", "action": "OPEN", "id": 1}) is False
     assert execution.last_outcome_reason() == "failed: IBKR unreachable"
 
@@ -135,7 +136,8 @@ def test_unscheduled_market_open_retry_still_alerts_as_failure():
 
 
 def test_real_failure_still_sends_auto_execution_failed():
-    with patch("ibkr.get_ib", side_effect=ConnectionError("down")), patch("alerts._send"):
+    with patch("ibkr.get_ib", side_effect=ConnectionError("down")), patch("alerts._send"), \
+         patch("market_data.is_market_hours", return_value=True):
         assert execution.execute_approved({"ticker": "ANET", "action": "OPEN", "id": 167}) is False
     status, reason = execution.approval_outcome(False)
     assert status == "FAILED" and reason == "failed: IBKR unreachable"

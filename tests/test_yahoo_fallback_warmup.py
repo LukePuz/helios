@@ -65,3 +65,24 @@ def test_beat_entry_runs_twice_before_the_open_on_ops_with_a_short_expiry():
     assert entry["options"]["queue"] == "ops"
     assert 0 < entry["options"]["expires"] <= 180   # a late copy never runs past ~09:30
     assert "tasks.warm_yahoo_fallback" in tasks.app.tasks
+
+
+def test_each_run_writes_one_yahoo_warm_row():
+    with patch("config.STALE_QUOTE_FALLBACK_ENABLED", True), \
+         patch("quote_fallback._fetch_bars_bounded", return_value=(None, None, "timeout")), \
+         patch("db.log_activity_queued") as q:
+        assert tasks.warm_yahoo_fallback.run() == "timeout"
+    (stage, ticker, _msg, _sent, x), = [c.args for c in q.call_args_list]
+    assert stage == "yahoo_warm" and ticker == "SPY" and x["result"] == "timeout"
+    assert isinstance(x["pid"], int) and x["secs"] >= 0
+
+
+def test_off_writes_no_row_and_a_row_failure_never_raises():
+    with patch("config.STALE_QUOTE_FALLBACK_ENABLED", False), \
+         patch("db.log_activity_queued") as q:
+        tasks.warm_yahoo_fallback.run()
+    q.assert_not_called()
+    with patch("config.STALE_QUOTE_FALLBACK_ENABLED", True), \
+         patch("quote_fallback._fetch_bars_bounded", return_value=("b", "d", None)), \
+         patch("db.log_activity_queued", side_effect=RuntimeError("queue")):
+        assert tasks.warm_yahoo_fallback.run() == "ok"

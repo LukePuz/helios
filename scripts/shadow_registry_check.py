@@ -544,6 +544,13 @@ STAGES = (
     {"stage": "earnings_calendar_check", "card": "earnings calendar: checked per ticker, and the result",
      "switch": "EARNINGS_CHECK_RECORD_ENABLED", "expect_rows": "always",
      "sources": (_stage("earnings_calendar_check"),)},
+    # One row per event sent to the held screen queue (tasks._record_screen_lane),
+    # written only while SCREEN_HELD_PRIORITY_ENABLED is on. No trigger: a
+    # held-ticker dispatch leaves no other row to key on, and a day with no
+    # held-name news has no rows.
+    {"stage": "screen_lane", "card": "held-name screening priority: the lane each event took",
+     "switch": "SCREEN_HELD_PRIORITY_ENABLED", "expect_rows": "conditional",
+     "sources": (_stage("screen_lane"),)},
 )
 
 

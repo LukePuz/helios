@@ -1091,6 +1091,23 @@ NEWS_429_RETRY_ENABLED = True
 # the dispatch work then sits inside the loop, so later tickers are fetched
 # later. Off until a week of news_dispatch_timing rows sizes it.
 NEWS_PER_TICKER_DISPATCH_ENABLED = False
+
+# Held-name screening priority (limitations audit 2026-12-06 09:23 #2b).
+# On: _dispatch_event sends an event whose ticker is held (latest portfolio
+# snapshot, as the llm_p0 routing) to tasks.SCREEN_QUEUE_HELD, which the
+# screen worker drains before the plain screen queue (queue_order_strategy
+# "sorted": "held_screen" sorts before "screen"). Same screen task, same 2 h
+# expiry; only the order changes. Under a backlog that also changes which
+# items reach the expiry first (held items less often, others more often).
+# Off: every event goes to the screen queue as before. The screen worker
+# consumes both queues from the deploy that added held_screen; turn this on
+# only in a later load, after the worker's start banner lists both queues
+# (a worker still on "-Q screen" would leave held events unconsumed, already
+# marked seen). The held set is cached per process for 60 s
+# (tasks._screen_queue_for). Each held-lane event writes one record-only
+# activity row, stage screen_lane (tasks._record_screen_lane); any other
+# event took the plain screen queue.
+SCREEN_HELD_PRIORITY_ENABLED = False
 NEWS_429_RETRY_WAIT_S = 5.0
 NEWS_429_RETRY_GAP_S = 1.0
 
@@ -1593,6 +1610,16 @@ PLAN_AMENDMENT_RECORD_ENABLED = True
 # on either path, and nothing reads these. Off: the llm_call keys are absent
 # and the entry_ref_age keys None. Not read from .env.
 LATENCY_RECORD_ENABLED = True
+
+# Plan at fill (record only; audit 2026-12-06-1523 #3). Each OPEN/ADD market
+# BUY with a confirmed fill price gets one activity row, stage plan_at_fill,
+# queued from execute_approved's finally after the order, stop and alert:
+# entry-to-fill percent, target and invalidation distance in percent at the
+# verdict's price and at the fill, and reward/risk at each, from the
+# approval's own analyst_json (no read). Percentages and labels only. No
+# order, stop, size or gate changes; nothing reads it. Off: no row. Not read
+# from .env.
+PLAN_AT_FILL_RECORD_ENABLED = True
 
 # Risk-per-trade-of-equity by LIVE setup category (Breakout/Catalyst/
 # Continuation) -- the SETUP_GATES_ENABLED equivalent of RISK_PCT_PER_TRADE

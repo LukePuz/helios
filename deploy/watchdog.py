@@ -453,6 +453,33 @@ def _gateway_expected_up(now: datetime | None = None) -> bool:
     return et.weekday() == 6 and 17 <= et.hour < 19
 
 
+# deploy/gateway_nag.py (user timer, every 2 min) pages for a closed API
+# port on its own. While it has paged within this window, the gateway timer
+# here leaves the port alert to it, so Luke is not paged twice.
+_PAGER_FRESH_MIN = 5
+
+
+def _gateway_pager_active(now: datetime | None = None,
+                          path: Path | None = None) -> bool:
+    """True when deploy/gateway_nag.py recorded a page within
+    _PAGER_FRESH_MIN minutes (logs/gateway_nag.json last_page). False when
+    the file is missing, unreadable or stale, so the watchdog alerts as
+    before whenever the pager isn't running. Never raises."""
+    try:
+        import json
+        p = path or (_BASE_DIR / "logs" / "gateway_nag.json")
+        last = json.loads(p.read_text()).get("last_page")
+        if not last:
+            return False
+        ts = datetime.fromisoformat(last)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        age = ((now or datetime.now(timezone.utc)) - ts).total_seconds() / 60
+        return 0 <= age <= _PAGER_FRESH_MIN
+    except Exception:
+        return False
+
+
 def _check_gateway_login(now: datetime | None = None) -> list[str]:
     """Catches the exact silent failure that cost a full weekend
     (2026-10-16 Fri eve -> 2026-10-18 Sun eve): IBKR forces a re-login
@@ -910,7 +937,20 @@ def main() -> None:
     if gateway_only:
         # The gateway timer runs all week, so it also covers the chat
         # listener on weekends and nights (roadmap 04f).
-        _emit(_check_gateway_login() + _check_chat_listener(), "watchdog_gateway_alert_at")
+        gw = _check_gateway_login()
+        deferred = bool(gw) and _gateway_pager_active()
+        if deferred:
+            _say("gateway port alert left to deploy/gateway_nag.py (paged within "
+                 f"{_PAGER_FRESH_MIN} min): " + " | ".join(gw))
+            gw = []
+        problems = gw + _check_chat_listener()
+        if deferred and not problems:
+            # Not "OK": the port is still closed. Clear the throttle as a
+            # clean run would, so the watchdog's own alert goes out at once
+            # if the pager stops.
+            _clear_alert_state("watchdog_gateway_alert_at")
+            return
+        _emit(problems, "watchdog_gateway_alert_at")
         return
 
     # Full check: scoped by helios-watchdog.timer to weekday market hours,

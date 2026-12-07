@@ -176,7 +176,10 @@ REASON = {}
 
 
 @pytest.mark.parametrize("case", sorted(REJECTS))
-def test_on_a_failed_rule_takes_the_stale_branch(case):
+def test_on_a_failed_rule_takes_the_stale_branch(case, monkeypatch):
+    # No first-minute re-read, whatever the wall clock (its own tests:
+    # test_stale_quote_fallback_rth_reread.py).
+    monkeypatch.setattr(execution, "_rth_reread_wait_s", lambda now=None: 0.0)
     m = _run(_approval(), **REJECTS[case])
     m["stale"].assert_called_once()
     m["order"].assert_not_called()

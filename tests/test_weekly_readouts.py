@@ -136,6 +136,7 @@ def fixtures(monkeypatch):
                         lambda start, end, env: ([], [], []))
     monkeypatch.setattr(wr._load("deferred_entry_readout"), "_fetch", lambda since, env: ([], {}))
     monkeypatch.setattr(wr._load("universe_attention_readout"), "_fetch", lambda weeks, env: ({}, []))
+    monkeypatch.setattr(wr._load("exit_vs_plan_readout"), "_fetch", lambda since, env: [])
     monkeypatch.setattr(wr._load("forward_readout"), "_fetch_held", lambda since, env: ([], {}))
     return {"calls": calls, "fl": fl, "mp": monkeypatch}
 
@@ -205,7 +206,7 @@ def test_run_writes_one_file_prunes_and_logs_one_row(fixtures, tmp_path, monkeyp
     assert len(out["removed"]) == 3
     assert len(rows) == 1
     stage, ticker, msg, sent, extra = rows[0]
-    assert stage == "weekly_readouts" and sent == "neutral" and "16 of 16 sections ok" in msg
+    assert stage == "weekly_readouts" and sent == "neutral" and "17 of 17 sections ok" in msg
     assert extra["sections"] == out["sections"] and extra["weeks"] == 8
     assert extra["path"].endswith("weekly-2026-11-27.md")
 
@@ -255,7 +256,7 @@ def test_reads_only_and_sends_nothing():
     for name in ("forward_readout", "vol_shadow_readout", "fill_lag_readout", "plan_level_readout",
                  "entry_funnel", "shadow_outcomes", "compile_plan_readout", "verdict_flip_readout",
                  "plan_forward_readout", "post_exit_readout", "model_flag_sale_review",
-                 "deferred_entry_readout", "universe_attention_readout"):
+                 "deferred_entry_readout", "universe_attention_readout", "exit_vs_plan_readout"):
         fetch = inspect.getsource(wr._load(name)._fetch)
         assert "SET TRANSACTION READ ONLY" in fetch and "rollback()" in fetch
 
@@ -294,6 +295,7 @@ def test_empty_window_still_writes_every_section(monkeypatch):
                         lambda start, end, env: ([], [], []))
     monkeypatch.setattr(wr._load("deferred_entry_readout"), "_fetch", lambda since, env: ([], {}))
     monkeypatch.setattr(wr._load("universe_attention_readout"), "_fetch", lambda weeks, env: ({}, []))
+    monkeypatch.setattr(wr._load("exit_vs_plan_readout"), "_fetch", lambda since, env: [])
     monkeypatch.setattr(wr._load("forward_readout"), "_fetch_held", lambda since, env: ([], {}))
     text, statuses = wr.build(NOW, "live", "abc1234")
     assert statuses == {k: "ok" for k, _, _ in wr.SECTIONS}, statuses

@@ -225,6 +225,17 @@ def _universe(since: date, env: str, head: str) -> str:
     return ua.render(ua.build(ua.read_watchlist(ROOT), *ua._fetch(weeks, env)), weeks, env)
 
 
+def _exits_vs_plan(since: date, env: str, head: str) -> str:
+    """Every exit (stop, trail, target and model sales) beside the plan
+    active at the exit, cumulative from the script's own default start
+    (scripts/exit_vs_plan_readout.py). Record only (audit 2026-12-06 15:23
+    #1)."""
+    ev = _load("exit_vs_plan_readout")
+    first = date.fromisoformat(ev.DEFAULT_SINCE)
+    recs = ev.build_records(ev._fetch(first, env))
+    return ev.render(recs, ev.summarise(recs), first, env)
+
+
 SECTIONS = (
     ("gate", "Forward returns by entry gate", _gate),
     ("conviction", "Forward returns by conviction", _conviction),
@@ -243,6 +254,7 @@ SECTIONS = (
     ("sale_review", "Sales and guard-skipped sales beside their verdicts", _sale_review),
     ("deferred_entries", "Buy approvals by session and outcome", _deferred_entries),
     ("universe", "Attention per watchlist name and candidate recurrence", _universe),
+    ("exits_vs_plan", "Exits beside the plan active at the exit", _exits_vs_plan),
 )
 
 

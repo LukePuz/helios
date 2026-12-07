@@ -1,0 +1,10 @@
+[Unit]
+Description=Helios: page Luke every 2 min while the IBKR gateway login is pending (deploy/gateway_nag.py)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Desktop/trading_bot
+ExecStart=%h/Desktop/trading_bot/venv/bin/python deploy/gateway_nag.py
+StandardOutput=append:%h/Desktop/trading_bot/logs/gateway_nag.log
+StandardError=append:%h/Desktop/trading_bot/logs/gateway_nag.log
+Nice=10

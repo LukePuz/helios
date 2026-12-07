@@ -1,0 +1,10 @@
+[Unit]
+Description=Run helios-gateway-nag every 2 minutes, around the clock
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

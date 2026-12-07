@@ -2303,7 +2303,7 @@ def _entry_ref_at_submit(risk_json: dict, pq, submitted_at) -> dict:
            "sizing_bar_time": None, "sizing_at": None, "sizing_price_is_stale": None,
            "submit_price_source": None, "submit_bar_time": None,
            "submit_quote_is_stale": None, "ref_age_s": None, "submit_ref_age_s": None,
-           "sizing_to_submit_s": None}
+           "sizing_to_submit_s": None, "submit_price": None}
     try:
         from datetime import datetime
         rec["submitted_at"] = _iso_utc(submitted_at)
@@ -2315,6 +2315,9 @@ def _entry_ref_at_submit(risk_json: dict, pq, submitted_at) -> dict:
         rec["sizing_at"] = _iso_utc(arr.get("sizing_at"))
         if isinstance(pq, dict):
             rec["submit_price_source"] = pq.get("price_source")
+            # The price the BUY was sent on (plan_at_fill's pre-submit
+            # invalidation distance; entry_ref_age's row lists its own keys).
+            rec["submit_price"] = pq.get("price")
             st = pq.get("is_stale")
             rec["submit_quote_is_stale"] = bool(st) if st is not None else None
             rec["submit_bar_time"] = _iso_utc(pq.get("bar_time_utc"))
@@ -2392,6 +2395,177 @@ def _record_entry_ref_age(ticker: str, approval: dict, action: str, ref: dict | 
         return True
     except Exception as e:
         log.warning(f"[{ticker}] entry reference record failed: {e}")
+        return False
+
+
+# The relations whose verdict wrote the active plan: its stored entry, target
+# and invalidation are the verdict's own (agents/plans.plan_from_verdict).
+_PLAN_AT_FILL_STORED = ("NEW_PLAN", "REVISE")
+
+_PLAN_AT_FILL_KEYS = (
+    "entry_to_fill_pct", "target_dist_pct_at_entry", "target_dist_pct_at_fill",
+    "invalidation_dist_pct_at_entry", "invalidation_dist_pct_at_fill",
+    "rr_at_entry", "rr_at_fill")
+
+
+def _plan_at_fill_math(entry, target, invalidation, fill) -> dict:
+    """Percent distances and reward/risk for one BUY fill against a plan's
+    levels. entry_to_fill_pct is fill / entry - 1; target_dist is target /
+    price - 1 and invalidation_dist is 1 - invalidation / price (both in
+    percent of the price they are measured from: the entry, then the fill);
+    rr is target_dist / invalidation_dist, None unless invalidation_dist > 0.
+    Any input that is missing, non-positive or non-finite makes the values
+    that need it None. Pure; never raises."""
+    import math
+
+    def pos(v):
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return f if math.isfinite(f) and f > 0 else None
+
+    def fin(v, nd):
+        return round(v, nd) if v is not None and math.isfinite(v) else None
+
+    out = {k: None for k in _PLAN_AT_FILL_KEYS}
+    try:
+        entry, target, inv, fill = pos(entry), pos(target), pos(invalidation), pos(fill)
+        raw = {}
+        if entry and fill:
+            raw["entry_to_fill_pct"] = (fill / entry - 1) * 100
+        for tag, px in (("entry", entry), ("fill", fill)):
+            t = (target / px - 1) * 100 if target and px else None
+            i = (1 - inv / px) * 100 if inv and px else None
+            raw[f"target_dist_pct_at_{tag}"] = t
+            raw[f"invalidation_dist_pct_at_{tag}"] = i
+            raw[f"rr_at_{tag}"] = t / i if t is not None and i is not None and i > 0 else None
+        for k, v in raw.items():
+            out[k] = fin(v, 3 if k.startswith("rr_") else 2)
+    except Exception:
+        pass
+    return out
+
+
+def _plan_at_fill_age_min(approval: dict, now=None):
+    """Minutes from the approval's timestamp to now (the fill record), 1 dp;
+    None when the timestamp is missing or not a datetime. Never raises."""
+    try:
+        from datetime import datetime, timezone
+        ts = approval.get("timestamp")
+        if not isinstance(ts, datetime):
+            return None
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return round(((now or datetime.now(timezone.utc)) - ts).total_seconds() / 60, 1)
+    except Exception:
+        return None
+
+
+def _record_plan_at_fill(ticker: str, approval: dict, action: str, ref: dict | None,
+                         trigger: str | None = None) -> bool:
+    """Record only (config PLAN_AT_FILL_RECORD_ENABLED; audit 2026-12-06-1523
+    #3): one activity row, stage plan_at_fill, per OPEN/ADD market BUY with a
+    confirmed fill price, queued from execute_approved's finally through
+    db.log_activity_queued after every order, stop and alert step. No read:
+    the levels come from the approval's own analyst_json (the verdict's
+    valuation fields at the verdict's brief price, provenance.plan.price,
+    through agents/plans.plan_from_verdict, the same rule that writes a
+    plan). plan says what they are: "stored" when the verdict wrote the
+    active plan (NEW_PLAN / REVISE, so plan_id's row holds these levels),
+    "verdict" for any other relation (the stored plan the verdict was judged
+    against may hold other levels; plan_id names it), "none" when the
+    approval has no plan observation or no verdict price. Percentages and
+    labels only; None for any value that can't be computed. trigger is
+    execute_approved's (auto_retry = a deferred buy retried at the open) and
+    approval_age_min the approval's age at the fill: for a deferred fill
+    entry_to_fill_pct includes the move since the verdict, not only
+    slippage. Nothing is sent or changed. Never raises; returns True once
+    the row is queued."""
+    try:
+        import config
+        if not getattr(config, "PLAN_AT_FILL_RECORD_ENABLED", False):
+            return False
+        if action not in ("OPEN", "ADD") or not isinstance(ref, dict):
+            return False
+        res = ref.get("order_result") if isinstance(ref.get("order_result"), dict) else {}
+        fill = res.get("fill_price")
+        if ref.get("order_type") != "MARKET" or not fill:
+            return False   # no confirmed fill price (unfilled, or a bracket's assumed fill)
+        import db
+        aj = approval.get("analyst_json") or {}
+        if isinstance(aj, str):
+            import json
+            aj = json.loads(aj)
+        aj = aj if isinstance(aj, dict) else {}
+        prov = aj.get("provenance") if isinstance(aj.get("provenance"), dict) else {}
+        pl = prov.get("plan") if isinstance(prov.get("plan"), dict) else None
+        relation = (pl or {}).get("relation")
+        price = (pl or {}).get("price")
+        levels = {}
+        basis = "none"
+        plan_id, inval_src = (pl or {}).get("plan_id"), None
+        if pl is not None and price:
+            from datetime import date
+            from agents.plans import _dollars, plan_from_verdict
+            levels = plan_from_verdict(ticker, aj, 0, float(price), date.today())
+            # "stored" only when the verdict's own plan row exists: REVISE
+            # wrote new_plan_id, NEW_PLAN plan_id (None when the insert
+            # failed, then the levels are only the verdict's).
+            if relation == "REVISE":
+                plan_id = pl.get("new_plan_id")
+            stored = relation in _PLAN_AT_FILL_STORED and plan_id is not None
+            basis = "stored" if stored else "verdict"
+            if levels.get("invalidation_price") is not None:
+                # The stored plan read the raw expected_downside_pct; the
+                # approval's copy is coerced, so a pct fallback can differ.
+                val = aj.get("valuation") if isinstance(aj.get("valuation"), dict) else {}
+                inval_src = ("dollar" if _dollars(val.get("downside_scenario")) is not None
+                             else "pct_fallback")
+        extra = {
+            "approval_id": approval.get("id"), "action": action, "plan": basis,
+            "trigger": trigger, "approval_age_min": _plan_at_fill_age_min(approval),
+            "plan_relation": relation,
+            "plan_id": plan_id,
+            "invalidation_source": inval_src,
+            **_plan_at_fill_math(levels.get("entry_price"), levels.get("target_price"),
+                                 levels.get("invalidation_price"), fill),
+            "has_target": levels.get("target_price") is not None if basis != "none" else None,
+            "has_invalidation": (levels.get("invalidation_price") is not None
+                                 if basis != "none" else None),
+            # The quote the BUY was submitted on (market_data.get_priced_quote's
+            # price_source, or "yahoo_1m" when the stale-quote fallback was
+            # used), and the sizing price's source; the fill itself is the
+            # broker's confirmed fill price.
+            "fill_price_source": ref.get("submit_price_source"),
+            # The invalidation distance at the price the BUY was submitted on
+            # (the price a pre-submit invalidation check would have seen),
+            # percent of that price; None without both.
+            "pre_submit_invalidation_dist_pct": _plan_at_fill_math(
+                None, None, levels.get("invalidation_price"),
+                ref.get("submit_price"))["invalidation_dist_pct_at_fill"],
+            "sizing_price_source": ref.get("sizing_price_source"),
+            "sizing_price_is_stale": ref.get("sizing_price_is_stale"),
+            "partial": (float(res.get("filled_qty") or 0)
+                        < float((approval.get("risk_json") or {}).get("shares_initial") or 0) - 1e-6),
+            "basis": ("entry is the verdict's brief price; target and invalidation from the "
+                      "verdict's valuation fields (plans.plan_from_verdict); fill is the "
+                      "broker's confirmed fill price; dist pct of the entry or fill price; "
+                      "rr = target_dist / invalidation_dist (0 or negative at or above the "
+                      "target, None at or below invalidation); fill_price_source is the "
+                      "pre-submit quote's source; invalidation_source pct_fallback rows may "
+                      "differ from the stored plan"),
+        }
+        rr0, rr1 = extra["rr_at_entry"], extra["rr_at_fill"]
+        db.log_activity_queued(
+            "plan_at_fill", ticker,
+            f"{action} {ticker}: plan at fill ({basis}), R:R "
+            + (f"{rr0:g}" if rr0 is not None else "n/a") + " at entry, "
+            + (f"{rr1:g}" if rr1 is not None else "n/a") + " at fill",
+            "neutral", extra)
+        return True
+    except Exception as e:
+        log.warning(f"[{ticker}] plan at fill record failed: {e}")
         return False
 
 
@@ -3066,9 +3240,49 @@ def _stale_buy_outcome(ticker: str, approval: dict, action: str, pq: dict | None
     return _outcome("skipped: price still stale after retries")
 
 
-# The whole Yahoo read (_stale_quote_fallback) waits at most this long; a
+# Each Yahoo read (_stale_quote_fallback) waits at most this long; a
 # timeout is no fallback. It runs under the ticker's stop lock.
 _STALE_QUOTE_FALLBACK_TIMEOUT_S = 8.0
+
+# A deferred BUY retried at 09:30:00 reads Yahoo at about 09:30:10-15, when
+# Yahoo may not have published the 09:30 bar yet (the last bar is then the
+# 09:29 pre-market one, or none at all; _RTH_REREAD_REASONS). In that
+# first minute only, _stale_quote_fallback waits until about 09:30:30 ET (earlier when the first
+# read returned before 09:30:10, as the wait is capped; at least
+# _RTH_REREAD_MIN_WAIT_S, at most _RTH_REREAD_MAX_WAIT_S) and reads once
+# more, instead of taking the 3-minute stale re-check. Shadow rows: 1 of 2
+# first reads at 09:30:12 had no regular-hours bar; every read from 09:33
+# had one (limitations audit 2026-12-06 17:23 #3).
+_RTH_REREAD_TARGET_S = 30
+# The first-read rejects that mean "the 09:30 bar is not out yet": the last
+# bar is the 09:29 pre-market one (bar_not_rth), or Yahoo returned no bar at
+# all (no_price; the one first-minute miss in the shadow rows, QUBT 11-13).
+_RTH_REREAD_REASONS = ("bar_not_rth", "no_price")
+_RTH_REREAD_MIN_WAIT_S = 5
+_RTH_REREAD_MAX_WAIT_S = 20
+
+
+def _rth_reread_wait_s(now=None) -> float:
+    """Seconds to wait before the one Yahoo re-read after a first-read
+    reject in _RTH_REREAD_REASONS: 0 (no re-read) unless the New York time is a weekday 09:30:00 to
+    09:30:59; otherwise the time to 09:30:30 clamped to
+    [_RTH_REREAD_MIN_WAIT_S, _RTH_REREAD_MAX_WAIT_S]. Pure; never raises."""
+    try:
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+        et = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo("America/New_York"))
+        if et.weekday() >= 5 or et.hour != 9 or et.minute != 30:
+            return 0.0
+        secs = et.second + et.microsecond / 1e6
+        return float(min(_RTH_REREAD_MAX_WAIT_S,
+                         max(_RTH_REREAD_MIN_WAIT_S, _RTH_REREAD_TARGET_S - secs)))
+    except Exception:
+        return 0.0
+
+
+def _rth_reread_sleep(seconds: float) -> None:
+    import time
+    time.sleep(seconds)
 
 
 def _fallback_row_gap_fields(gap) -> dict:
@@ -3120,7 +3334,9 @@ def _stale_quote_fallback(ticker: str, approval: dict, side: str, pq: dict | Non
     """execute_approved's BUY, at each place it would take _stale_buy_outcome
     (a stale IBKR quote, none, or a quote check that raised): with config
     STALE_QUOTE_FALLBACK_ENABLED on and the market open, one bounded Yahoo
-    read (quote_fallback.live_fallback_check). Returns a get_priced_quote-
+    read (quote_fallback.live_fallback_check), plus one re-read when the first
+    is rejected "bar_not_rth" or "no_price" in the first minute after the open
+    (_rth_reread_wait_s). Returns a get_priced_quote-
     shaped dict built from the Yahoo bar (price_source "yahoo_1m", is_stale
     False, plus "fallback": the check's record) when every rule passed, so
     the drift check and the rest of the BUY run on that price; None
@@ -3135,9 +3351,19 @@ def _stale_quote_fallback(ticker: str, approval: dict, side: str, pq: dict | Non
         from market_data import is_market_hours
         if is_market_hours():
             import quote_fallback
+            max_age = getattr(config, "STALE_QUOTE_FALLBACK_MAX_AGE_MIN", None)
             rec = quote_fallback.live_fallback_check(
-                ticker, price_at_sizing, getattr(config, "STALE_QUOTE_FALLBACK_MAX_AGE_MIN", None),
-                timeout_s=_STALE_QUOTE_FALLBACK_TIMEOUT_S)
+                ticker, price_at_sizing, max_age, timeout_s=_STALE_QUOTE_FALLBACK_TIMEOUT_S)
+            first_reason = rec.get("reason")
+            wait = _rth_reread_wait_s() if first_reason in _RTH_REREAD_REASONS else 0.0
+            if wait > 0:
+                first_bar_at = rec.get("bar_at")
+                log.info(f"[{ticker}] Yahoo 09:30 bar not out yet; re-reading in {wait:.0f}s")
+                _rth_reread_sleep(wait)
+                rec = quote_fallback.live_fallback_check(
+                    ticker, price_at_sizing, max_age, timeout_s=_STALE_QUOTE_FALLBACK_TIMEOUT_S)
+                rec["rth_reread"] = {"wait_s": round(wait, 1), "first_reason": first_reason,
+                                     "first_bar_at": first_bar_at}
         else:
             rec = {"accepted": False, "reason": "market_closed", "source": "yahoo_1m"}
     except Exception as e:
@@ -3155,7 +3381,8 @@ def _stale_quote_fallback(ticker: str, approval: dict, side: str, pq: dict | Non
                  "would_pass_drift": rec.get("would_pass_drift"),
                  "yf_gap_status": rec.get("gap_status"), "error": rec.get("error"),
                  "ibkr_price_source": (pq or {}).get("price_source") if pq else no_quote,
-                 "ibkr_age_min": (pq or {}).get("age_minutes")}
+                 "ibkr_age_min": (pq or {}).get("age_minutes"),
+                 "rth_reread": rec.get("rth_reread")}
         extra.update(_fallback_row_gap_fields(rec.get("gap")))
         extra.update(_fallback_row_sizing_fields(approval))
         # A NaN or inf (yfinance can return a NaN bar) would make jsonb
@@ -4724,6 +4951,13 @@ def execute_approved(
                 _record_entry_ref_age(ticker, approval, action, entry_ref)
             except Exception as e:
                 log.warning(f"[{ticker}] entry reference record failed: {e}")
+            # Record only, no read: the plan's levels against the fill
+            # (config PLAN_AT_FILL_RECORD_ENABLED). A raise here must not
+            # replace the return value.
+            try:
+                _record_plan_at_fill(ticker, approval, action, entry_ref, trigger)
+            except Exception as e:
+                log.warning(f"[{ticker}] plan at fill record failed: {e}")
         if sell_quote is not None:
             try:
                 _record_sell_quote(ticker, approval, action, sell_quote["pq"],

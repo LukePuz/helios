@@ -115,6 +115,10 @@ INGESTION_QUEUE = "ingestion"
 # ever reach llm_p0/llm_p1; screening runs at its own concurrency and never
 # waits on the 72B stage.
 SCREEN_QUEUE = "screen"
+# Events on held tickers when config.SCREEN_HELD_PRIORITY_ENABLED is on
+# (_dispatch_event). The screen worker consumes "held_screen,screen"; under
+# queue_order_strategy "sorted" the held queue drains first.
+SCREEN_QUEUE_HELD = "held_screen"
 SCREEN_EVENT_EXPIRES_SECONDS = 2 * 3600
 
 # An event analyzed hours late is analyzing a stale market — discard instead.
@@ -873,9 +877,14 @@ app.conf.beat_schedule = {
     # contention it was meant to catch (found 2026-07-21). The primary
     # detection path is now agents.analyst._stub_recommendation, which
     # reacts to real production timeouts instead of adding synthetic load.
+    # Off the half-hour (limitations audit 2026-12-07 03:23 #3): it waits
+    # behind any in-flight 72B call (up to 300 s) on an ops fork, and the
+    # interval entries all fire together at :00:5x / :30:5x, so at 09:30 it
+    # held one of ops' 3 forks beside the stop and target checks (30-64 s on
+    # 11-20..12-04). Still every 30 min, every day.
     "check-ollama-gpu": {
         "task":     "tasks.check_ollama_gpu_health",
-        "schedule": 1800,
+        "schedule": crontab(minute="12,42"),
         "options":  {"expires": 1800},
     },
     # Keep the analyst model warm (config OLLAMA_KEEP_WARM_ENABLED): every
@@ -1176,6 +1185,58 @@ def _held_prices(max_age_min: float = 15) -> dict[str, float]:
     return out
 
 
+_SCREEN_HELD_CACHE_TTL_S = 60.0
+_screen_held_cache: dict = {"at": None, "held": frozenset()}
+
+
+def _screen_held_set() -> frozenset:
+    """_held_tickers() cached per process for _SCREEN_HELD_CACHE_TTL_S (the
+    snapshot it reads refreshes every 5 min), so a news burst makes one DB
+    read, not one per item. Only _screen_queue_for uses it; the llm_p0
+    routing reads _held_tickers directly."""
+    import time
+    now = time.monotonic()
+    at = _screen_held_cache["at"]
+    if at is None or now - at > _SCREEN_HELD_CACHE_TTL_S:
+        _screen_held_cache["held"] = frozenset(_held_tickers())
+        _screen_held_cache["at"] = now
+    return _screen_held_cache["held"]
+
+
+def _screen_queue_for(event: dict) -> str:
+    """SCREEN_QUEUE_HELD for an event whose ticker is held when
+    config.SCREEN_HELD_PRIORITY_ENABLED is on, else SCREEN_QUEUE. Switch
+    off: no read. Any failure: SCREEN_QUEUE. Never raises."""
+    try:
+        import config
+        if not getattr(config, "SCREEN_HELD_PRIORITY_ENABLED", False):
+            return SCREEN_QUEUE
+        ticker = str(event.get("ticker") or "").upper()
+        return SCREEN_QUEUE_HELD if ticker and ticker in _screen_held_set() else SCREEN_QUEUE
+    except Exception:
+        return SCREEN_QUEUE
+
+
+def _record_screen_lane(event: dict, seen_keys: list) -> None:
+    """Record only: one activity row, stage screen_lane, per event sent to
+    SCREEN_QUEUE_HELD (only while config.SCREEN_HELD_PRIORITY_ENABLED is
+    on), so readouts can tell held-lane events from the rest (every other
+    event took the plain screen queue). Identity: source, ticker, the seen
+    keys and the title (first 200 characters). Never raises."""
+    try:
+        import db
+        title = str(event.get("title") or "")[:200]
+        db.log_activity_queued(
+            "screen_lane", event.get("ticker") or "",
+            f"{event.get('ticker')}: screened in the held lane",
+            "neutral",
+            {"lane": SCREEN_QUEUE_HELD, "source": event.get("source"),
+             "seen_keys": [[str(s), str(k)] for s, k in seen_keys][:5],
+             "title": title})
+    except Exception as e:
+        log.warning(f"screen lane record failed: {type(e).__name__}")
+
+
 def _dispatch_event(event: dict, seen_source: str | None = None) -> None:
     """Queue an ingestion event for screening (see SCREEN_QUEUE comment
     above) — the fast, cheap first stage. Only events that pass go on to
@@ -1194,9 +1255,12 @@ def _dispatch_event(event: dict, seen_source: str | None = None) -> None:
     seen_keys = event.pop("_seen_keys", None) or []
     if seen_key:
         seen_keys = [(seen_source or event.get("source", "unknown"), seen_key)] + list(seen_keys)
+    queue = _screen_queue_for(event)
     screen_event.apply_async(
-        args=[event], queue=SCREEN_QUEUE, expires=SCREEN_EVENT_EXPIRES_SECONDS,
+        args=[event], queue=queue, expires=SCREEN_EVENT_EXPIRES_SECONDS,
     )
+    if queue == SCREEN_QUEUE_HELD:
+        _record_screen_lane(event, seen_keys)
     if seen_keys:
         try:
             import db
@@ -6671,6 +6735,27 @@ def _readiness_problems(verdict: dict, coverage: dict) -> list[str]:
     return out
 
 
+def _readiness_deferred_due(now=None) -> list[dict] | None:
+    """For the 08:45 readiness row (audit 2026-12-07 03:23 #5, record only):
+    each deferred entry (db.get_deferred_entries) with when its retry is due
+    (_deferred_retry_due_at), so the row shows what the open will retry.
+    None when the read fails. Never raises."""
+    try:
+        import db
+        out = []
+        for row in db.get_deferred_entries():
+            try:
+                due = _deferred_retry_due_at(row).isoformat()
+            except Exception:
+                due = None
+            out.append({"id": row.get("id"), "ticker": row.get("ticker"),
+                        "action": row.get("action"), "due_at": due})
+        return out
+    except Exception as e:
+        log.debug(f"pre-open readiness: deferred read failed: {type(e).__name__}")
+        return None
+
+
 @app.task(name="tasks.pre_open_readiness")
 def pre_open_readiness():
     """08:45 ET on NYSE days: the canary's code checks and stop coverage on
@@ -6681,6 +6766,7 @@ def pre_open_readiness():
     from datetime import datetime, time as dtime
     from zoneinfo import ZoneInfo
     try:
+        import config
         import db
         from market_calendar import NYSE_HOLIDAYS
         from agents.analyst import _CODE_SHA, _git_code_sha
@@ -6715,7 +6801,10 @@ def pre_open_readiness():
                                    "pre-open readiness: " + ("ok" if not problems else "; ".join(problems)),
                                    "neutral" if not problems else "alert",
                                    {"day": today.isoformat(), "problems": problems, "stop_coverage": coverage,
-                                    "canary_failed": verdict.get("failed"), "env": db.TRADING_ENV})
+                                    "canary_failed": verdict.get("failed"), "env": db.TRADING_ENV,
+                                    "deferred_due": _readiness_deferred_due(),
+                                    "fallback_enabled": bool(getattr(config, "STALE_QUOTE_FALLBACK_ENABLED",
+                                                                     False))})
         except Exception as e:
             log.warning(f"pre-open readiness row not written: {e}")
     except Exception as e:
@@ -14428,8 +14517,15 @@ def warm_yahoo_fallback():
         import quote_fallback
         t0 = time.monotonic()
         out = quote_fallback.warm_fetch("SPY", _WARM_YAHOO_TIMEOUT_S)
-        log.info(f"yahoo fallback warm-up: {out} in {time.monotonic() - t0:.1f} s "
-                 f"(pid {os.getpid()})")
+        secs = round(time.monotonic() - t0, 1)
+        log.info(f"yahoo fallback warm-up: {out} in {secs:.1f} s (pid {os.getpid()})")
+        try:
+            # Record only (audit 2026-12-07 03:23 #5): which fork warmed and how.
+            import db
+            db.log_activity_queued("yahoo_warm", "SPY", f"yahoo fallback warm-up: {out} in {secs:.1f} s",
+                                   "neutral", {"result": out, "secs": secs, "pid": os.getpid()})
+        except Exception as e:
+            log.debug(f"yahoo warm-up row not written: {type(e).__name__}")
         return out
     except Exception as e:
         log.warning(f"yahoo fallback warm-up failed: {type(e).__name__}")

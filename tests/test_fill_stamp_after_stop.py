@@ -266,8 +266,11 @@ def test_an_early_return_after_the_fill_writes_the_stamp_once_from_the_finally()
     assert [c for c in on if c[0] == STAMP] == [c for c in off if c[0] == STAMP] == \
         [(STAMP, 11, False)]
     assert "manage_stop_place" not in _names(on)
-    # from the finally: the stamp, then the entry_ref_age row
-    assert _names(on)[-2:] == [STAMP, "db.log_activity_queued"]
+    # from the finally: the stamp, then the entry_ref_age row (and the
+    # plan_at_fill row, when PLAN_AT_FILL_RECORD_ENABLED is on)
+    names = _names(on)
+    assert names[names.index(STAMP) + 1:] == \
+        ["db.log_activity_queued"] * (1 + bool(config.PLAN_AT_FILL_RECORD_ENABLED))
 
 
 def test_a_failed_stamp_write_changes_nothing_else():

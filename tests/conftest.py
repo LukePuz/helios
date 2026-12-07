@@ -418,6 +418,15 @@ def _no_latency_record(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_plan_at_fill_record(monkeypatch):
+    """An OPEN/ADD market BUY with a fill price queues a plan_at_fill row
+    (record only, PLAN_AT_FILL_RECORD_ENABLED). Off here so existing tests
+    see no new row; tests/test_plan_at_fill.py turns it on."""
+    import config
+    _switch_off(monkeypatch, config, "PLAN_AT_FILL_RECORD_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
 def _stamp_with_the_fill(monkeypatch):
     """execute_approved writes a market BUY's or TRIM's fill_time_complete
     stamp after the stop (FILL_STAMP_AFTER_STOP, shipped on). Off here, so the

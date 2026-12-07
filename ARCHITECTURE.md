@@ -82,7 +82,7 @@ After startup the main loop only sleeps (`main.py:566-568`). On SIGINT/SIGTERM i
 | `celery_worker` (ops) | `celery -A tasks worker -Q ops -n ops@%h` (`:51-52`) | 10, 11, 12 (base 10 plus fork index) |
 | `celery_ingestion_worker` | `-Q ingestion` (`:68-69`) | none, never touches IBKR |
 | `celery_llm_worker` | `-Q llm_p0,llm_p1,llm_p2,llm_p3 --prefetch-multiplier=1` (`:85-87`) | 20 |
-| `celery_screen_worker` | `-Q screen` (`:96-97`) | none |
+| `celery_screen_worker` | `-Q held_screen,screen` (held_screen drains first; empty unless `SCREEN_HELD_PRIORITY_ENABLED`) | none |
 | `celery_orders_worker` | `-Q orders` (`:126-127`) | 30 |
 | `celery_beat` | `celery -A tasks beat` (`:132`) | none |
 | `catalyst_service` | `uvicorn catalyst_service.main:app --host 127.0.0.1 --port 8001` (`:137`) | none |
@@ -315,7 +315,7 @@ Outside PostgreSQL: the catalyst calendar lives in SQLite `catalyst_calendar.db`
 
 ### 6.1 Entry paths into analysis
 
-1. **Events**: each poller builds an event dict and calls `tasks._dispatch_event` (`tasks.py:856`), which enqueues `screen_event` on the `screen` queue and then marks the item seen.
+1. **Events**: each poller builds an event dict and calls `tasks._dispatch_event` (`tasks.py:856`), which enqueues `screen_event` on the `screen` queue (`held_screen` for held tickers when `SCREEN_HELD_PRIORITY_ENABLED` is on) and then marks the item seen.
 2. **Daily scan**: `run_daily_scan` (`tasks.py:2332`) runs `agents/scanner.py:run_scan`, keeps HIGH and MEDIUM candidates and enqueues `analyze_candidates` on `llm_p1` with at most 5 per run (`tasks.py:2342-2353`, `agents/crew.py:process_candidates`, `:706-750`).
 3. **Position review**: `review_positions` (`tasks.py:2447`) calls `agents/crew.py:review_all_held_positions` (`:469`) with up to 10 positions per run, putting stale positions (`risk_manager.py:flag_stale_positions`) first.
 4. **Deferred retries**: `retry_deferred_entry` (`tasks.py:1007`) re-runs `execute_approved` for an approval deferred by the market-hours, gap or stale-price gates. Approvals older than 16 h are expired and sent back through a fresh analysis instead (`tasks.py:1195`). A younger OPEN/ADD that is not superseded goes through the stop-out half of the live entry gate again before it is re-sized or claimed (`tasks.py:_deferred_entry_gate`), and an ADD through the add-to-loser check on a fresh position and price read: a broker exit since the verdict, or (mode `enforce`) an ADD now below its average cost without a judged new fact on its triggering item, expires it (`db.expire_failed_entry`); in mode `shadow` the check only writes an `add_loser_gate_shadow` activity row.

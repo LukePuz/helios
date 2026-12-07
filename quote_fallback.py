@@ -234,7 +234,7 @@ def warm_fetch(ticker: str = "SPY", timeout_s: float = 8.0) -> str:
 
 def live_fallback_check(ticker: str, price_at_sizing, max_age_min, timeout_s: float = 8.0,
                         at=None) -> dict:
-    """The one Yahoo read execution makes for a BUY whose IBKR quote is stale
+    """The Yahoo read execution makes for a BUY whose IBKR quote is stale
     or missing (config STALE_QUOTE_FALLBACK_ENABLED). Returns the record:
     {"accepted", "reason", "price", "bar_at", "age_min", "in_rth", "source",
     "drift_pct", "would_pass_drift", "gap_status", "max_age_min", "error"}.

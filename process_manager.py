@@ -104,7 +104,9 @@ SERVICES: dict[str, dict] = {
     "celery_screen_worker": {
         "label": "Celery Worker (screen)",
         "cmd":   [CELERY, "-A", "tasks", "worker", "--loglevel=info",
-                  "-Q", "screen", "-n", "screen@%h"] + _SCREEN_POOL_ARGS,
+                  # held_screen first (tasks.SCREEN_QUEUE_HELD, empty unless
+                  # config.SCREEN_HELD_PRIORITY_ENABLED); sorted order drains it first.
+                  "-Q", "held_screen,screen", "-n", "screen@%h"] + _SCREEN_POOL_ARGS,
         "log":   LOG_DIR / "celery_screen_worker.log",
     },
     # Orders worker — the ONLY process in the system allowed to place or

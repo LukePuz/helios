@@ -638,6 +638,59 @@ def _is_held(ticker: str) -> bool:
         return False
 
 
+_HELD_SET_TTL_S = 60.0
+_HELD_SET_FAIL_TTL_S = 15.0
+_held_set_cache: dict = {"at": 0.0, "tickers": None, "failed_at": None}
+
+
+def _held_set() -> set | None:
+    """Held tickers (position_stops rows), read at most once a minute per
+    process. None when the read fails (strict read, so a query error is not
+    an empty book); a failure is remembered for 15 s so an outage doesn't
+    add a read to every screen (review of 850b2e45). Never raises."""
+    try:
+        now = time.monotonic()
+        if _held_set_cache["tickers"] is not None and now - _held_set_cache["at"] < _HELD_SET_TTL_S:
+            return _held_set_cache["tickers"]
+        failed = _held_set_cache.get("failed_at")
+        if failed is not None and now - failed < _HELD_SET_FAIL_TTL_S:
+            return None
+        import db
+        try:
+            rows = db.get_all_position_stops(strict=True) or []
+        except Exception:
+            _held_set_cache.update(failed_at=now, tickers=None)
+            return None
+        held = {str(r.get("ticker", "")).upper() for r in rows if r.get("ticker")}
+        _held_set_cache.update(at=now, tickers=held, failed_at=None)
+        return held
+    except Exception:
+        return None
+
+
+def _title_names_held(ticker: str, title: str) -> list | None:
+    """Record only (audit 2026-12-07 19:23 #2): the held tickers other than
+    ticker whose company or ticker the title names, by the news fetcher's
+    own test (mentions_company), sorted. A held name's own story fetched
+    under a peer ("Nvidia Falls After Delayed 10-Q" under AVGO) is judged
+    only for the peer, and nothing showed it named a held company. [] when
+    none; None when the held set or watchlist can't be read. Never raises."""
+    try:
+        held = _held_set()
+        if held is None:
+            return None
+        others = sorted(t for t in held if t != str(ticker).upper())
+        if not others or not title:
+            return []
+        from ingestion.news import mentions_company
+        from knowledge_loader import load_watchlist
+        wl = load_watchlist() or {}
+        return [t for t in others
+                if mentions_company(t, (wl.get(t) or {}).get("company", ""), title)]
+    except Exception:
+        return None
+
+
 def _title_names_ticker(ticker: str, title: str) -> bool | None:
     """Log-only (audit 11-06 09:31 #3): does the title name the ticker or its
     watchlist company, by the news fetcher's own test (mentions_company)?
@@ -1462,6 +1515,9 @@ def screen(event: dict) -> dict:
             "new_fact": result.get("new_fact"),
             "override": result.get("override"),
             "title_names_ticker": _title_names_ticker(ticker, title),
+            # Record only: other held names the title names (a held name's
+            # story screened under a peer; read by nothing).
+            "title_names_held": _title_names_held(ticker, title),
             # Record only: is an overridden (or cooldown-skipped) held item
             # about the ticker? None for every other item.
             "held_override_ticker": _held_override_ticker_record(result, ticker, source, title),

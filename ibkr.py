@@ -21,6 +21,8 @@ Set in .env:
 import copy
 import logging
 import os
+import queue
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -841,6 +843,165 @@ def _write_order_quote(ticker: str, side: str, result: dict) -> None:
         log.warning(f"[{ticker}] order quote record failed: {e}")
 
 
+# Shadow IB link guard (audit 2026-12-07 11:23 #3, step 2): would an order
+# have been held because a process recently read "connectivity lost"? Record
+# only: nothing waits or refuses on it.
+_IB_LINK_GUARD_WINDOW_S = 120
+_IB_LINK_DOWN_CODES = (1100, 2110)
+
+
+def ib_link_guard_shadow() -> dict:
+    """{"would_defer", "latest_code", "latest_age_s", "down_pids",
+    "window_s", "read", "own_pid", "own_code", "own_age_s", "read_at"}
+    (own_*: the placing process's own latest code, the freshest view; review
+    of 4c6e78ce) from ib_link_state(), one Redis read capped at
+    0.25 s. would_defer: the newest code read by any live (or unknown)
+    process is 1100/2110 and at most _IB_LINK_GUARD_WINDOW_S old (a later
+    1101/1102 anywhere clears it). down_pids: live processes whose own
+    latest code is a down code within the window. Never raises."""
+    import os
+    import time as _time
+    out = {"would_defer": False, "latest_code": None, "latest_age_s": None,
+           "down_pids": [], "window_s": _IB_LINK_GUARD_WINDOW_S, "read": "none",
+           "own_pid": os.getpid(), "own_code": None, "own_age_s": None,
+           "read_at": round(_time.time(), 1)}
+    try:
+        st = ib_link_state()
+        if not st:
+            return out
+        procs = {pid: d for pid, d in (st.get("processes") or {}).items()
+                 if d.get("alive") is not False}
+        out["read"] = "ok"
+        own = (st.get("processes") or {}).get(str(out["own_pid"])) or {}
+        out["own_code"], out["own_age_s"] = own.get("code"), own.get("age_s")
+        if not procs:
+            return out
+        latest = min(procs.values(), key=lambda d: d.get("age_s", float("inf")))
+        out["latest_code"], out["latest_age_s"] = latest.get("code"), latest.get("age_s")
+        win = lambda d: d.get("age_s") is not None and d["age_s"] <= _IB_LINK_GUARD_WINDOW_S
+        out["down_pids"] = sorted(pid for pid, d in procs.items()
+                                  if d.get("code") in _IB_LINK_DOWN_CODES and win(d))
+        out["would_defer"] = latest.get("code") in _IB_LINK_DOWN_CODES and win(latest)
+        return out
+    except Exception as e:
+        out["read"] = f"error {type(e).__name__}"
+        return out
+
+
+def _ib_link_guard_pre() -> dict | None:
+    """The guard read before a placeOrder, or None when the shadow is off.
+    Never raises."""
+    try:
+        from config import IB_LINK_GUARD_SHADOW_ENABLED
+        if not IB_LINK_GUARD_SHADOW_ENABLED:
+            return None
+    except Exception:
+        return None
+    return ib_link_guard_shadow()
+
+
+def poll_ib_link(settle_s: float = 0.2) -> dict:
+    """Reads what TWS has already sent this process (audit 2026-12-07 21:23
+    #2): get_ib() once (its own 30 s heartbeat applies), then runs the event
+    loop for settle_s so buffered 1100/1101/1102/2110 codes reach
+    _on_ib_error and the shared link key. Sends no request of its own beyond
+    get_ib's. {"connected", "error"}. Never raises."""
+    out = {"connected": False, "error": None}
+    try:
+        ib = get_ib(max_attempts=1)
+        ib.sleep(settle_s)
+        out["connected"] = bool(ib.isConnected())
+    except Exception as e:
+        out["error"] = f"{type(e).__name__}: {e}"[:200]
+    return out
+
+
+# Guard rows go through one writer thread per process (audit 2026-12-07
+# 21:23 #3): a burst of orders opens one direct DB session at a time, not one
+# per order. Bounded; a full queue drops the row with a warning. Same shape
+# as the commission writer: (pid, thread), and a fresh queue in a forked
+# child (review of the first version: a child reusing the parent's queue can
+# miss its first wakeup).
+_IB_LINK_GUARD_QUEUE_MAX = 200
+_ib_link_guard_queue = None
+_ib_link_guard_writer = None   # (pid, thread)
+
+
+def _ib_link_guard_write(ticker: str, row: dict) -> None:
+    try:
+        import db
+        db.log_activity_direct(
+            "ib_link_guard_shadow", ticker,
+            f"{row.get('side')} {row.get('kind')} order: link guard would "
+            f"{'hold' if row.get('would_defer') else 'pass'}",
+            "neutral", {**row, "env": db.TRADING_ENV})
+    except Exception as e:
+        log.warning(f"[{ticker}] link guard record failed: {e}")
+
+
+def _ib_link_guard_drain(q) -> None:
+    while True:
+        ticker, row = q.get()
+        try:
+            _ib_link_guard_write(ticker, row)
+        finally:
+            q.task_done()
+
+
+def _ib_link_guard_enqueue(ticker: str, row: dict) -> bool:
+    """Queues one row for this process's writer thread, starting one when
+    there is none, when it died, or in a forked child. False when the row
+    was not queued. Never raises."""
+    global _ib_link_guard_queue, _ib_link_guard_writer
+    try:
+        w = _ib_link_guard_writer
+        if (_ib_link_guard_queue is None or w is None or w[0] != os.getpid()
+                or not w[1].is_alive()):
+            if w is None or w[0] != os.getpid() or _ib_link_guard_queue is None:
+                _ib_link_guard_queue = queue.Queue(maxsize=_IB_LINK_GUARD_QUEUE_MAX)
+            t = threading.Thread(target=_ib_link_guard_drain, args=(_ib_link_guard_queue,),
+                                 name="ib-link-guard", daemon=True)
+            t.start()
+            _ib_link_guard_writer = (os.getpid(), t)
+        _ib_link_guard_queue.put_nowait((ticker, row))
+        return True
+    except queue.Full:
+        log.warning(f"[{ticker}] link guard record dropped: queue full")
+        return False
+    except Exception as e:
+        log.warning(f"[{ticker}] link guard record failed: {e}")
+        return False
+
+
+def drain_ib_link_guard_queue(timeout_s: float = 5.0) -> None:
+    """Waits, at most timeout_s, for this process's guard rows to be written
+    (a pool child exits through os._exit). Never raises."""
+    try:
+        import time as _time
+        w, q = _ib_link_guard_writer, _ib_link_guard_queue
+        if q is None or w is None or w[0] != os.getpid() or not w[1].is_alive():
+            return
+        deadline = _time.monotonic() + timeout_s
+        while q.unfinished_tasks and _time.monotonic() < deadline:
+            _time.sleep(0.05)
+        if q.unfinished_tasks:
+            log.warning(f"link guard queue: {q.unfinished_tasks} row(s) not written at exit")
+    except Exception as e:
+        log.debug(f"link guard drain failed: {e}")
+
+
+def _record_ib_link_guard(kind: str, ticker: str, side: str, rec: dict | None, order_id) -> None:
+    """Writes the pre-read to an activity row (stage ib_link_guard_shadow)
+    after the order is placed, through the per-process writer thread, so the
+    order never waits on the DB. Never raises (it runs after placeOrder)."""
+    if rec is None:
+        return
+    try:
+        _ib_link_guard_enqueue(ticker, {**rec, "kind": kind, "side": side, "order_id": order_id})
+    except Exception as e:
+        log.warning(f"[{ticker}] link guard record failed: {e}")
+
+
 # The poll after place_market_order's market-closed cancel: no longer than
 # cancel_order's default _poll_seconds (one ib.sleep(1) per read).
 MARKET_CLOSED_CANCEL_POLL_S = 5
@@ -941,7 +1102,9 @@ def place_market_order(ticker: str, side: str, qty: float, fill_timeout: float =
 
     order = ibi.MarketOrder(side.upper(), qty)
     order.tif = "DAY"  # market orders must not persist across sessions
+    _guard = _ib_link_guard_pre()
     trade = ib.placeOrder(contract, order)
+    _record_ib_link_guard("market", ticker, side.upper(), _guard, trade.order.orderId)
     if on_submitted is not None:
         try:
             on_submitted(trade.order.orderId,
@@ -1167,7 +1330,9 @@ def place_limit_order(
 
     order = ibi.LimitOrder(side.upper(), qty, limit_price)
     order.tif = tif
+    _guard = _ib_link_guard_pre()
     trade = ib.placeOrder(contract, order)
+    _record_ib_link_guard("limit", ticker, side.upper(), _guard, trade.order.orderId)
 
     waited = 0.0
     while not trade.isDone() and waited < fill_timeout:
@@ -1255,8 +1420,10 @@ def place_bracket_order(
         tp.transmit = True
         children.append(tp)
 
+    _guard = _ib_link_guard_pre()
     for o in [parent] + children:
         ib.placeOrder(contract, o)
+    _record_ib_link_guard("bracket", ticker, action, _guard, parent.orderId)
     ib.sleep(1)
 
     log.info(
@@ -1364,7 +1531,9 @@ def place_trailing_stop_order(
     order = ibi.Order(
         action="SELL", totalQuantity=qty, orderType="TRAIL", tif="GTC", **order_kwargs,
     )
+    _guard = _ib_link_guard_pre()
     trade = ib.placeOrder(contract, order)
+    _record_ib_link_guard("trailing_stop", ticker, "SELL", _guard, trade.order.orderId)
     label = f"{trail_percent}%" if trail_percent is not None else f"${trail_amount:.2f}"
     _await_order_accepted(ib, trade, f"Trailing stop SELL {qty} {ticker} trailing {label} "
                                      f"(orderId={trade.order.orderId})")
@@ -1383,7 +1552,9 @@ def place_stop_order(ticker: str, qty: float, stop_price: float,
     _refuse_sell_on_short(ib, ticker, qty)
     contract = _stock(ib, ticker)
     order    = ibi.StopOrder("SELL", qty, stop_price, tif="GTC")
+    _guard   = _ib_link_guard_pre()
     trade    = ib.placeOrder(contract, order)
+    _record_ib_link_guard("stop", ticker, "SELL", _guard, trade.order.orderId)
     _await_order_accepted(ib, trade, f"Stop SELL {qty} {ticker} @ ${stop_price:.2f} "
                                      f"(orderId={trade.order.orderId})")
     log.info(f"Stop order placed: SELL {qty} {ticker} @ ${stop_price:.2f} "

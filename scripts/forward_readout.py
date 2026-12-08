@@ -435,6 +435,32 @@ def held_groups(rows, bars) -> dict[str, list[dict]]:
     return collect(keep, bars, label_fn=held_label)
 
 
+def held_bar_label(kind: str, fields, bar: float) -> str | None:
+    """A held-name HOLD at c5+ split by its stated UDR
+    (decision.model_output.upside_downside_ratio) against the buy bar
+    (config.MIN_UPSIDE_DOWNSIDE_RATIO, read, not chosen here): "held HOLD
+    c5+, UDR >= bar", "... UDR < bar" or "... UDR not stated"; None for
+    every other row (audit 2026-12-07 19:23 #1: a held name the model says
+    it would not buy here). Descriptive only."""
+    if kind != "HOLD" or held_label(kind, fields) is None:
+        return None
+    f = fields if isinstance(fields, dict) else {}
+    try:
+        u = float(f.get("udr"))
+        if u != u:
+            raise ValueError
+    except (TypeError, ValueError):
+        return f"held HOLD c{HELD_MIN_CONVICTION}+, UDR not stated"
+    side = ">=" if u >= bar else "<"
+    return f"held HOLD c{HELD_MIN_CONVICTION}+, UDR {side} {bar:g}"
+
+
+def held_bar_groups(rows, bars, bar: float) -> dict[str, list[dict]]:
+    """held_bar_label's groups, one per name per session 0 per group."""
+    keep = [r for r in rows if held_bar_label(r[1], r[3], bar) is not None]
+    return collect(keep, bars, label_fn=lambda k, d: held_bar_label(k, d, bar))
+
+
 def _fetch_held(since: date, env: str):
     """HOLD/TRIM/EXIT verdict rows with the fields held_label reads, and the
     bars, read-only."""
@@ -446,7 +472,8 @@ def _fetch_held(since: date, env: str):
             cur.execute("SELECT symbol, signal, timestamp, jsonb_build_object("
                         "'final_conviction', decision->'final_conviction', 'confidence', confidence, "
                         "'held_review', decision->'held_review', "
-                        "'held_at_gate', provenance->'brief_exposure'->'held_at_gate') "
+                        "'held_at_gate', provenance->'brief_exposure'->'held_at_gate', "
+                        "'udr', decision->'model_output'->'upside_downside_ratio') "
                         "FROM signals WHERE signal = ANY(%s) AND timestamp >= %s "
                         "AND trading_env = %s AND decision ? 'final_action'",
                         (list(HELD_KINDS), datetime.combine(since, time(0), tzinfo=NY), env))

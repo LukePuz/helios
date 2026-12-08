@@ -427,6 +427,16 @@ def _no_plan_at_fill_record(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_ib_link_guard_shadow(monkeypatch):
+    """Each placeOrder reads the shared IB link codes and queues an
+    ib_link_guard_shadow row (record only, IB_LINK_GUARD_SHADOW_ENABLED).
+    Off here so existing tests see no new read or row;
+    tests/test_ib_link_guard_shadow.py turns it on."""
+    import config
+    _switch_off(monkeypatch, config, "IB_LINK_GUARD_SHADOW_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
 def _stamp_with_the_fill(monkeypatch):
     """execute_approved writes a market BUY's or TRIM's fill_time_complete
     stamp after the stop (FILL_STAMP_AFTER_STOP, shipped on). Off here, so the
@@ -621,7 +631,7 @@ def _explicit_switches(request, monkeypatch, _no_entry_quality_row, _no_recheck_
                        _no_more_stop_qty_from_broker, _no_story_dedup_read,
                        _no_plan_compiled_hit_row, _no_late_fill_held_before, _no_held_exit_reads,
                        _no_price_source_buy_record, _no_stale_earnings_read,
-                       _no_plan_keys_record, _no_latency_record):
+                       _no_plan_keys_record, _no_latency_record, _no_ib_link_guard_shadow):
     """@pytest.mark.switches(NAME=value, ...): set by name on config, in both
     modes. It depends on every switch-off fixture, so it runs after them and
     the marker wins. A name config.py lacks is an error (a typo would test
@@ -732,6 +742,14 @@ def _isolated_activity_writer(_no_real_database, monkeypatch):
     if not _settle_activity_queue(news_timeline._QUEUE):
         news_timeline._QUEUE = None
         news_timeline._WORKER = None
+    # ibkr's link guard writer (audit 2026-12-07 21:23 #3) the same way: its
+    # rows call whatever db.log_activity_direct is at write time. Only when
+    # a test imported ibkr.
+    import sys
+    ib = sys.modules.get("ibkr")
+    if ib is not None and not _settle_activity_queue(getattr(ib, "_ib_link_guard_queue", None)):
+        ib._ib_link_guard_queue = None
+        ib._ib_link_guard_writer = None
 
 
 @pytest.fixture(autouse=True)

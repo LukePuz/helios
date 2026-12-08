@@ -223,6 +223,13 @@ def _drain_on_child_exit(**_):
         ibkr.drain_commission_queue()
     except Exception as e:
         log.debug(f"commission drain at child exit failed: {e}")
+    try:
+        import sys
+        ib = sys.modules.get("ibkr")
+        if ib is not None:
+            ib.drain_ib_link_guard_queue()
+    except Exception as e:
+        log.debug(f"link guard drain at child exit failed: {e}")
 
 
 @worker_process_init.connect
@@ -904,6 +911,13 @@ app.conf.beat_schedule = {
     # is a no-op when off): one bounded yfinance read before the open so an
     # ops fork has its cookie and crumb before 09:30 (audit 2026-12-06 15:23
     # #4). Two runs, since each warms only the fork that takes it.
+    # IBKR link poll (audit 2026-12-07 21:23 #2): stamps buffered link codes
+    # every 30 s in regular hours; the task returns at once outside them.
+    "ib-link-poll": {
+        "task":     "tasks.ib_link_poll",
+        "schedule": 30,
+        "options":  {"queue": "ops", "expires": 25},
+    },
     "warm-yahoo-fallback": {
         "task":     "tasks.warm_yahoo_fallback",
         "schedule": crontab(hour=9, minute="20,27", day_of_week="mon-fri"),
@@ -1105,7 +1119,7 @@ def _held_tickers() -> set[str]:
             db._put_conn(conn)
         return {t.upper() for t in (row[0] or {})} if row else set()
     except Exception as e:
-        log.warning(f"_held_tickers failed ({e}) — routing to bulk queue")
+        log.warning(f"_held_tickers failed ({e}): treated as none held (LLM routing uses the bulk queue; the news poll keeps its rotating order)")
         return set()
 
 
@@ -14752,6 +14766,47 @@ def ollama_keep_warm():
     else:
         log.info(f"ollama keep-warm: {out}")
     return out
+
+
+_ib_link_poll_failing = False   # this fork's last poll failed to connect
+# After a failed connect this fork skips polls for _IB_LINK_POLL_BACKOFF_S
+# (audit 2026-12-07 23:23 #7): with TWS down, get_ib's own warning and its
+# connect wait would otherwise repeat every 30 s on an ops fork.
+_IB_LINK_POLL_BACKOFF_S = 60.0
+_ib_link_poll_skip_until = 0.0
+
+
+@app.task(name="tasks.ib_link_poll", ignore_result=True, soft_time_limit=20, time_limit=30)
+def ib_link_poll():
+    """Every 30 s in regular hours on an ops fork (config IB_LINK_POLL_ENABLED):
+    reads IBKR link codes TWS has already queued so an outage is stamped in
+    the shared link key within about 30 s, not only when a process next
+    places or checks an order (audit 2026-12-07 21:23 #2: the guard shadow
+    undercounted). Sends nothing to IBKR beyond get_ib's own heartbeat."""
+    try:
+        from config import IB_LINK_POLL_ENABLED
+        if not IB_LINK_POLL_ENABLED:
+            return
+        from market_data import is_market_hours
+        if not is_market_hours():
+            return
+        import time as _time
+        import ibkr
+        global _ib_link_poll_failing, _ib_link_poll_skip_until
+        if _time.monotonic() < _ib_link_poll_skip_until:
+            return
+        res = ibkr.poll_ib_link()
+        _ib_link_poll_skip_until = (_time.monotonic() + _IB_LINK_POLL_BACKOFF_S
+                                    if res.get("error") else 0.0)
+        # get_ib already warns on each failed connect; this logs only the
+        # change, so a session with TWS down adds one line, not one a poll.
+        if res.get("error") and not _ib_link_poll_failing:
+            log.warning(f"ib_link_poll: connect failing ({res['error']}); next line when it recovers")
+        elif not res.get("error") and _ib_link_poll_failing:
+            log.info("ib_link_poll: connect recovered")
+        _ib_link_poll_failing = bool(res.get("error"))
+    except Exception as e:
+        log.warning(f"ib_link_poll failed: {type(e).__name__}: {e}")
 
 
 # How long the pre-open Yahoo warm-up waits on its read (execution's own

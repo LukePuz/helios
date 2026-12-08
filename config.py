@@ -1921,3 +1921,13 @@ IB_CLIENT_ID = int(os.getenv("IB_CLIENT_ID", _IB_CLIENT_ID_DEFAULT))
 # (size_position's position_risk_cap), sizing unchanged. The replay sizer
 # (size_legacy) mirrors it when given held_qty and held_stop.
 POSITION_RISK_CAP_ENABLED = False
+
+# Shadow IB link guard (ibkr.ib_link_guard_shadow; audit 2026-12-07 11:23 #3,
+# step 2): before each placeOrder, read the shared IB link codes and record
+# (activity stage ib_link_guard_shadow, after the order) whether a guard
+# would have held the order. Record only: no order waits or is refused.
+IB_LINK_GUARD_SHADOW_ENABLED = True
+
+# IBKR link poll (audit 2026-12-07 21:23 #2): tasks.ib_link_poll every 30 s
+# in regular hours reads link codes TWS already queued (no order effect).
+IB_LINK_POLL_ENABLED = True

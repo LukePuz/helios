@@ -178,7 +178,17 @@ def _held_verdicts(since: date, env: str, head: str) -> str:
     (audit 2026-12-06 09:23 #1b). Record only."""
     fr = _load("forward_readout")
     rows, bars = fr._fetch_held(since, env)
-    return fr.readout(fr.held_groups(rows, bars), since, env, head)
+    out = fr.readout(fr.held_groups(rows, bars), since, env, head)
+    # Held HOLDs split by the stated UDR against the buy bar (audit
+    # 2026-12-07 19:23 #1). The bar is config's; record only.
+    try:
+        from config import MIN_UPSIDE_DOWNSIDE_RATIO as bar
+        bar = float(bar)
+    except Exception:
+        return out + "\n\nHeld HOLDs by UDR against the buy bar: bar not readable.\n"
+    return (out + f"\n\n#### Held HOLDs by stated UDR against the buy bar ({bar:g}, "
+            "config.MIN_UPSIDE_DOWNSIDE_RATIO)\n\n"
+            + fr.readout(fr.held_bar_groups(rows, bars, bar), since, env, head))
 
 
 def _post_exit(since: date, env: str, head: str) -> str:

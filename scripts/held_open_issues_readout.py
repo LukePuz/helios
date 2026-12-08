@@ -44,8 +44,10 @@ Per ticker:
              class action, subpoena, investigation ...; agents/
              material_event.py, loaded from this repo by path): the day's
              verdict trigger titles, and SCREENED_OUT rows whose provenance
-             already has the legal group. Record only (audit 2026-12-07
-             17:23 #1, option b): how often a lawsuit class would fire.
+             already has the legal group. A legal item screened in but
+             dropped before a verdict (cooldown, lost task) is not counted.
+             Record only (audit 2026-12-07 17:23 #1, option b): how often a
+             lawsuit class would fire.
   drift      the day's stated UDR sequence: first, last, steps down and
              the longest run of consecutive drops (option c). Descriptive;
              what counts as a drift worth acting on is Luke's.

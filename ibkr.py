@@ -125,6 +125,91 @@ def _on_ib_error(*args) -> None:
         return
     if code in _CONNECTIVITY_ERROR_CODES:
         _last_connectivity_error_at = time.time()
+    if code in _IB_LINK_CODES:
+        _record_ib_link(code)
+
+
+# Link codes shared across processes (audit 2026-12-07 11:23 #3): each
+# process reads TWS's 1100/1102 only when it next uses its socket, so each
+# process's latest code is kept in one Redis hash (field = pid), so a late
+# reader's old "restored" can't overwrite another process's fresh "lost"
+# (audit 13:23 #5). Record only: nothing gates on it yet.
+IB_LINK_KEY = "helios:ib_link"
+_IB_LINK_CODES = (1100, 1101, 1102, 2110)
+_IB_LINK_TTL_S = 24 * 3600
+# The write runs inside ib_insync's event callback: a short-timeout client
+# of its own, so a hung Redis costs at most about half a second here.
+_IB_LINK_REDIS_TIMEOUT_S = 0.25
+_ib_link_client = None
+
+
+def _ib_link_redis():
+    global _ib_link_client
+    if _ib_link_client is None:
+        import os
+        import redis
+        _ib_link_client = redis.Redis.from_url(
+            os.getenv("REDIS_URL", "redis://localhost:6379/0"),
+            socket_timeout=_IB_LINK_REDIS_TIMEOUT_S, socket_connect_timeout=_IB_LINK_REDIS_TIMEOUT_S)
+    return _ib_link_client
+
+
+def _record_ib_link(code: int) -> None:
+    """HSET IB_LINK_KEY <pid> {"code", "read_at"}. Never raises."""
+    try:
+        import json
+        import os
+        import time
+        # One round trip (audit 2026-12-07 15:23 #5): a hung Redis stalls
+        # the IB event loop for one timeout, not two.
+        pipe = _ib_link_redis().pipeline(transaction=False)
+        pipe.hset(IB_LINK_KEY, str(os.getpid()),
+                  json.dumps({"code": int(code), "read_at": round(time.time(), 1)}))
+        pipe.expire(IB_LINK_KEY, _IB_LINK_TTL_S)
+        pipe.execute()
+    except Exception:
+        pass
+
+
+def ib_link_state() -> dict | None:
+    """{"processes": {pid: {"code", "read_at", "age_s", "alive"}},
+    "latest": the most recent read across processes, "bad_fields": count}
+    or None when none is recorded or Redis is unreadable. 1100 = TWS lost
+    IBKR; 1101/1102 = restored (data lost / maintained); 2110 = TWS-server
+    connectivity broken. read_at is when a process read the code, which can
+    trail the event. alive: whether that pid still runs on this host (a
+    recycled fork's last 1100 never gets its 1102; anything that gates on
+    this must ignore dead pids and bound the age). A malformed field is
+    counted and skipped, not fatal (audit 2026-12-07 15:23 #5). Never
+    raises."""
+    try:
+        import json
+        import os
+        import time
+        raw = _ib_link_redis().hgetall(IB_LINK_KEY) or {}
+        now = time.time()
+        procs, bad = {}, 0
+        for pid, v in raw.items():
+            try:
+                key = pid.decode() if isinstance(pid, bytes) else str(pid)
+                d = json.loads(v)
+                d["age_s"] = round(now - float(d["read_at"]), 1)
+                try:
+                    os.kill(int(key), 0)
+                    d["alive"] = True
+                except ProcessLookupError:
+                    d["alive"] = False
+                except (PermissionError, ValueError, OverflowError):
+                    d["alive"] = None
+                procs[key] = d
+            except Exception:
+                bad += 1
+        if not procs:
+            return None
+        latest = min(procs.values(), key=lambda d: d["age_s"])
+        return {"processes": procs, "latest": latest, "bad_fields": bad}
+    except Exception:
+        return None
 
 
 def connectivity_error_free_for(seconds: float) -> bool:

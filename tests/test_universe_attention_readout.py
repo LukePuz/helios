@@ -49,7 +49,7 @@ def test_empty_and_capped():
     assert r["summary"]["top_share"] is None and "(no candidates)" in M.render(r, 8, "live")
     cands = [(f"T{i}", date(2026, 11, 9)) for i in range(M.CANDIDATES_SHOWN + 5)]
     txt = M.render(M.build(["NVDA"], {}, cands), 8, "live")
-    assert "... and 5 more, each returned in 1 scans or fewer" in txt
+    assert "... and 5 more, each scored in 1 scans or fewer" in txt
 
 
 def test_coverage_line_only_while_the_window_predates_screen_rows():

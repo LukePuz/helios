@@ -18,7 +18,7 @@ def test_problems_keep_code_failures_and_coverage_only():
         "without a full working stop: AMD, NVDA"]
 
 
-def _run(coverage, verdict=OK, day=datetime(2026, 11, 9, 8, 45), deferred=None):
+def _run(coverage, verdict=OK, day=datetime(2026, 11, 9, 8, 45), deferred=None, vram=None):
     class _DT(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -32,6 +32,8 @@ def _run(coverage, verdict=OK, day=datetime(2026, 11, 9, 8, 45), deferred=None):
          patch("db.log_activity_direct") as row, \
          patch("alerts._send") as send, \
          patch("db.get_deferred_entries", return_value=deferred or []), \
+         patch("tasks._readiness_vram", return_value=vram or {}), \
+         patch("tasks._deferred_state_load", return_value={}), \
          patch("datetime.datetime", _DT):
         tasks.pre_open_readiness()
     return row, send
@@ -111,3 +113,31 @@ def test_a_bad_row_keeps_the_others():
     with patch("db.get_deferred_entries", return_value=rows):
         assert tasks._readiness_deferred_due() == [{"id": 1, "ticker": "A", "action": "OPEN",
                                                      "due_at": None}]
+
+
+
+def test_a_low_gpu_share_is_a_readiness_problem():
+    vram = {"analyst_vram_share": 0.24, "below_floor": True,
+            "gpu_other_apps": [{"pid": 5, "name": "python", "mib": 32000}]}
+    row, send = _run({"readable": True, "ratio": {}, "uncovered": []}, vram=vram)
+    assert "only 24% in GPU memory (other GPU processes: python)" in send.call_args[0][0]
+    x = row.call_args[0][4]
+    assert x["analyst_vram_share"] == 0.24 and x["gpu_other_apps"][0]["pid"] == 5
+
+
+def test_a_full_gpu_share_is_not_a_problem():
+    vram = {"analyst_vram_share": 0.96, "below_floor": False, "gpu_other_apps": []}
+    row, send = _run({"readable": True, "ratio": {}, "uncovered": []}, vram=vram)
+    assert not send.called and row.call_args[0][4]["analyst_vram_share"] == 0.96
+
+
+def test_a_retry_that_already_ran_is_due_for_its_recheck():
+    from datetime import timezone, timedelta
+    upd = datetime(2026, 11, 9, 1, 0, tzinfo=timezone.utc)
+    ran = datetime(2026, 11, 9, 14, 31, tzinfo=timezone.utc)
+    rows = [{"id": 7, "ticker": "NVDA", "action": "OPEN", "status_reason": "deferred: market closed",
+             "updated_at": upd}]
+    with patch("db.get_deferred_entries", return_value=rows), \
+         patch("tasks._deferred_state_load", return_value={"7": ran.isoformat()}):
+        out = tasks._readiness_deferred_due()
+    assert out[0]["due_at"] == (ran + timedelta(minutes=tasks.DEFERRED_RECHECK_RETRY_MINUTES)).isoformat()

@@ -135,6 +135,23 @@ def _score_movement(ticker: str, bars: list[dict]) -> tuple[int, str]:
     return total, f"{tech_notes} | {mom_notes}"
 
 
+def _rank_key(c: dict) -> tuple:
+    return (c["composite_score"], c["movement_score"])
+
+
+def _tied_at_cutoff(ranked: list[dict], cap: int) -> int:
+    """Names past the cap that tie the last returned one on (composite,
+    movement), so the order of the input decided between them. 0 when
+    nothing is cut. Never raises."""
+    try:
+        if len(ranked) <= cap or cap <= 0:
+            return 0
+        last = _rank_key(ranked[cap - 1])
+        return sum(1 for c in ranked[cap:] if _rank_key(c) == last)
+    except Exception:
+        return 0
+
+
 def run_candidate_scan(min_composite_score: int = 40, max_results: int = 25) -> dict:
     """
     Screens every S&P 500 ticker not already on the watchlist. Reads bars
@@ -206,10 +223,14 @@ def run_candidate_scan(min_composite_score: int = 40, max_results: int = 25) -> 
                 "notes": notes,
             })
 
-    results.sort(key=lambda c: c["composite_score"], reverse=True)
+    # Composite first, then movement, so a tie on composite isn't settled by
+    # the constituent list's alphabetical order (audit 2026-12-07 13:23 #4).
+    results.sort(key=_rank_key, reverse=True)
     funnel["above_threshold"] = len(results)
+    tied = _tied_at_cutoff(results, max_results)
     results = results[:max_results]
     funnel["returned"] = len(results)
+    funnel["tied_at_cutoff"] = tied
 
     log.info(f"Candidate scan complete: {len(results)} candidates above threshold")
     log.info("Candidate scan funnel: " + ", ".join(f"{k} {v}" for k, v in funnel.items())
@@ -221,6 +242,9 @@ def run_candidate_scan(min_composite_score: int = 40, max_results: int = 25) -> 
                         f"Candidate scan: {funnel['above_threshold']} above threshold, "
                         f"{funnel['returned']} returned (cap {max_results})", "neutral",
                         {**funnel, "threshold": min_composite_score, "cap": max_results,
+                         # The shortlist itself, in rank order: watchlist_candidates
+                         # logs every scored name (audit 2026-12-07 13:23 #2).
+                         "returned_tickers": [c["ticker"] for c in results],
                          "env": db.TRADING_ENV})
     except Exception as e:
         log.warning(f"Candidate scan funnel row failed: {e}")

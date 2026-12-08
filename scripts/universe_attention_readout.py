@@ -26,7 +26,10 @@ Definitions:
     watchlist.
   - Candidates: watchlist_candidates rows in the window; scans = distinct
     New York dates of scanned_at; per ticker, the number of scans it was
-    returned in, its last scan date and whether it is on the watchlist.
+    scored in (every name with movement >= 15 gets a row, not only the
+    returned shortlist; audit 2026-12-07 13:23 #2), its last scan date and
+    whether it is on the watchlist. The shortlist itself is on the
+    candidate_scan_funnel activity row (returned_tickers) from 12-14 (Monday scans).
 """
 from __future__ import annotations
 
@@ -113,7 +116,8 @@ def render(r: dict, weeks: int, env: str, now: datetime | None = None) -> str:
     if r["off_list"]:
         lines += ["", "Off-list names with activity: " + ", ".join(
             f"{t} ({'/'.join(str(v[k]) for k in _COUNTS)})" for t, v in r["off_list"].items())]
-    lines += ["", f"Candidate scan: {r['n_scans']} scans in the window"]
+    lines += ["", f"Candidate scan: {r['n_scans']} scans in the window; names scored "
+                  f"(movement >= 15; not only the returned shortlist), by scans scored in"]
     if r["candidates"]:
         shown = r["candidates"][:CANDIDATES_SHOWN]
         lines += ["  " + ", ".join(f"{c['ticker']} {c['scans']}/{r['n_scans']}"
@@ -121,7 +125,7 @@ def render(r: dict, weeks: int, env: str, now: datetime | None = None) -> str:
                                    for c in shown)]
         rest = r["candidates"][CANDIDATES_SHOWN:]
         if rest:
-            lines += [f"  ... and {len(rest)} more, each returned in {rest[0]['scans']} "
+            lines += [f"  ... and {len(rest)} more, each scored in {rest[0]['scans']} "
                       f"scans or fewer (--json lists all)"]
     else:
         lines += ["  (no candidates)"]

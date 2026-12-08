@@ -34,11 +34,23 @@ HEADERS = {"User-Agent": BROWSER_USER_AGENT}
 MAX_ITEM_AGE = timedelta(hours=48)
 
 
+def _reraise_soft_limit(e: BaseException) -> None:
+    """Re-raise Celery's soft time limit, which is a plain Exception, so the
+    broad excepts below don't swallow it (audit 2026-12-07 13:23 #1)."""
+    try:
+        from celery.exceptions import SoftTimeLimitExceeded
+    except Exception:
+        return
+    if isinstance(e, SoftTimeLimitExceeded):
+        raise e
+
+
 def _is_seen(item_id: str) -> bool:
     try:
         import db
         return db.is_seen(_SOURCE, item_id)
-    except Exception:
+    except Exception as e:
+        _reraise_soft_limit(e)
         return False
 
 
@@ -81,7 +93,8 @@ def _is_seen_title(title: str) -> bool:
     try:
         import db
         return db.is_seen(_TITLE_SOURCE, _title_key(title))
-    except Exception:
+    except Exception as e:
+        _reraise_soft_limit(e)
         return False
 
 
@@ -106,6 +119,7 @@ def _yfinance_news(ticker: str) -> list[dict]:
     try:
         raw_items = yf.Ticker(ticker).news or []
     except Exception as e:
+        _reraise_soft_limit(e)
         log.debug(f"[{ticker}] yfinance news fetch failed: {e}")
         _note_feed("yfinance", ticker, error=e)
         return []
@@ -440,6 +454,7 @@ def _google_news_rss(ticker: str, company: str = "") -> list[dict]:
         resp.raise_for_status()
         root = ET.fromstring(resp.content)
     except Exception as e:
+        _reraise_soft_limit(e)
         log.debug(f"[{ticker}] Google News RSS fetch failed: {e}")
         _note_feed("google_news", ticker, error=e)
         if _is_429(e):
@@ -536,7 +551,26 @@ def _retry_rate_limited(companies: dict, batch_keys: set, all_items: list) -> No
         _RETRY_PASS = False
 
 
-def poll_once(on_ticker=None) -> list[dict]:
+_POLL_PERIOD_S = 900   # tasks.poll_news runs every 15 min
+
+
+def _pass_order(tickers: list, now_s: float | None = None) -> tuple[list, int]:
+    """The ticker order for a pass that can be cut at a deadline: the list
+    rotated to start a quarter further on each 15-min pass, so a cut skips
+    a different tail each time instead of the same alphabetical one (audit
+    2026-12-07 15:23 #3). Returns (order, start index). Never raises."""
+    try:
+        n = len(tickers)
+        if n < 2:
+            return list(tickers), 0
+        now_s = time.time() if now_s is None else now_s
+        start = (int(now_s // _POLL_PERIOD_S) * max(1, n // 4)) % n
+        return list(tickers[start:]) + list(tickers[:start]), start
+    except Exception:
+        return list(tickers), 0
+
+
+def poll_once(on_ticker=None, deadline_s: float | None = None, first=None) -> list[dict]:
     """
     Fetches new news items for every watchlist ticker from both free sources.
     Deduped persistently across restarts via db.seen_items.
@@ -546,6 +580,18 @@ def poll_once(on_ticker=None) -> list[dict]:
     A raise there is logged and the poll goes on. Every item is still in the
     returned list, including the 429 retry pass's (never given to
     on_ticker), so the caller dispatches what on_ticker did not.
+
+    first: tickers (held names) fetched before the rest when a deadline
+    is set, so a cut never skips them (audit 2026-12-07 17:23 #2).
+
+    deadline_s: the rest starts at a rotating point (_pass_order), and
+    once the loop has run this long, no further ticker is fetched and the
+    429 retry pass is skipped; what was fetched is returned for dispatch,
+    and the skipped tickers go in a later pass (nothing is marked seen
+    before dispatch; a cut larger than a quarter of the list can skip a few
+    names on two passes running). _POLL_TIMES gets start_index, cut_after_s,
+    cut_skipped and cut_tickers, and the cut warning names the skipped
+    tickers (audits 2026-12-07 13:23 #1, 15:23 #3).
     """
     from knowledge_loader import get_all_tickers
     try:
@@ -568,7 +614,29 @@ def poll_once(on_ticker=None) -> list[dict]:
     _POLL_TIMES.clear()
     _FETCHED_AT.clear()
     loop_t0 = _feed_clock()
-    for ticker in get_all_tickers():
+    tickers = list(get_all_tickers())
+    if deadline_s is not None:
+        tickers, _POLL_TIMES["start_index"] = _pass_order(tickers)
+        try:
+            lead = {str(t).upper() for t in (first or ())}
+            if lead:
+                tickers = ([t for t in tickers if t.upper() in lead]
+                           + [t for t in tickers if t.upper() not in lead])
+                _POLL_TIMES["first_n"] = sum(1 for t in tickers if t.upper() in lead)
+        except Exception as e:
+            log.debug(f"news poll held-first order failed: {e}")
+    cut = False
+    for i, ticker in enumerate(tickers):
+        if deadline_s is not None and _feed_clock() - loop_t0 >= deadline_s:
+            cut = True
+            _POLL_TIMES["cut_after_s"] = round(_feed_clock() - loop_t0, 1)
+            _POLL_TIMES["cut_skipped"] = len(tickers) - i
+            _POLL_TIMES["cut_tickers"] = list(tickers[i:])
+            log.warning(f"News poll cut at its deadline ({deadline_s:.0f} s): {i} of "
+                        f"{len(tickers)} tickers fetched (pass start {_POLL_TIMES.get('start_index', 0)}); "
+                        f"the other {len(tickers) - i} go in the next pass: "
+                        f"{', '.join(tickers[i:])}")
+            break
         tick_t0 = _feed_clock()
         fetched = _timed_fetch("yfinance", ticker, _yfinance_news, ticker)
         time.sleep(0.1)
@@ -597,7 +665,8 @@ def poll_once(on_ticker=None) -> list[dict]:
                 on_ticker(ticker, fresh)
             except Exception as e:
                 log.warning(f"[{ticker}] per-ticker news dispatch failed: {type(e).__name__}: {e}")
-    _retry_rate_limited(companies, batch_keys, all_items)
+    if not cut:
+        _retry_rate_limited(companies, batch_keys, all_items)
     if _ENTITY_DROPS:
         log.info(f"News entity filter dropped {sum(_ENTITY_DROPS.values())} Google News item(s) "
                  f"not naming the company: {dict(sorted(_ENTITY_DROPS.items()))}")

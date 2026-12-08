@@ -50,3 +50,36 @@ def test_scan_reports_its_funnel_before_the_cap():
     assert (f["screened"], f["short_history"], f["below_movement"], f["scored"]) == (6, 1, 1, 4)
     assert (f["above_threshold"], f["returned"]) == (4, 2)
     assert f["watchlist_outside_universe"] == 2
+    # All four tie on (composite, movement): two are past the cap and the
+    # shortlist itself is on the row (audit 2026-12-07 13:23 #2, #4).
+    assert f["tied_at_cutoff"] == 2
+    assert extra["returned_tickers"] == [c["ticker"] for c in out["candidates"]]
+    assert len(extra["returned_tickers"]) == 2
+
+
+def _c(t, comp, mov):
+    return {"ticker": t, "composite_score": comp, "movement_score": mov}
+
+
+def test_rank_breaks_composite_ties_by_movement_not_name():
+    """Audit 2026-12-07 13:23 #4: a composite tie went to the alphabetically
+    first name; the higher movement score now ranks first."""
+    rows = [_c("AAA", 60, 20), _c("ZZZ", 60, 35), _c("MMM", 70, 15)]
+    rows.sort(key=cs._rank_key, reverse=True)
+    assert [r["ticker"] for r in rows] == ["MMM", "ZZZ", "AAA"]
+
+
+def test_tied_at_cutoff_counts_only_full_ties_past_the_cap():
+    ranked = [_c("A", 70, 30), _c("B", 60, 20), _c("C", 60, 20), _c("D", 60, 19), _c("E", 60, 20)]
+    assert cs._tied_at_cutoff(ranked, 2) == 2          # C and E tie B; D differs
+    assert cs._tied_at_cutoff(ranked, 1) == 0
+    assert cs._tied_at_cutoff(ranked, 5) == 0           # nothing cut
+    assert cs._tied_at_cutoff(ranked, 0) == 0
+    assert cs._tied_at_cutoff([{"ticker": "X"}] * 3, 1) == 0   # never raises
+
+
+def test_both_scans_run_on_the_ingestion_worker():
+    """Audit 2026-12-07 13:23 #7: neither scan touches IBKR; they held ops forks."""
+    import tasks
+    for name in ("daily-scan", "candidate-scan"):
+        assert tasks.app.conf.beat_schedule[name]["options"]["queue"] == tasks.INGESTION_QUEUE

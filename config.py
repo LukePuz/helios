@@ -1782,6 +1782,18 @@ BREAKEVEN_RTH_ONLY = False
 OLLAMA_KEEP_WARM_ENABLED = True
 OLLAMA_KEEP_WARM_KEEP_ALIVE_S = 600
 
+# GPU-split recovery for the analyst model (tasks._ollama_vram_check; audit
+# 2026-12-07 05:23 #1). Another GPU job held ~33 GB at the 05:00 start, the
+# 72B loaded with 24% of its bytes in VRAM, and keep-warm kept that load
+# alive. Below OLLAMA_VRAM_SHARE_FLOOR, keep-warm stops refreshing it. With
+# no other GPU process the model is unloaded so the next analysis reloads it
+# onto the GPUs (at most once per OLLAMA_VRAM_RECOVERY_THROTTLE_S, sharing
+# the ollama restart throttle key); with another process holding VRAM one
+# throttled alert names it (nothing is killed). Ops only, no trading logic.
+OLLAMA_VRAM_RECOVERY_ENABLED = True
+OLLAMA_VRAM_SHARE_FLOOR = 0.90
+OLLAMA_VRAM_RECOVERY_THROTTLE_S = 900
+
 # Record-only candidate set (agents/screener.py:_wider_tone_record): common
 # negative price and news words that the screener's tone list (_TONE_NEG)
 # doesn't match, mostly past and -ing forms of words it has in the present

@@ -43,7 +43,7 @@ def test_poll_once_stamps_each_ticker_and_clears(monkeypatch):
 
 def test_poll_news_writes_the_record_after_dispatch(monkeypatch):
     order = []
-    monkeypatch.setattr("ingestion.news.poll_once", lambda: [{"ticker": "NVDA", "title": "t"}])
+    monkeypatch.setattr("ingestion.news.poll_once", lambda deadline_s=None, first=None: [{"ticker": "NVDA", "title": "t"}])
     monkeypatch.setattr("knowledge_loader.load_watchlist", lambda: {})
     monkeypatch.setattr(tasks, "_log_ingest_coverage", lambda *a, **k: None)
     monkeypatch.setattr(tasks, "_dispatch_event", lambda e: order.append("dispatch"))
@@ -97,7 +97,7 @@ def _poll_news(monkeypatch, enabled, items_by_ticker, retry_items=()):
     monkeypatch.setattr(config, "NEWS_PER_TICKER_DISPATCH_ENABLED", enabled)
     sent, timing = [], {}
 
-    def fake_poll(on_ticker=None):
+    def fake_poll(on_ticker=None, deadline_s=None, first=None):
         out = []
         for t, items in items_by_ticker.items():
             out += items

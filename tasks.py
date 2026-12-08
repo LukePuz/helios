@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from celery import Celery
+from celery.exceptions import SoftTimeLimitExceeded
 from celery.schedules import crontab
 
 import log_redaction
@@ -637,7 +638,10 @@ app.conf.beat_schedule = {
     "daily-scan": {
         "task":     "tasks.run_daily_scan",
         "schedule": crontab(hour=9, minute=35, day_of_week="mon-fri"),
-        "options":  {"expires": 4 * 3600},
+        # Ingestion worker, not ops: the scan is minutes of HTTP/price work
+        # and never touches IBKR, so it no longer holds an ops fork the stop
+        # and reconcile tasks need (audit 2026-12-07 13:23 #7).
+        "options":  {"queue": INGESTION_QUEUE, "expires": 4 * 3600},
     },
     # Full GICS sector map — 9:45 AM ET, after the overall regime/scan.
     # Pure price/volume signals across all 11 sector ETFs, no LLM involved
@@ -657,7 +661,8 @@ app.conf.beat_schedule = {
     "candidate-scan": {
         "task":     "tasks.run_candidate_scan",
         "schedule": crontab(hour=9, minute=0, day_of_week="mon"),
-        "options":  {"expires": 6 * 3600},
+        # Ingestion worker, as daily-scan above (no IBKR use).
+        "options":  {"queue": INGESTION_QUEUE, "expires": 6 * 3600},
     },
     # Position review — reassess already-held positions for TRIM/EXIT/HOLD,
     # independent of whether a new event happens to fire on one. Added
@@ -6742,10 +6747,19 @@ def _readiness_deferred_due(now=None) -> list[dict] | None:
     None when the read fails. Never raises."""
     try:
         import db
+        from datetime import datetime
         out = []
-        for row in db.get_deferred_entries():
+        rows = db.get_deferred_entries()
+        try:
+            ran = _deferred_state_load(_DEFERRED_RETRY_RAN_KEY) if rows else {}
+        except Exception:
+            ran = {}
+        for row in rows:
             try:
-                due = _deferred_retry_due_at(row).isoformat()
+                # A retry that already ran and left the row FAILED is due for
+                # its re-check, as in the stuck check (audit 05:23 nit).
+                r = ran.get(str(row.get("id")))
+                due = _deferred_retry_due_at(row, datetime.fromisoformat(r) if r else None).isoformat()
             except Exception:
                 due = None
             out.append({"id": row.get("id"), "ticker": row.get("ticker"),
@@ -6754,6 +6768,22 @@ def _readiness_deferred_due(now=None) -> list[dict] | None:
     except Exception as e:
         log.debug(f"pre-open readiness: deferred read failed: {type(e).__name__}")
         return None
+
+
+def _readiness_vram() -> dict:
+    """For the 08:45 readiness check (audit 2026-12-07 05:23 #1): the
+    analyst model's share of bytes in VRAM (None if not loaded or
+    unreadable), the other GPU processes (_gpu_other_apps) and below_floor
+    (share under config OLLAMA_VRAM_SHARE_FLOOR). Never raises."""
+    try:
+        import config
+        from agents import analyst
+        share = (analyst._ollama_ps_state() or {}).get("vram_share")
+        floor = float(getattr(config, "OLLAMA_VRAM_SHARE_FLOOR", 0.90))
+        return {"analyst_vram_share": share, "gpu_other_apps": _gpu_other_apps(),
+                "below_floor": share is not None and share < floor}
+    except Exception:
+        return {}
 
 
 @app.task(name="tasks.pre_open_readiness")
@@ -6789,6 +6819,11 @@ def pre_open_readiness():
             positions = None
         coverage = _stop_coverage(positions, open_orders)
         problems = _readiness_problems(verdict, coverage)
+        vram = _readiness_vram()
+        if vram.get("below_floor"):
+            problems.append(f"analyst model only {vram['analyst_vram_share']:.0%} in GPU memory"
+                            + (" (other GPU processes: " + ", ".join(o["name"] for o in vram["gpu_other_apps"])
+                               + ")" if vram.get("gpu_other_apps") else ""))
         # Sent before the row: in a DB outage (counts_unreadable) the write
         # would fail too, and silence would read as ready (audit 2026-11-08
         # 19:19 #9).
@@ -6803,6 +6838,8 @@ def pre_open_readiness():
                                    {"day": today.isoformat(), "problems": problems, "stop_coverage": coverage,
                                     "canary_failed": verdict.get("failed"), "env": db.TRADING_ENV,
                                     "deferred_due": _readiness_deferred_due(),
+                                    "analyst_vram_share": vram.get("analyst_vram_share"),
+                                    "gpu_other_apps": vram.get("gpu_other_apps"),
                                     "fallback_enabled": bool(getattr(config, "STALE_QUOTE_FALLBACK_ENABLED",
                                                                      False))})
         except Exception as e:
@@ -9390,7 +9427,21 @@ def _log_news_dispatch_timing(items, fetched_at: dict, dispatched_at: dict | Non
         log.warning(f"news dispatch timing record failed: {e}")
 
 
-@app.task(name="tasks.poll_news", bind=True, max_retries=3)
+# A pass normally takes 7-8 min; one ran 1021.9 s through a network outage
+# on 12-07 (audit 2026-12-07 11:23 #4), and with the ingestion pool's 4
+# forks the next pass started beside it. The fetch deadline below ends
+# fetching early and dispatches what was fetched; the soft limit is the
+# backstop (news.py re-raises it through its broad excepts). Items are
+# marked seen only when dispatched, so anything not dispatched is fetched
+# again.
+_POLL_NEWS_SOFT_LIMIT_S = 840
+# poll_once stops fetching new tickers after this, leaving time to dispatch
+# what it has before the soft limit (audit 2026-12-07 13:23 #1).
+_POLL_NEWS_FETCH_DEADLINE_S = 720
+
+
+@app.task(name="tasks.poll_news", bind=True, max_retries=3,
+          soft_time_limit=_POLL_NEWS_SOFT_LIMIT_S, time_limit=_POLL_NEWS_SOFT_LIMIT_S + 45)
 def poll_news(self):
     """Polls free news sources (yfinance + Google News RSS) for the watchlist."""
     try:
@@ -9433,7 +9484,10 @@ def poll_news(self):
             dispatched_at[ticker] = datetime.now(timezone.utc).isoformat()
 
         per_ticker = bool(getattr(config, "NEWS_PER_TICKER_DISPATCH_ENABLED", False))
-        items = poll_once(on_ticker=_on_ticker) if per_ticker else poll_once()
+        dl = _POLL_NEWS_FETCH_DEADLINE_S
+        held = _held_tickers()   # fetched first, so a cut pass never skips them
+        items = (poll_once(on_ticker=_on_ticker, deadline_s=dl, first=held) if per_ticker
+                 else poll_once(deadline_s=dl, first=held))
         log.info(f"News: {len(items)} new item(s)"
                  + (f", {len(sent_ids)} dispatched per ticker" if per_ticker else ""))
         from ingestion import news as _news
@@ -9448,6 +9502,11 @@ def poll_news(self):
         _log_news_dispatch_timing(items, _news._FETCHED_AT,
                                   dispatched_at if per_ticker else None)
         _heartbeat_ok("news", len(items))
+    except SoftTimeLimitExceeded:
+        # No retry: the next scheduled pass starts within a minute or so.
+        log.error(f"poll_news ran past {_POLL_NEWS_SOFT_LIMIT_S} s and was stopped; "
+                  f"the next pass picks up what this one didn't dispatch")
+        _heartbeat_fail("news", f"soft time limit {_POLL_NEWS_SOFT_LIMIT_S} s")
     except Exception as e:
         log.error(f"poll_news failed: {e}")
         _heartbeat_fail("news", str(e))
@@ -14376,6 +14435,191 @@ def restart_ollama_and_alert(reason: str) -> bool:
     return result.returncode == 0
 
 
+# Other processes holding GPU memory count as "foreign" above this many MiB
+# (a desktop session or a small CUDA context holds a few hundred).
+_GPU_FOREIGN_MIN_MIB = 1024
+_GPU_QUERY_TIMEOUT_S = 10
+_OLLAMA_VRAM_ALERT_THROTTLE_S = 1800
+# Process basenames that are ollama's own (never "foreign"). After an ollama
+# upgrade, check the runner's name in nvidia-smi: an unlisted runner counts
+# as foreign, so recovery falls back to alerts and never unloads.
+_GPU_OLLAMA_RUNNERS = frozenset({"ollama", "llama-server", "ollama_llama_server"})
+
+
+def _gpu_other_apps() -> list[dict] | None:
+    """GPU compute processes other than ollama's own runners, from
+    nvidia-smi --query-compute-apps (graphics-only contexts aren't listed),
+    summed per pid across GPUs: [{"pid", "name", "mib"}], largest first.
+    Kept: rows over _GPU_FOREIGN_MIN_MIB, and rows whose memory reads
+    unknown ("[N/A]", mib None), which count as foreign. None when
+    nvidia-smi can't be read. Never raises."""
+    try:
+        import subprocess
+        r = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory",
+                            "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=_GPU_QUERY_TIMEOUT_S)
+        if r.returncode != 0:
+            return None
+        per: dict = {}
+        for line in r.stdout.splitlines():
+            if line.count(",") < 2:
+                continue
+            pid, rest = (x.strip() for x in line.split(",", 1))
+            name, mib = (x.strip() for x in rest.rsplit(",", 1))
+            base = name.rsplit("/", 1)[-1]
+            if base in _GPU_OLLAMA_RUNNERS:
+                continue
+            try:
+                mib = int(float(mib))
+            except ValueError:
+                mib = None
+            e = per.setdefault(pid, {"pid": int(pid) if pid.isdigit() else pid,
+                                     "name": base[:60], "mib": 0})
+            e["mib"] = None if (mib is None or e["mib"] is None) else e["mib"] + mib
+        return sorted((e for e in per.values() if e["mib"] is None or e["mib"] > _GPU_FOREIGN_MIN_MIB),
+                      key=lambda e: -(e["mib"] if e["mib"] is not None else 10 ** 9))
+    except Exception:
+        return None
+
+
+def _gpu_unlisted_mib() -> int | None:
+    """GPU memory in use that no compute process accounts for: the sum of
+    nvidia-smi --query-gpu memory.used minus the sum of every compute app's
+    used_memory (ollama's included). Graphics-type holders (an emulator, a
+    GL/Vulkan app) aren't in --query-compute-apps, so this is how they show
+    (audit 2026-12-07 07:23 #3). Normally ~30 MiB per GPU (desktop and
+    driver). None when unreadable. Never raises."""
+    try:
+        import subprocess
+
+        def _q(args):
+            r = subprocess.run(["nvidia-smi", *args, "--format=csv,noheader,nounits"],
+                               capture_output=True, text=True, timeout=_GPU_QUERY_TIMEOUT_S)
+            if r.returncode != 0:
+                raise RuntimeError("nvidia-smi")
+            return r.stdout.splitlines()
+        used = sum(int(float(x.strip())) for x in _q(["--query-gpu=memory.used"]) if x.strip())
+        apps = 0
+        for line in _q(["--query-compute-apps=pid,used_memory"]):
+            if "," in line:
+                try:
+                    apps += int(float(line.rsplit(",", 1)[1].strip()))
+                except ValueError:
+                    pass
+        return max(0, used - apps)
+    except Exception:
+        return None
+
+
+def _throttle_due(key: str, seconds: float, now) -> bool:
+    """db state key `key` older than `seconds` (or unset/unreadable).
+    Never raises (False on a DB error, so nothing repeats unthrottled)."""
+    try:
+        import db
+        from datetime import datetime as _dt
+        last = db.get_state(key)
+        if not last:
+            return True
+        return (now - _dt.fromisoformat(last)).total_seconds() >= seconds
+    except ValueError:
+        return True
+    except Exception:
+        return False
+
+
+def _ollama_vram_alert(text: str, now) -> None:
+    """One Telegram alert per _OLLAMA_VRAM_ALERT_THROTTLE_S (state key
+    ollama_vram_alert_at), one send attempt (keep-warm's time limit).
+    Never raises."""
+    try:
+        if _throttle_due("ollama_vram_alert_at", _OLLAMA_VRAM_ALERT_THROTTLE_S, now):
+            import alerts
+            import db
+            db.set_state("ollama_vram_alert_at", now.isoformat())
+            alerts._send(text, _max_attempts=1)
+    except Exception as e:
+        log.warning(f"ollama VRAM alert not sent: {type(e).__name__}")
+
+
+def _ollama_vram_check(share, source: str) -> str | None:
+    """What to do about the analyst model's GPU share (config
+    OLLAMA_VRAM_RECOVERY_ENABLED; None when off). None when the share is
+    unknown or at or above OLLAMA_VRAM_SHARE_FLOOR. Below it:
+      - another process holds GPU memory, or nvidia-smi is unreadable: one
+        throttled alert, nothing unloaded ("foreign" / "gpu unknown");
+      - no other process and no unload within 2 x
+        OLLAMA_VRAM_RECOVERY_THROTTLE_S: unload the model (keep_alive 0) so
+        the next analysis reloads it onto the GPUs ("unloaded"), never
+        within OLLAMA_VRAM_RECOVERY_THROTTLE_S of an ollama restart
+        ("throttled"); its own key ollama_vram_unload_at is written only
+        after a successful unload;
+      - still low after a recent unload: escalate to
+        restart_ollama_and_alert (its own 30-min throttle; "restart") once
+        the unload is OLLAMA_VRAM_RECOVERY_THROTTLE_S old, else
+        "throttled".
+    Never raises."""
+    try:
+        import config
+        if not getattr(config, "OLLAMA_VRAM_RECOVERY_ENABLED", False):
+            return None          # off: keep-warm behaves as before
+        floor = float(getattr(config, "OLLAMA_VRAM_SHARE_FLOOR", 0.90))
+        if share is None or share >= floor:
+            return None
+        import db
+        from datetime import datetime as _dt, timezone as _tz
+        now = _dt.now(_tz.utc)
+        pct = f"{share:.0%}"
+        head = (f"⚠️ <b>Analyst model mostly off the GPU</b>\nOnly {pct} of the 72B is in VRAM "
+                f"(floor {floor:.0%}), so verdicts run slowly or time out.")
+        others = _gpu_other_apps()
+        if others is None:
+            log.warning(f"analyst model at {pct} in VRAM ({source}); nvidia-smi unreadable, not unloading")
+            _ollama_vram_alert(head + " GPU processes unreadable (nvidia-smi); check the GPUs.", now)
+            return "gpu unknown"
+        if not others:
+            unlisted = _gpu_unlisted_mib()
+            if unlisted is not None and unlisted > _GPU_FOREIGN_MIN_MIB:
+                # Held by a graphics-type process nvidia-smi doesn't list per
+                # app: alert, never unload or restart (neither can help).
+                others = [{"pid": "?", "name": "unlisted (graphics) GPU memory", "mib": unlisted}]
+        if others:
+            names = ", ".join(f"{o['name']} (pid {o['pid']}, "
+                              + (f"{o['mib'] / 1024:.1f} GB)" if o["mib"] is not None else "memory unknown)")
+                              for o in others[:3])
+            log.warning(f"analyst model at {pct} in VRAM ({source}); other GPU processes: {names}")
+            _ollama_vram_alert(head + f" Other GPU processes: {names}. Stop or pause them; "
+                               "Helios reloads the model once the GPUs are free.", now)
+            return "foreign"
+        throttle = float(getattr(config, "OLLAMA_VRAM_RECOVERY_THROTTLE_S", 900))
+        if not _throttle_due("ollama_restart_at", throttle, now):
+            log.warning(f"analyst model at {pct} in VRAM ({source}); ollama restarted recently, waiting")
+            return "throttled"
+        if not _throttle_due("ollama_vram_unload_at", 2 * throttle, now):
+            # Unloaded recently and still low with nothing else on the GPUs:
+            # an unload doesn't fix it, so escalate to the service restart.
+            if not _throttle_due("ollama_vram_unload_at", throttle, now):
+                return "throttled"
+            log.error(f"analyst model still at {pct} in VRAM ({source}) after an unload: restarting ollama")
+            done = restart_ollama_and_alert(f"72B still at {pct} in VRAM after an unload")
+            return "restart" if done else "throttled"
+        import requests
+        from agents import analyst
+        try:
+            requests.post(f"{analyst.OLLAMA_HOST}/api/generate",
+                          json={"model": analyst.ANALYST_MODEL, "keep_alive": 0},
+                          timeout=_KEEP_WARM_POST_TIMEOUT_S).raise_for_status()
+        except Exception as e:
+            log.error(f"analyst model at {pct} in VRAM ({source}); unload failed: {type(e).__name__}")
+            return "unload failed"
+        db.set_state("ollama_vram_unload_at", now.isoformat())
+        log.warning(f"analyst model at {pct} in VRAM ({source}) with no other GPU process: "
+                    f"unloaded so the next analysis reloads it onto the GPUs")
+        return "unloaded"
+    except Exception as e:
+        log.warning(f"ollama VRAM check failed: {type(e).__name__}")
+        return None
+
+
 @app.task(name="tasks.check_ollama_gpu_health", bind=True, max_retries=0)
 def check_ollama_gpu_health(self):
     """
@@ -14423,6 +14667,13 @@ def check_ollama_gpu_health(self):
 
         if healthy:
             log.info(f"check_ollama_gpu_health: OK ({elapsed:.1f}s)")
+            # A reply doesn't say where the model ran (audit 2026-12-07 05:23 #1).
+            try:
+                from agents import analyst
+                ps = analyst._ollama_ps_state()
+                _ollama_vram_check((ps or {}).get("vram_share"), "periodic check")
+            except Exception as e:
+                log.warning(f"check_ollama_gpu_health: VRAM read failed: {type(e).__name__}")
             return
 
         log.error(f"check_ollama_gpu_health: {ANALYST_MODEL} unresponsive after "
@@ -14467,6 +14718,15 @@ def _ollama_keep_warm_body() -> str:
         ctx = m.get("context_length")
         if ctx != options.get("num_ctx"):
             return f"loaded at another context ({ctx})"   # a ping would force a reload
+        size, vram = m.get("size"), m.get("size_vram")
+        share = (vram / size if isinstance(size, (int, float)) and size > 0
+                 and isinstance(vram, (int, float)) else None)
+        acted = _ollama_vram_check(share, "keep-warm")
+        if acted in ("unloaded", "restart"):
+            # Don't refresh a model just unloaded or being restarted (audit
+            # 2026-12-07 05:23 #1). In the other degraded cases keep it
+            # loaded: an expired 24% load would add a reload to every call.
+            return f"degraded ({share:.0%}, {acted})"
         keep = int(getattr(config, "OLLAMA_KEEP_WARM_KEEP_ALIVE_S", 600))
         resp = requests.post(f"{host}/api/generate",
                              json={"model": model, "stream": False, "keep_alive": f"{keep}s",
@@ -14480,7 +14740,9 @@ def _ollama_keep_warm_body() -> str:
         return f"failed: {type(e).__name__}"
 
 
-@app.task(name="tasks.ollama_keep_warm", ignore_result=True, soft_time_limit=40, time_limit=60)
+# Limits cover the GPU-split escalation (ps 5 s + nvidia-smi 10 s + a
+# service restart up to 30 s + its alert), not just the refresh.
+@app.task(name="tasks.ollama_keep_warm", ignore_result=True, soft_time_limit=90, time_limit=120)
 def ollama_keep_warm():
     """Ops, every 4 min weekdays 05:00-18:56 ET (beat ollama-keep-warm):
     _ollama_keep_warm_body. Logs only what isn't routine."""

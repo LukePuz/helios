@@ -29,7 +29,22 @@ CLASSES = (
      r"\b(?:NT\s+10-[QK]|12b-25)\b"
      r"|\b(?:delay\w*|postpon\w*)\b(?:\s+\S+){0,4}?\s+(?:10-[QK]|quarterly\s+(?:financial\s+)?(?:report|filing)|annual\s+report)\b"
      r"|\b10-[QK]\b(?:\s+\S+){0,2}?\s+(?:delay(?:ed|s)?|late)\b"
-     r"|\bmiss\w*\b(?:\s+\S+){0,2}?\s+10-[QK]\b"),
+     r"|\bmiss\w*\b(?:\s+\S+){0,2}?\s+10-[QK]\b"
+     # The same event without "10-Q" (audit 2026-12-07 15:23 #2): "delayed
+     # SEC filing", "SEC filing delay", "quarterly earnings filing will be
+     # delayed", "Missed an SEC Filing Deadline". Precision first, since a
+     # match can queue a sell-capable review (reviews of d7a97e3c and
+     # dc94d97c): "filing" must follow SEC / quarterly / annual / earnings,
+     # so bare "delays filing", "delayed filing shows ... buy" or "missed
+     # filing deadline" titles (IPO, drug, 13F, lawsuit, tax) stay out, at
+     # the cost of the bare wordings of the real event.
+     r"|(?<!IRS\s)\b(?:delay(?:s|ed|ing)?|postpon(?:e|es|ed|ing)|miss(?:es|ed|ing))\s+"
+     r"(?:its\s+|an?\s+|the\s+)?(?:SEC|quarterly|annual|earnings)\s+filing\b"
+     r"(?!\s+(?:for|of|its|an?|the|season|fee|to|with|on)\b)"
+     r"|(?<!IPO\s)(?<!S-1\s)(?<!FDA\s)(?<!13F\s)(?<!merger\s)(?<!tax\s)(?<!ETF\s)(?<!court\s)"
+     r"\b(?:SEC|quarterly|annual|earnings)\s+filing\s+"
+     r"(?:will\s+be\s+|is\s+|was\s+|being\s+|has\s+been\s+|now\s+)?"
+     r"(?:delay(?:ed)?|postponed)\b"),
     ("internal_controls",
      r"\binternal\s+(?:accounting\s+)?(?:controls?|safeguards?)\b|\bmaterial\s+weakness(?:es)?\b"),
     ("restatement",

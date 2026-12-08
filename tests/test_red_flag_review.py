@@ -53,6 +53,111 @@ def test_ordinary_titles_are_not_red_flags(title):
     assert red_flag.classes(title) == []
 
 
+# Verbatim titles (celery_screen_worker.log, 12-03..12-07) that name the
+# late filing without "10-Q" (audit 2026-12-07 15:23 #2), and filing or
+# deadline titles from the same logs that are about something else.
+FILING_WORDING_TITLES = [
+    "Nvidia shares fall amid delayed SEC filing (NVDA:NASDAQ) - S",
+    "Nvidia says quarterly earnings filing will be delayed - CNBC",
+    "Nvidia stock sinks on SEC filing delay, DOJ investigation, a",
+    "Nvidia Just Missed an SEC Filing Deadline for the First Time",
+]
+# Verbatim, the same event in bare wording: left out on purpose, since a
+# bare "delays filing" / "missed filing deadline" also fits IPO, drug, 13F,
+# lawsuit and disclosure titles (reviews of d7a97e3c and dc94d97c).
+BARE_FILING_TITLES_ACCEPTED_MISSES = [
+    "Nvidia Slides 7.7% on Filing Delay Report, Health Care Ralli",
+    "Nvidia misses filing deadline as investigation widens",
+    "Nvidia Reportedly Delays Filing After Huang's Senate Grillin",
+    "Coherent Sinks 9% as Nvidia\u2019s Missed Filing Hits AI Optics: ",
+    "Cerebras Stock Plummets After Nvidia Filing Delay, NHN Cloud",   # 12-07 16:57:04
+]
+OTHER_FILING_TITLES = [
+    "Amazon Stock (AMZN) Falls 1.7% on Anthropic IPO Filing (Nov ",
+    "A SpaceX Permit Filing Sends Bloom Energy Stock Up 18%",
+    "AST SpaceMobile Sinks 8% as New Offering Filing Revives Dilu",
+    "Tesla Stock (TSLA) Rises 5.2% on EMAG Acquisition Filing (No",
+    "CoreWeave (CRWV) Moves up Deadline for $4.3B Loan Sale as St",
+    "SueWallSt Reminds Shareholders of a Lead Plaintiff Deadline ",
+    "Trump Media Sinks 12% Ahead of Convertible-Note Deadline and",
+    "Seagate Stocks Fall 1.6% as Druckenmiller Filing Shows Stake",
+    "CoreWeave ups fundraising game, new filing offers 7M shares,",
+    "Samsung Stocks Fall 1.75% as Nvidia Filing Jitters Drag Seou",
+]
+
+
+# Synthetic wordings from the review of d7a97e3c: ordinary headline English
+# the corpus doesn't contain yet. Each must stay out of late_filing.
+SYNTHETIC_NOT_LATE_FILING = [
+    "Anthropic IPO filing delayed until 2027, Amazon slips",
+    "SpaceX IPO Filing Delay Weighs on Tesla Stock",
+    "Lilly's FDA filing delayed after manufacturing issue",
+    "Vertex BLA filing delay pushes launch to 2028",
+    "Novo postpones filing for obesity pill approval",
+    "Cerebras delays filing for IPO as Nvidia rallies",
+    "Spirit delays filing for bankruptcy protection",
+    "Nvidia discloses $5B Intel stake in filing late Friday",
+    "Tesla says in SEC filing late Monday it will cut jobs",
+    "Berkshire reveals new Apple sale in a late filing",
+    "Tesla Missouri filing shows plan for new plant",
+    "Intuit falls as IRS delays filing deadline to May",
+    "Apple patent filing delays frustrate suppliers",
+    "Boeing merger filing delayed by EU regulators",
+    "Druckenmiller 13F filing late Tuesday shows Nvidia exit",
+    "Microsoft antitrust filing postponed by judge",
+    "Google delays filing its appeal in ad tech case",
+    "Amazon late filing fee waived by court",
+    "Miss Filing named CFO of Oracle",
+    "Trump Media delays the filing of merger proxy",
+]
+SYNTHETIC_NOT_LATE_FILING += [
+    "Pelosi's delayed filing shows Nvidia buy",
+    "Lawmaker missed filing deadline on Nvidia stock trades",
+    "SEC delays filing deadline for 13F reports",
+    "IRS again delays filing deadline",
+    "Novo delays filing until 2027",
+    "Apple delays filing appeal",
+    "IPO SEC filing delayed",
+    "ETF filing delayed by SEC",
+    "SEC filing delays Solana ETF decision",
+    "SEC filings delayed by government shutdown",
+    "Shutdown delays SEC filings",
+    "8-K filing delayed",
+    "TAX FILING DELAYED",
+]
+SYNTHETIC_LATE_FILING = [
+    "Nvidia annual filing delayed",
+    "Nvidia's SEC filing has been delayed",
+    "Nvidia quarterly filing now delayed until January",
+    "Nvidia delays its SEC filing",
+]
+
+
+@pytest.mark.parametrize("title", SYNTHETIC_NOT_LATE_FILING)
+def test_synthetic_other_filing_wordings_stay_out(title):
+    assert "late_filing" not in red_flag.classes(title)
+
+
+@pytest.mark.parametrize("title", SYNTHETIC_LATE_FILING)
+def test_synthetic_late_filing_wordings_match(title):
+    assert "late_filing" in red_flag.classes(title)
+
+
+@pytest.mark.parametrize("title", BARE_FILING_TITLES_ACCEPTED_MISSES)
+def test_bare_filing_wordings_are_accepted_misses(title):
+    assert "late_filing" not in red_flag.classes(title)
+
+
+@pytest.mark.parametrize("title", FILING_WORDING_TITLES)
+def test_late_filing_without_10q_wording_is_a_red_flag(title):
+    assert "late_filing" in red_flag.classes(title)
+
+
+@pytest.mark.parametrize("title", OTHER_FILING_TITLES)
+def test_other_filings_and_deadlines_are_not_late_filing(title):
+    assert "late_filing" not in red_flag.classes(title)
+
+
 class _Redis:
     def __init__(self, fail=False):
         self.keys, self.fail = {}, fail

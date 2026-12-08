@@ -218,8 +218,69 @@ def _fallback_cause_record(fallback_reason: str, call: dict | None) -> dict:
         cause = call.get("cause") or "unrecorded"
     else:
         cause = fallback_reason
+    load1, ncpu = _cpu_load()
     return {"fallback_cause": cause, "fallback_host": call.get("host"),
-            "fallback_error": call.get("error"), "fallback_elapsed_s": call.get("elapsed_s")}
+            "fallback_error": call.get("error"), "fallback_elapsed_s": call.get("elapsed_s"),
+            # The machine's 1-min load and core count when it fell back: a
+            # starved CPU, not the 7B server, caused the 12-07 05:11-05:54
+            # timeouts (audit 2026-12-07 07:23 #1a).
+            "fallback_load1": load1, "fallback_ncpu": ncpu}
+
+
+def _cpu_load() -> tuple:
+    """(1-min load average rounded to 0.1, CPU count); (None, None) when
+    unreadable. Never raises."""
+    try:
+        return round(os.getloadavg()[0], 1), os.cpu_count()
+    except Exception:
+        return None, None
+
+
+def _top_cpu_processes(n: int = 3) -> list[str]:
+    """The n busiest processes right now as "name NN%", from one top
+    snapshot (bounded at 5 s). [] when unreadable. Never raises."""
+    try:
+        import subprocess
+        # Two frames 0.5 s apart: the first frame's %CPU isn't a recent
+        # interval on every procps version; the last header starts frame 2.
+        r = subprocess.run(["top", "-b", "-n", "2", "-d", "0.5", "-o", "%CPU", "-w", "200"],
+                           capture_output=True, text=True, timeout=5)
+        lines = r.stdout.splitlines()
+        i = max(k for k, ln in enumerate(lines) if ln.lstrip().startswith("PID"))
+        hdr = lines[i].split()
+        ci, ni = hdr.index("%CPU"), hdr.index("COMMAND")
+        out = []
+        for ln in lines[i + 1:]:
+            f = ln.split()
+            if len(f) <= ni or f[ni] == "top":
+                continue
+            out.append(f"{f[ni][:20]} {float(f[ci].replace(',', '.')):.0f}%")
+            if len(out) >= n:
+                break
+        return out
+    except Exception:
+        return []
+
+
+# The fallback alert names the CPU above this share of the core count.
+_CPU_BUSY_SHARE = 0.5
+
+
+def _fallback_alert_cause() -> str:
+    """The alert's last clause: the CPU when the load is above
+    _CPU_BUSY_SHARE of the core count ("busy"; "saturated" above it), since
+    other work starves the 7B, which runs on the CPU; else the 7B server.
+    Never raises."""
+    load1, ncpu = _cpu_load()
+    if load1 is not None and ncpu and load1 > _CPU_BUSY_SHARE * ncpu:
+        # The 7B's threads stall when any core is taken, so a busy CPU (not
+        # only a saturated one) can time it out (audit 2026-12-07 09:23 #3).
+        top = ", ".join(_top_cpu_processes())
+        word = "saturated" if load1 > ncpu else "busy"
+        return (f"the CPU is {word} (load {load1:.0f} on {ncpu} cores"
+                + (f"; busiest: {top}" if top else "") + "); stop other CPU work")
+    return ("check the 7B model server"
+            + (f" (load {load1:.0f} on {ncpu} cores)" if load1 is not None and ncpu else ""))
 
 
 def _post_generate(host: str, prompt: str) -> str:
@@ -1246,7 +1307,7 @@ def _note_keyword_fallback(reason: str, now=None) -> bool:
                         f"{_FALLBACK_ALERT_WINDOW_S // 60} min (last: {reason}). Its new_fact "
                         f"is empty, so the new-fact gate blocks news-path OPEN/ADD unless a "
                         f"new-fact item from {_new_fact_window_phrase()} exists; "
-                        f"check the 7B model server") is None:
+                        f"{_fallback_alert_cause()}") is None:
             return False
         db.set_state(alert_key, now.isoformat())
         return True
@@ -1449,6 +1510,14 @@ def screen(event: dict) -> dict:
             result["provenance"]["filing_lag_tag"] = filing_lag_record(title, result.get("new_fact"))
         except Exception as e:
             result["provenance"]["filing_lag_tag"] = {"error": type(e).__name__}
+        # Record only (agents/dated_event.py; option W1 of the held dated-
+        # events design): the dates, weekdays and event words a title names
+        # (None for every other title; no I/O).
+        try:
+            from agents.dated_event import dated_event_record
+            result["provenance"]["dated_event"] = dated_event_record(title)
+        except Exception as e:
+            result["provenance"]["dated_event"] = {"error": type(e).__name__}
         # Record only: the same title screened for another ticker in the last
         # TITLE_XTICKER_WINDOW_MIN minutes, and whether the outcomes disagree
         # (agents/title_xticker.py; one Redis round trip, after the 7B reply).

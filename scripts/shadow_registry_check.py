@@ -394,6 +394,13 @@ STAGES = (
      "switch": None, "writer": ("agents/screener.py", '"filing_lag_tag"'),
      "expect_rows": "always",
      "sources": ((_SIG, "provenance ? 'filing_lag_tag'"),)},
+    # On the provenance of every screen (agents/screener.py, from
+    # agents/dated_event.py): the dates and weekdays a title names; null on
+    # most.
+    {"stage": "dated_event", "card": "dates, weekdays and event words a screened title names",
+     "switch": None, "writer": ("agents/screener.py", '"dated_event"'),
+     "expect_rows": "always",
+     "sources": ((_SIG, "provenance ? 'dated_event'"),)},
     # On the decision of every SCREENED_IN and SCREENED_OUT row (agents/crew.py:
     # published_at_fields): the feed's published_at as given, with its status
     # ("absent" on sources that don't set it).

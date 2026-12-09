@@ -10497,8 +10497,12 @@ def _ladder_stale_bars(now=None) -> dict:
         return {"error": type(e).__name__}
 
 
+_LADDER_STALE_WAITS = 2        # retries while today's bars are missing
+_LADDER_STALE_WAIT_S = 600     # 17:15 -> 17:25 -> 17:35 (price history retries at +5 min)
+
+
 @app.task(name="tasks.refresh_trade_ladder", bind=True, max_retries=2)
-def refresh_trade_ladder(self):
+def refresh_trade_ladder(self, waited=0):
     """Nightly per-ticker trade ladder (2026-09-13, swing-trading redesign)
     -- technical rungs (swings/MAs/base/volume-nodes/gaps) + valuation
     layer (fair value, tier). Scheduled after refresh-price-history and
@@ -10506,14 +10510,27 @@ def refresh_trade_ladder(self):
     not yesterday's. Write-only: this stage doesn't gate or size anything
     itself, see agents/setup_gates.py (SETUP_GATES_ENABLED) for the
     consumer side."""
+    fresh = _ladder_stale_bars()
+    retries = getattr(self.request, "retries", 0) or 0
+    waited = int(waited or 0)
+    if fresh.get("stale") and waited < _LADDER_STALE_WAITS:
+        # Audit 2026-12-08 13:23 #6: price history ends ~17:09 (6 min before
+        # this run), later after a retry. Wait for the session's bars rather
+        # than build on yesterday's; the last attempt builds anyway.
+        log.warning(f"Trade ladder: {len(fresh['stale'])} of {fresh['tickers']} tickers have no "
+                    f"bar for the {fresh['session']} session yet; waiting {_LADDER_STALE_WAIT_S}s "
+                    f"(attempt {waited + 1} of {_LADDER_STALE_WAITS + 1}): " + ", ".join(fresh["stale"][:20]))
+        # Waits are counted in `waited`, not against the two error retries
+        # (review of 0bb210d3).
+        raise self.retry(countdown=_LADDER_STALE_WAIT_S, kwargs={"waited": waited + 1},
+                         max_retries=retries + 1)
     try:
         from agents.trade_ladder import refresh_all_ladders
-        fresh = _ladder_stale_bars()
         if fresh.get("error"):
             log.warning(f"Trade ladder: bar-freshness check unavailable ({fresh['error']}); ladder still built")
         elif fresh.get("stale"):
             log.warning(f"Trade ladder: {len(fresh['stale'])} of {fresh['tickers']} tickers have no "
-                        f"bar for the {fresh['session']} session yet (log-only, ladder still built): "
+                        f"bar for the {fresh['session']} session yet (after {waited} waits; ladder still built): "
                         + ", ".join(fresh["stale"][:20]))
         count = refresh_all_ladders()
         log.info(f"Trade ladder refreshed: {count} tickers updated")
@@ -10521,7 +10538,7 @@ def refresh_trade_ladder(self):
     except Exception as e:
         log.error(f"refresh_trade_ladder failed: {e}")
         _heartbeat_fail("trade_ladder", str(e))
-        raise self.retry(exc=e, countdown=300)
+        raise self.retry(exc=e, countdown=300, kwargs={"waited": waited}, max_retries=waited + 2)
 
 
 @app.task(name="tasks.refresh_sp500_history", bind=True, max_retries=2)

@@ -507,6 +507,15 @@ STAGES = (
      "switch": "TONE_WIDER_SHADOW_ENABLED", "expect_rows": "conditional",
      "trigger": (_SIG, "signal = 'SCREENED_OUT' AND provenance->>'held' = 'true'"),
      "sources": ((_SIG, "jsonb_typeof(provenance->'would_override_wider_tone') = 'object'"),)},
+    # On a held name's SCREENED_OUT row (agents/screener.py:
+    # _held_own_name_record, audit 2026-12-08 11:23 #4); null on every other
+    # screener row. Always on, no switch.
+    {"stage": "held_own_name", "card": "held name's screened-out own-name item and its material-news "
+                                       "words (record only)",
+     "switch": None, "writer": ("agents/screener.py", '"held_own_name_shadow"'),
+     "expect_rows": "conditional",
+     "trigger": (_SIG, "signal = 'SCREENED_OUT' AND provenance->>'held' = 'true'"),
+     "sources": ((_SIG, "jsonb_typeof(provenance->'held_own_name_shadow') = 'object'"),)},
     # On a held name's 72B verdict row (agents/stale_catalyst.py); a held
     # review (decision.held_review) always is one, so those rows trigger it.
     {"stage": "stale_catalyst_streak", "card": "held position's run of stale-catalyst verdicts",

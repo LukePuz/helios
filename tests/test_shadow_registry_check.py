@@ -36,7 +36,7 @@ BY_STAGE = {st["stage"]: st for st in src.STAGES}
 # The registry's stage count. A batch that adds a stage edits this line and
 # the two "of N stages" texts in test_text_marks_* (with len(always) when an
 # "always" stage is added).
-EXPECTED_STAGES = 75
+EXPECTED_STAGES = 76   # +held_own_name (audit 2026-12-08 11:23 #4)
 
 
 # ── sessions and dates ──────────────────────────────────────────────────────
@@ -471,7 +471,7 @@ def test_text_marks_silent_and_not_recording():
     assert "VERDICT_VOTE_SHADOW_ENABLED=False (not recording)" in text
     always = [st["stage"] for st in src.STAGES if st["expect_rows"] == "always"]
     assert len(always) == 21
-    assert f"{len(always)} silent, 0 alarm of 75 stages." in text
+    assert f"{len(always)} silent, 0 alarm of 76 stages." in text
     assert "no trigger yet" in text
     assert "no switch" in text
     assert "$" not in text
@@ -491,7 +491,7 @@ def test_text_marks_alarm_and_a_triggered_silent_stage():
     assert by["hwm_guard"]["alarm"] is True
     assert by["risk_subcheck_fail"]["alarm"] is True
     assert by["stop_above_market_guard"]["alarm"] is True
-    assert "1 silent, 3 alarm of 75 stages." in text
+    assert "1 silent, 3 alarm of 76 stages." in text
 
 
 def test_json_is_serialisable():

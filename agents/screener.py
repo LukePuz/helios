@@ -992,6 +992,48 @@ def _wider_tone_pattern(words) -> tuple:
     return _WIDER_TONE_CACHE[words]
 
 
+# Material-news words for _held_own_name_record (record only; audit
+# 2026-12-08 11:23 #4: held IONQ's "Signs Three-Year Agreement With Notch
+# Compute" was screened out as no new fact). Not read by any gate.
+_HELD_MATERIAL_TERMS = re.compile(
+    r"\b(signs?|signed|agreements?|contracts?|award(?:s|ed)?|partnerships?|partners with|"
+    r"orders?|deals?|selected|wins|won|acquir(?:es|ed|ing)|acquisitions?|approv(?:al|ed|es)|"
+    r"guidance|raises|launch(?:es|ed)?)\b", re.I)
+
+
+def _held_own_name_record(result: dict, ticker: str, title: str, held: bool) -> dict | None:
+    """Record only (audit 2026-12-08 11:23 #4): for a held name's item still
+    screened out after _held_negative_override, whether its title names the
+    company and which material-news words it holds, so a review rule for a
+    held name's own good news can be counted before anyone picks one. Keys:
+      title_names_company: _title_names_ticker (None when unreadable);
+      material_terms: _HELD_MATERIAL_TERMS matches, lower case, first-seen
+        order, at most 5;
+      would_review_own_name: title_names_company is True;
+      would_review_material: that and at least one material term;
+      new_fact: the 7B's judgment as recorded (None for keyword fallback).
+    None unless held and still screened out. Nothing reads it: the override,
+    its cooldown and routing are unchanged (Luke's, G57). Never raises."""
+    try:
+        if not held or result.get("relevant"):
+            return None
+        names = _title_names_ticker(ticker, title)
+        terms = []
+        for m in _HELD_MATERIAL_TERMS.finditer(title or ""):
+            w = m.group(0).lower()
+            if w not in terms:
+                terms.append(w)
+            if len(terms) == 5:
+                break
+        return {"title_names_company": names, "material_terms": terms,
+                "would_review_own_name": names is True,
+                "would_review_material": names is True and bool(terms),
+                "new_fact": result.get("new_fact")}
+    except Exception as e:
+        log.debug(f"[{ticker}] held own-name record failed: {e}")
+        return {"error": type(e).__name__}
+
+
 def _wider_tone_record(result: dict, ticker: str, source: str, title: str,
                        held: bool) -> dict | None:
     """Record only (roadmap 04eg, audit 2026-11-24-1256 #6): for a held
@@ -1460,6 +1502,7 @@ def screen(event: dict) -> dict:
     _held_negative_override(result, ticker, source, title, held)
     held_negative_shadow = _would_pass_held_negative(result, event, source, title, held)
     wider_tone_shadow = _wider_tone_record(result, ticker, source, title, held)   # record only
+    held_own_name_shadow = _held_own_name_record(result, ticker, title, held)   # record only
     # Held name + red-flag title (late filing, internal controls, restatement,
     # auditor change): one hold/trim/exit review per class per day
     # (agents/red_flag.py). None unless held and matched.
@@ -1526,6 +1569,9 @@ def screen(event: dict) -> dict:
             # tone words added (config.TONE_NEG_WIDER_CANDIDATES)? None
             # unless held and still screened out.
             "would_override_wider_tone": wider_tone_shadow,
+            # Record only: a held name's screened-out own-name item, and its
+            # material-news words (audit 2026-12-08 11:23 #4). None otherwise.
+            "held_own_name_shadow": held_own_name_shadow,
             "red_flag": red_flag_rec,
             "opinion_shadow": opinion_shadow,
             "catalyst_shadow": catalyst_shadow,

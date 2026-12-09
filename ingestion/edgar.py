@@ -640,12 +640,67 @@ LATE_FILING_FORMS = ("NT 10-Q", "NT 10-K")
 _LATE_FILING_KEY = "helios:late_filing_notice:{accession}"
 
 
+_LATE_FILING_REVIEW_KEY = "helios:late_filing_review:{accession}"
+
+
+def _notice_review_on() -> bool:
+    try:
+        import config
+        return bool(getattr(config, "RED_FLAG_EDGAR_NOTICE_ENABLED", False))
+    except Exception:
+        return False
+
+
+def _late_filing_red_flag(ticker: str, form: str, accession: str | None = None,
+                          redis=None) -> dict | None:
+    """The red-flag late_filing review for a held name's NT notice (audit
+    2026-12-08 15:23 #2a), when config.RED_FLAG_EDGAR_NOTICE_ENABLED is on;
+    None when off. Same queue, key and review as a late-filing headline, so
+    whichever comes first in a session is the one review. Only NT 10-Q and
+    NT 10-K queue (an NT 10-K/A or NT 10-KT is the same event again). The
+    accession is marked done (_LATE_FILING_REVIEW_KEY, 30 days) only when a
+    review was queued or the session's review already exists, so a failed
+    attempt is retried at the next poll (review of f10214c3). Never raises."""
+    try:
+        if not _notice_review_on():
+            return None
+        if form not in LATE_FILING_FORMS:
+            return {"queued": None, "skipped": "amendment_or_transition_form"}
+        if redis is None:
+            import stop_lock
+            redis = stop_lock._redis()
+        key = _LATE_FILING_REVIEW_KEY.format(accession=accession) if accession else None
+        if key and redis.get(key):
+            return {"queued": None, "skipped": "notice_already_queued"}
+        from agents import red_flag
+        title = (f"{ticker} filed {form} (Form 12b-25, notice of late filing"
+                 + (f"; SEC accession {accession})" if accession else ")"))
+        out = red_flag.maybe_queue(ticker, title, held=True, names_ticker=True, redis=redis)
+        out = dict(out) if out else {"queued": None, "skipped": "no_match_or_off"}
+        if key and (out.get("queued") or out.get("skipped") == "already_reviewed_today"):
+            redis.set(key, "1", ex=30 * 86400)
+        return out
+    except Exception as e:
+        return {"queued": None, "skipped": f"error {type(e).__name__}"}
+
+
+def _held_strict(ticker: str):
+    """True / False from position_stops, None when the read fails."""
+    try:
+        import db
+        return db.get_position_stop(ticker, strict=True) is not None
+    except Exception:
+        return None
+
+
 def _late_filing_notices(ticker: str, data: dict, tz=None, write=None, seen=None) -> list:
     """Record only (audit 2026-12-04 11:23 #1, roadmap 04hb): NT 10-Q / NT
     10-K filings accepted within _MAX_AGE_HOURS, one activity_feed row each
     (stage late_filing_notice: form, accession, accepted_at, held), once
     per accession (a Redis key, 30 days). Not routed to the screener or the
-    analyst; whether they should be is Luke's (04hb b/c). Never raises."""
+    analyst; whether they should be is Luke's (04hb b/c). With
+    RED_FLAG_EDGAR_NOTICE_ENABLED on, a held name's notice also queues the
+    red-flag late_filing review (_late_filing_red_flag). Never raises."""
     out = []
     try:
         rows = _parse_submissions(data, wanted=LATE_FILING_FORMS, tz=tz)
@@ -659,24 +714,39 @@ def _late_filing_notices(ticker: str, data: dict, tz=None, write=None, seen=None
         if write is None:
             import db
             write = db.log_activity
+        on = _notice_review_on()
         for r in rows:
             try:
                 if seen(r["accession"]):
+                    if on and _held_strict(ticker):
+                        # Recorded already; retry a review not yet queued
+                        # (held unknown or queue failed at an earlier poll).
+                        flag = _late_filing_red_flag(ticker, r["actual_form"], r["accession"])
+                        if flag and flag.get("queued"):
+                            log.warning(f"[{ticker}] late filing notice {r['accession']}: "
+                                        f"red-flag review queued on retry")
                     continue
             except Exception:
                 pass            # Redis down: record anyway (a repeat row beats a missed notice)
             held = None
-            try:
-                import db
-                held = db.get_position_stop(ticker) is not None
-            except Exception:
-                pass
+            if on:
+                held = _held_strict(ticker)
+            else:
+                try:
+                    import db
+                    held = db.get_position_stop(ticker) is not None
+                except Exception:
+                    pass
             rec = {"form": r["actual_form"], "accession": r["accession"],
                    "accepted_at": r["accepted_at"].isoformat() if r["accepted_at"] else None,
                    "held": held}
+            if held and on:
+                rec["red_flag"] = _late_filing_red_flag(ticker, r["actual_form"], r["accession"])
             write("late_filing_notice", ticker, f"{r['actual_form']} filed ({'held' if held else 'not held'})",
                   "negative", extra=rec)
-            log.info(f"[{ticker}] late filing notice: {r['actual_form']} {r['accession']} (record only)")
+            log.info(f"[{ticker}] late filing notice: {r['actual_form']} {r['accession']} "
+                     + (f"(red-flag review: {rec['red_flag'].get('queued') or rec['red_flag'].get('skipped')})"
+                        if isinstance(rec.get("red_flag"), dict) else "(record only)"))
             out.append(rec)
     except Exception as e:
         log.debug(f"EDGAR: late filing notice record failed for {ticker}: {type(e).__name__}")

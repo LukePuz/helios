@@ -1380,6 +1380,13 @@ PLAN_LEVEL_REVIEW_ENABLED = os.getenv("PLAN_LEVEL_REVIEW_ENABLED", "false").lowe
 # nothing is matched or queued.
 RED_FLAG_REVIEW_ENABLED = os.getenv("RED_FLAG_REVIEW_ENABLED", "true").lower() == "true"
 
+# An EDGAR NT 10-Q / NT 10-K (Form 12b-25) on a held name queues the same
+# red-flag late_filing review (same per-class per-session key, so a headline
+# and the notice give one review). Off: the notice only records
+# (late_filing_notice). A new trigger for an existing review, so Luke's
+# (roadmap 04hb option b, audit 2026-12-08 15:23 #2a).
+RED_FLAG_EDGAR_NOTICE_ENABLED = False
+
 # Record only: on the same watch_plan_levels tick, one plan_compiled_hit
 # activity row the first time the price or calendar crosses one of the plan's
 # compiled levels (structural_stop, t1, t2, add_trigger, time_stop), which

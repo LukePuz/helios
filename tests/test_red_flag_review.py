@@ -61,6 +61,8 @@ FILING_WORDING_TITLES = [
     "Nvidia says quarterly earnings filing will be delayed - CNBC",
     "Nvidia stock sinks on SEC filing delay, DOJ investigation, a",
     "Nvidia Just Missed an SEC Filing Deadline for the First Time",
+    # Plural (audit 2026-12-08 13:23 #1), verbatim from celery_screen_worker.log 12-08 12:53.
+    "Nvidia (NVDA) CEO Testimony And Delayed SEC Filings Put Gove",
 ]
 # Verbatim, the same event in bare wording: left out on purpose, since a
 # bare "delays filing" / "missed filing deadline" also fits IPO, drug, 13F,
@@ -790,3 +792,136 @@ def test_review_8d612e3a_shapes_stay_pinned(title):
     from agents import screener
     assert red_flag.classes(title), title
     assert screener._red_flag_unattributed("NVDA", title) is None
+
+
+@pytest.mark.parametrize("title", [
+    # Verbatim from celery_screen_worker.log 12-08: plural "filings" that are not a delay,
+    # and a deadline that has not been missed.
+    "We Analyzed 13F Filings: 5 Most Popular AI Stocks on Wall St",
+    "We Found a Use for AI: SEC Filings",
+    "Nvidia Is Supposed to Submit Its 10-Q Filing by Dec. 9. Here",
+    # Market-wide plurals stay out (synthetic).
+    "Government shutdown delayed SEC filings for hundreds of firms",
+    "Shutdown delayed SEC filings, agency says",
+    "Shutdown delays SEC filings",
+    "SEC filings delayed by government shutdown",
+    # Review of 2b3b81db (adversarial): bare "its reports / its filings".
+    "Nvidia delays its reports on Blackwell shipment progress",
+    "Labor Department delays its reports on jobs and inflation; Nvidia slips",
+    "Nvidia delays its filings in antitrust court case",
+    "Nvidia Stock Falls As BLS Delays Its Reports During Shutdown",
+    "EDGAR outage delayed SEC filings for thousands of companies, including Nvidia",
+    "Nvidia ETF issuers face delayed SEC filings review amid shutdown",
+    # Possessive or disclosure shapes (another filer's late disclosure about Nvidia).
+    "Pelosi's delayed SEC filings show Nvidia buy",
+    "Hedge funds' delayed quarterly filings show big Nvidia bets",
+    "Insider's delayed SEC filings reveal Nvidia stock sales",
+    "Nvidia slips as shutdown-delayed SEC filings pile up",
+    "Why delayed SEC filings are a red flag: lessons for investors",
+    "Delayed quarterly filings showed Berkshire trimmed Nvidia stake",
+    "Shutdown has delayed SEC filings, Nvidia says in note",
+    "Government shutdown has delayed SEC filings; what it means for Nvidia stock",
+])
+def test_plural_filings_that_are_not_one_filers_delay_do_not_match(title):
+    assert "late_filing" not in red_flag.classes(title)
+
+
+@pytest.mark.parametrize("title", ["Nvidia Delays Its Quarterly Filings",
+                                   "Nvidia postpones its SEC filings",
+                                   "Delayed quarterly filings weigh on Nvidia",
+                                   "Delayed SEC filings topple Nvidia stock",
+                                   "Delayed SEC filings force Nvidia to seek Nasdaq extension",
+                                   "Nvidia Gets Nasdaq Notice After Delayed Quarterly Filings"])
+def test_plural_filing_wordings_match(title):
+    assert "late_filing" in red_flag.classes(title)
+
+
+@pytest.mark.parametrize("title", [
+    # Audit 2026-12-08 15:23 #2b: not filing the periodic report on time.
+    "Nvidia fails to file quarterly report", "Nvidia Won't File 10-Q On Time",
+    "Nvidia won’t file 10-K on time", "Nvidia Late With 10-Q",
+    "Nvidia failed to timely file its 10-K", "Nvidia is unable to file the 10-Q",
+    "Nvidia will not timely file its 10-Q", "Nvidia did not file 10-Q by the deadline",
+    "Nvidia fails to file 10-Q on time: What's next for the stock?", "Nvidia Late With 10-Q. Time to sell?",
+    "Is Nvidia in trouble? Chipmaker fails to file 10-Q", "Nvidia expects to be late with 10-K",
+    "Nvidia will be late with its 10-Q",
+])
+def test_not_filing_on_time_wordings_match(title):
+    assert red_flag.classes(title) == ["late_filing"]
+
+
+@pytest.mark.parametrize("title", [
+    "Investors fail to file tax returns", "Company won't file lawsuit", "Late with taxes? File now",
+    "Nvidia will not file suit against rival", "Fund fails to file 13F on time",
+    "Doesn't plan to file for bankruptcy", "Late with quarterly estimated taxes",
+    # Review of 89da28ac: no on-time qualifier, negations, questions, subsidiaries.
+    "Nvidia will not file 10-K after going private",
+    "Nvidia will not file its annual report as it deregisters shares",
+    "Nvidia won't file 10-Q after merger closes, delisting planned",
+    "Nvidia did not file 10-K yet; due Friday", "Nvidia will not file 10-Q until after earnings call",
+    "Nvidia won't file 10-K early this year",
+    "Nvidia did not file a 10-Q for the stub period, and that's normal",
+    "Nvidia will not file quarterly report under new SEC semiannual rule",
+    "Nvidia never late with 10-K in 20 years", "Nvidia was not late with its 10-Q, CFO says",
+    "Nvidia has never failed to file a 10-K on time",
+    "Late on 10-K? Here's what investors should know",
+    "What happens when a company fails to file its 10-K?",
+    "Nvidia unit fails to file annual report with Companies House",
+    "Nvidia's India arm failed to file annual report, fined by regulator",
+    # Review of 09569699: reassurance wordings during a late-filing scare.
+    "Nvidia won't be late with 10-K, CFO says", "Nvidia will not be late with its 10-Q",
+    "Nvidia not expected to be late with 10-K", "Nvidia unlikely to be late with 10-Q, analyst says",
+    "Nvidia no longer late on 10-K after filing today", "Nvidia rarely late with 10-K",
+    "Nvidia no longer unable to file 10-Q after auditor signs off",
+    "Why did Nvidia fail to file its 10-K?",
+])
+def test_file_wordings_without_the_periodic_report_do_not_match(title):
+    assert "late_filing" not in red_flag.classes(title)
+
+
+@pytest.mark.parametrize("title", [
+    # Audit 2026-12-08 17:23 #2b: the report was filed; the event is resolving.
+    "Nvidia Files 10-Q After Delay", "Nvidia finally files delayed 10-Q",
+    "Nvidia submits its long-delayed 10-Q", "Nvidia filed its quarterly report after delay",
+    "Nvidia completes overdue 10-K",
+])
+def test_a_filed_report_is_not_a_late_filing_flag(title):
+    assert "late_filing" not in red_flag.classes(title)
+
+
+@pytest.mark.parametrize("title", [
+    "Nvidia files NT 10-Q", "NVDA filed NT 10-K (Form 12b-25, notice of late filing; SEC accession 1)",
+    "Nvidia delays 10-Q filing", "Nvidia Late With 10-Q",
+    # Review of 39142143: a real delay is never hidden by a filed phrase.
+    "Nvidia still has not filed its delayed 10-Q", "Nvidia hasn't filed its delayed 10-Q",
+    "Nvidia says it has not filed 10-Q, delays 10-Q", "Nvidia never filed 10-Q, shares halted over delayed 10-Q",
+    "Nvidia not yet filed 10-Q; 10-Q delayed", "Nvidia has not filed 10-Q, delayed 10-Q now two weeks late",
+    "Nvidia delays 10-Q after AMD files 10-Q", "AMD files 10-Q on time while Nvidia delays 10-Q",
+    "Nvidia delays 10-Q; Dell files 10-K", "Super Micro filed its delayed 10-K; now Nvidia delays 10-Q",
+    "Nvidia, which filed 10-K late last year, delays 10-Q again", "Nvidia delays 10-Q, a year after it filed 10-K late",
+    "Nvidia Filed Its 10-Q Late Last Quarter. Now It's Delaying the 10-K",
+    "Nvidia files 10-Q, warns 10-K will be delayed", "Nvidia files 10-K late; 10-Q delayed too",
+    "Nvidia files 10-Q/A; delays 10-K", "Why Nvidia delayed its 10-Q after it filed its annual report in March",
+    "Nvidia unable to file 10-Q, last filed 10-Q in August", "Nvidia files the 10-Q late notice with SEC",
+    "Nvidia filed 10-Q extension request, delays 10-Q",
+    "Nvidia delays 10-Q until audit committee completes the quarterly report review",
+    "Nvidia delays 10-Q, says it will file once auditor completes 10-Q review",
+    "If Nvidia files 10-Q late, shares could fall",
+    # Delta review of c21ba60d: the notice in words, and questions.
+    "Nvidia files 10-Q delay notice", "Nvidia has just filed 10-Q delay notice",
+    "Nvidia files 10-Q delay notification with SEC", "Nvidia Files 10-Q Delay With SEC",
+    "Nvidia files 10-Q delay request", "Nvidia files 10-Q delay extension", "Nvidia files 10-Q delayed notice",
+    "Nvidia files 10-Q late-filing notice", "Nvidia files 10-Q late-filing extension",
+    "Nvidia files 10-Q late filing notification", "Nvidia files 10-K late notification",
+    "Nvidia submits 10-Q late-filing form", "Nvidia files 10-Q late form with SEC",
+    "Nvidia filed 10-Q delay, citing audit",
+    "Has Nvidia filed its delayed 10-Q?", "Has Nvidia Filed Its Delayed 10-Q Yet?",
+    "Nvidia filed its delayed 10-Q? Not so fast", "Nvidia hasnt filed its delayed 10-Q",
+    "Nvidia denies it filed 10-Q late",
+])
+def test_a_late_filing_notice_or_delay_still_matches(title):
+    assert "late_filing" in red_flag.classes(title)
+
+
+def test_a_filed_report_keeps_other_classes():
+    assert red_flag.classes("Nvidia files 10-Q late, discloses material weakness") == ["internal_controls"]

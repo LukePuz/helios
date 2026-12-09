@@ -44,7 +44,38 @@ CLASSES = (
      r"|(?<!IPO\s)(?<!S-1\s)(?<!FDA\s)(?<!13F\s)(?<!merger\s)(?<!tax\s)(?<!ETF\s)(?<!court\s)"
      r"\b(?:SEC|quarterly|annual|earnings)\s+filing\s+"
      r"(?:will\s+be\s+|is\s+|was\s+|being\s+|has\s+been\s+|now\s+)?"
-     r"(?:delay(?:ed)?|postponed)\b"),
+     r"(?:delay(?:ed)?|postponed)\b"
+     # Plural, company-specific forms only (audit 2026-12-08 13:23 #1: "CEO
+     # Testimony And Delayed SEC Filings Put Gove..."). A market-wide plural
+     # ("Shutdown delays SEC filings", "SEC filings delayed by government
+     # shutdown") stays out: "delayed" before the noun (not followed by
+     # "for/of/across ..."), or "its" plus SEC / quarterly / annual / earnings
+     # after the verb (review of 2b3b81db: bare "delays its reports" matched
+     # jobs-report and court-filing titles).
+     r"|(?<!shutdown\s)(?<!-)(?<!'s\s)(?<!s'\s)(?<!\u2019s\s)(?<!s\u2019\s)(?<!of\s)(?<!with\s)(?<!by\s)(?<!has\s)(?<!have\s)"
+     r"\bdelayed\s+(?:SEC|quarterly|annual|earnings)\s+filings\b"
+     r"(?!\s+(?:for|of|at|across|from|review|reviews|to|with|on|show|shows|showed|reveal|reveals|revealed|"
+     r"raise|raises|raised|pile|piles|create|creates|push|pushes|include|includes|are|is)\b)"
+     r"(?!\s*:)"
+     r"|\b(?:delay(?:s|ed|ing)?|postpon(?:e|es|ed|ing))\s+its\s+(?:SEC|quarterly|annual|earnings)\s+filings\b"
+     # Not filing on time (audit 2026-12-08 15:23 #2b): "fails to file its
+     # quarterly report", "Won't File 10-Q On Time", "Late With 10-Q". The
+     # object must be the periodic report (10-Q/10-K, "quarterly report";
+     # bare "annual report" left out: subsidiaries' Companies House filings).
+     # "will not / won't / did not file" needs an on-time qualifier
+     # ("will not file 10-K after going private" stays out); no negation
+     # before it ("never late with 10-K", "won't be late with", "no longer");
+     # no question in the same clause (reviews of 89da28ac, 09569699).
+     r"|(?<!never\s)(?<!not\s)(?<!n't\s)(?<!n\u2019t\s)(?<!no\slonger\s)"
+     r"\b(?:fail(?:s|ed|ing)?\s+to|unable\s+to)\s+(?:timely\s+)?file\s+"
+     r"(?:its\s+|the\s+|a\s+)?(?:10-[QK]|quarterly\s+report)\b(?![^?.:;]*\?)"
+     r"|\b(?:won['\u2019]?t|will\s+not|did\s+not|didn['\u2019]?t)\s+(?:timely\s+file\s+"
+     r"(?:its\s+|the\s+|a\s+)?(?:10-[QK]|quarterly\s+report)\b"
+     r"|file\s+(?:its\s+|the\s+|a\s+)?(?:10-[QK]|quarterly\s+report)\s+"
+     r"(?:on\s+time|by\s+(?:the\s+)?deadline|in\s+time)\b)(?![^?.:;]*\?)"
+     r"|(?<!never\s)(?<!not\s)(?<!n't\s)(?<!n\u2019t\s)(?<!no\slonger\s)(?<!rarely\s)"
+     r"(?<!not\sbe\s)(?<!n't\sbe\s)(?<!n\u2019t\sbe\s)(?<!unlikely\sto\sbe\s)(?<!not\sexpected\sto\sbe\s)"
+     r"\blate\s+(?:with|on|in\s+filing)\s+(?:its\s+|the\s+)?10-[QK]\b(?![^?.:;]*\?)"),
     ("internal_controls",
      r"\binternal\s+(?:accounting\s+)?(?:controls?|safeguards?)\b|\bmaterial\s+weakness(?:es)?\b"),
     ("restatement",
@@ -62,8 +93,60 @@ LABELS = {
     "restatement": "a restatement of reported results",
     "auditor_change": "an auditor change",
 }
-CLASSES_SHA = hashlib.sha256("\n".join("\t".join(c) for c in CLASSES).encode()).hexdigest()[:12]
+# A title that says the report was filed is the event resolving, not a red
+# flag ("Nvidia Files 10-Q After Delay", "finally files delayed 10-Q"): it
+# removes late_filing (audit 2026-12-08 17:23 #2b), but only when the filed
+# phrase opens its own clause with no negation, condition or past reference
+# in front of it, is not "10-Q review/extension/notice/request" or a /A,
+# and no late_filing phrase is left in the rest of the title (another
+# company's filing or an older one never hides a new delay; review of
+# 39142143). An NT 10-Q/10-K (the notice) is not a filed report.
+LATE_FILING_RESOLVED = (
+    r"\b(?:files|filed|submits|submitted)\s+(?:its\s+|the\s+)?"
+    r"(?:long[-\s]?)?(?:delayed\s+|late\s+|overdue\s+|belated\s+)?"
+    r"(?:10-[QK]|quarterly\s+report|annual\s+report)\b"
+    r"(?!\s*/)(?!\s+(?:delay\w*|late[-\s]+filing)\b)"
+    r"(?!(?:\s+\S+){0,2}?\s+(?:review|reviews|extension|notice|notification|request|form|deadline|audit)\b)"
+    r"(?![^?.:;]*\?)")
+_RESOLVED_PREFIX_BLOCK = (
+    r"\b(?:not|never|yet|if|when|whether|unless|once|which|who|after|before|until|since|last|"
+    r"unable|fails?|failed|to|will|would|could|may|might|should|can|cannot|has|have|did|is|"
+    r"hasnt|havent|didnt|neither|nor|no|without|denies|denied)\b|n['\u2019]t\b")
+CLASSES_SHA = hashlib.sha256(("\n".join("\t".join(c) for c in CLASSES)
+                              + "\nresolved\t" + LATE_FILING_RESOLVED
+                              + "\nresolved_prefix\t" + _RESOLVED_PREFIX_BLOCK).encode()).hexdigest()[:12]
 _RX = tuple((name, re.compile(rx, re.I)) for name, rx in CLASSES)
+_RESOLVED_RX = re.compile(LATE_FILING_RESOLVED, re.I)
+_RESOLVED_PREFIX_RX = re.compile(_RESOLVED_PREFIX_BLOCK, re.I)
+_CLAUSE_BREAK = re.compile(r"[;,.:!?\u2014\u2013|]")
+
+
+def _late_filing_resolved(t: str) -> bool:
+    """True when the title's late_filing match is only the report being
+    filed (LATE_FILING_RESOLVED, in a clause of its own with a plain
+    subject) and no late_filing phrase is left once those spans are cut."""
+    try:
+        return _late_filing_resolved_inner(t)
+    except Exception:
+        return False      # never hide a match on an error
+
+
+def _late_filing_resolved_inner(t: str) -> bool:
+    spans = []
+    for m in _RESOLVED_RX.finditer(t):
+        starts = [x.end() for x in _CLAUSE_BREAK.finditer(t, 0, m.start())]
+        prefix = t[(starts[-1] if starts else 0):m.start()]
+        if _RESOLVED_PREFIX_RX.search(prefix) or len(prefix.split()) > 6:
+            continue
+        spans.append((m.start(), m.end()))
+    if not spans:
+        return False
+    rest, last = [], 0
+    for a, b in spans:
+        rest.append(t[last:a]); last = b
+    rest.append(t[last:])
+    late = dict(_RX)["late_filing"]
+    return not late.search(" | ".join(rest))
 _KEY_TTL_S = 36 * 3600    # floor; _key_ttl keeps a key through its session day
 
 
@@ -71,7 +154,10 @@ def classes(title) -> list:
     """Red-flag classes the title matches, in CLASSES order. Never raises."""
     try:
         t = str(title or "")
-        return [name for name, rx in _RX if rx.search(t)]
+        found = [name for name, rx in _RX if rx.search(t)]
+        if "late_filing" in found and _late_filing_resolved(t):
+            found.remove("late_filing")
+        return found
     except Exception:
         return []
 

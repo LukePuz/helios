@@ -72,10 +72,29 @@ CLASSES = (
      r"|\b(?:won['\u2019]?t|will\s+not|did\s+not|didn['\u2019]?t)\s+(?:timely\s+file\s+"
      r"(?:its\s+|the\s+|a\s+)?(?:10-[QK]|quarterly\s+report)\b"
      r"|file\s+(?:its\s+|the\s+|a\s+)?(?:10-[QK]|quarterly\s+report)\s+"
-     r"(?:on\s+time|by\s+(?:the\s+)?deadline|in\s+time)\b)(?![^?.:;]*\?)"
+     r"(?:on\s+time|by\s+(?:the\s+)?deadline|before\s+(?:the\s+)?deadline|in\s+time)\b)(?![^?.:;]*\?)"
      r"|(?<!never\s)(?<!not\s)(?<!n't\s)(?<!n\u2019t\s)(?<!no\slonger\s)(?<!rarely\s)"
      r"(?<!not\sbe\s)(?<!n't\sbe\s)(?<!n\u2019t\sbe\s)(?<!unlikely\sto\sbe\s)(?<!not\sexpected\sto\sbe\s)"
-     r"\blate\s+(?:with|on|in\s+filing)\s+(?:its\s+|the\s+)?10-[QK]\b(?![^?.:;]*\?)"),
+     r"\blate\s+(?:with|on|in\s+filing)\s+(?:its\s+|the\s+)?10-[QK]\b(?![^?.:;]*\?)"
+     # Standard wordings of the event (audit 2026-12-08 19:23 #2b): the
+     # Nasdaq notice press-release title ("Receives Nasdaq Notice Regarding
+     # Late Filing of Form 10-Q"), Form 12b-25's own name ("Notification of
+     # Late Filing"), "will not meet ... 10-Q deadline", an extension for the
+     # report, "needs more time to file", "pushes back quarterly report",
+     # "misses SEC deadline". Same negation and question guards.
+     r"|(?<!after\s)(?<!following\s)(?<!for\s)(?<!penalty\s)(?<!penalties\s)(?<!after\sthe\s)(?<!after\sits\s)"
+     r"(?<!following\sthe\s)(?<!following\sits\s)(?<!for\sthe\s)(?<!for\sits\s)(?<!cured\s)(?<!cures\s)(?<!resolves\s)"
+     r"(?<!resolved\s)(?<!no\s)(?<!No\s)\blate\s+filing\s+of\s+(?:its\s+|the\s+)?(?:(?:annual|quarterly)\s+report\s+on\s+)?(?:Form\s+)?10-[QK]\b"
+     r"(?!\s+(?:cured|resolved)\b)(?![^?.:;]*\?)"
+     r"|\bnotification\s+of\s+late\s+filing\b(?![^?.:;]*\?)"
+     r"|\b(?:will\s+not|won['\u2019]?t|does\s+not\s+expect\s+to|doesn['\u2019]?t\s+expect\s+to|unable\s+to)\s+meet\s+"
+     r"(?:its\s+|the\s+|an?\s+)?(?:10-[QK]|quarterly\s+report|annual\s+report|SEC\s+filing|SEC)\s+(?:filing\s+)?deadline\b"
+     r"(?!\s+(?:for|to|on|in)\s+(?:\S+\s+){0,3}?(?:proxy|13[FDG]|comment|letters?|rules?|ETFs?|respond|response|reply|disclos\w+|nominat\w+|polic(?:y|ies)|Wells|subpoena|settlement|Form\s+(?:[348]|S-\d|N-\w+)|XBRL|tagging|stake|clearing|T\+1)\b)(?![^?.:;]*\?)"
+     r"|(?<!never\s)(?<!not\s)(?<!n't\s)(?<!n\u2019t\s)(?<!no\slonger\s)\b(?:seek(?:s|ing)?|sought|request(?:s|ed|ing)?|get(?:s|ting)?|got|granted|wins?|won)\s+(?:an?\s+|more\s+)?(?:SEC\s+|Nasdaq\s+|NYSE\s+)?"
+     r"extension\s+(?:for|on|to\s+file)\s+(?:its\s+|the\s+)?(?:Form\s+)?(?:10-[QK]|quarterly\s+report|annual\s+report)\b(?![^?.:;]*\?)"
+     r"|(?<!never\s)(?<!not\s)(?<!n't\s)(?<!n\u2019t\s)(?<!no\slonger\s)\bneeds?\s+more\s+time\s+to\s+file\s+(?:its\s+|the\s+)?(?:Form\s+)?(?:10-[QK]|quarterly\s+report|annual\s+report)\b(?![^?.:;]*\?)"
+     r"|(?<!never\s)(?<!not\s)(?<!n't\s)(?<!n\u2019t\s)(?<!no\slonger\s)\bpush(?:es|ed|ing)?\s+back\s+(?:its\s+|the\s+)?(?:Form\s+)?(?:10-[QK]|quarterly\s+report|annual\s+report)\b(?![^?.:;]*\?)"
+     r"|(?<!never\s)(?<!not\s)(?<!n't\s)(?<!n\u2019t\s)(?<!no\slonger\s)(?<!avoid\s)(?<!avoids\s)(?<!avoided\s)(?<!avoiding\s)\bmiss(?:es|ed|ing)?\s+(?:its\s+|the\s+|an?\s+)?SEC\s+(?:filing\s+|reporting\s+)?deadline\b(?!\s+(?:for|to|on|in)\s+(?:\S+\s+){0,3}?(?:proxy|13[FDG]|comment|letters?|rules?|ETFs?|respond|response|reply|disclos\w+|nominat\w+|polic(?:y|ies)|Wells|subpoena|settlement|Form\s+(?:[348]|S-\d|N-\w+)|XBRL|tagging|stake|clearing|T\+1)\b)(?![^?.:;]*\?)"),
     ("internal_controls",
      r"\binternal\s+(?:accounting\s+)?(?:controls?|safeguards?)\b|\bmaterial\s+weakness(?:es)?\b"),
     ("restatement",
@@ -106,18 +125,30 @@ LATE_FILING_RESOLVED = (
     r"(?:long[-\s]?)?(?:delayed\s+|late\s+|overdue\s+|belated\s+)?"
     r"(?:10-[QK]|quarterly\s+report|annual\s+report)\b"
     r"(?!\s*/)(?!\s+(?:delay\w*|late[-\s]+filing)\b)"
-    r"(?!(?:\s+\S+){0,2}?\s+(?:review|reviews|extension|notice|notification|request|form|deadline|audit)\b)"
+    r"(?!(?!\s+(?:a\s+day\s+|days\s+|hours\s+|weeks?\s+)?(?:after|following)\b)(?:\s+\S+){0,2}?\s+(?:review|reviews|extension|notice|notification|request|form|deadline|audit)\b)"
     r"(?![^?.:;]*\?)")
 _RESOLVED_PREFIX_BLOCK = (
     r"\b(?:not|never|yet|if|when|whether|unless|once|which|who|after|before|until|since|last|"
     r"unable|fails?|failed|to|will|would|could|may|might|should|can|cannot|has|have|did|is|"
     r"hasnt|havent|didnt|neither|nor|no|without|denies|denied)\b|n['\u2019]t\b")
+_RESOLVED_TAIL_PATTERN = (
+    r"\s+(?:(?:a|one|two|three|several)\s+(?:day|days|hours?|weeks?)\s+)?(?:after|following)\s+"
+    r"(?:its\s+|the\s+|an?\s+|a\s+brief\s+)?"
+    r"(?:missing|getting|seeking|winning|receiving|requesting|pushing|delaying|postponing|"
+    r"NT\s+10-[QK]|notification\s+of\s+late\s+filing|nasdaq\s+notice|late[-\s]filing\s+notice|extension|delay)\b"
+    r"(?:(?!\s+(?:but|and|as|while|though|yet|amid|with|now|still)\b)[^;,.:!?|\u2014\u2013])*")
 CLASSES_SHA = hashlib.sha256(("\n".join("\t".join(c) for c in CLASSES)
                               + "\nresolved\t" + LATE_FILING_RESOLVED
-                              + "\nresolved_prefix\t" + _RESOLVED_PREFIX_BLOCK).encode()).hexdigest()[:12]
+                              + "\nresolved_prefix\t" + _RESOLVED_PREFIX_BLOCK
+                              + "\nresolved_tail\t" + _RESOLVED_TAIL_PATTERN).encode()).hexdigest()[:12]
 _RX = tuple((name, re.compile(rx, re.I)) for name, rx in CLASSES)
 _RESOLVED_RX = re.compile(LATE_FILING_RESOLVED, re.I)
 _RESOLVED_PREFIX_RX = re.compile(_RESOLVED_PREFIX_BLOCK, re.I)
+# The filed phrase's own back-reference ("files 10-Q after missing SEC
+# deadline", "... following Notification of Late Filing", "... after getting
+# extension"): a gerund or a notice noun right after "after/following", not
+# a new subject ("files 10-K after Super Micro delays 10-Q" keeps its match).
+_RESOLVED_TAIL_RX = re.compile(_RESOLVED_TAIL_PATTERN, re.I)
 _CLAUSE_BREAK = re.compile(r"[;,.:!?\u2014\u2013|]")
 
 
@@ -138,7 +169,11 @@ def _late_filing_resolved_inner(t: str) -> bool:
         prefix = t[(starts[-1] if starts else 0):m.start()]
         if _RESOLVED_PREFIX_RX.search(prefix) or len(prefix.split()) > 6:
             continue
-        spans.append((m.start(), m.end()))
+        end = m.end()
+        tail = _RESOLVED_TAIL_RX.match(t, end)
+        if tail:
+            end = tail.end()
+        spans.append((m.start(), end))
     if not spans:
         return False
     rest, last = [], 0

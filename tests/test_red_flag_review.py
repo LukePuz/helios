@@ -925,3 +925,82 @@ def test_a_late_filing_notice_or_delay_still_matches(title):
 
 def test_a_filed_report_keeps_other_classes():
     assert red_flag.classes("Nvidia files 10-Q late, discloses material weakness") == ["internal_controls"]
+
+
+@pytest.mark.parametrize("title", [
+    # Audit 2026-12-08 19:23 #2b: standard wordings of the event.
+    "NVIDIA Receives Nasdaq Notice Regarding Late Filing of Form 10-Q",
+    "Nvidia receives notice regarding late filing of annual report on Form 10-K",
+    "Nvidia Files Notification of Late Filing", "Nvidia needs more time to file 10-Q",
+    "Nvidia Won't File 10-Q Before Deadline", "Nvidia pushes back quarterly report",
+    "Nvidia misses SEC deadline", "Nvidia Will Not Meet 10-Q Deadline",
+    "Nvidia Seeks Extension For 10-Q Filing", "Nvidia gets SEC extension on quarterly report",
+])
+def test_standard_late_filing_wordings_match(title):
+    assert red_flag.classes(title) == ["late_filing"]
+
+
+@pytest.mark.parametrize("title", [
+    "Nvidia will meet 10-Q deadline, CFO says", "Nvidia does not need more time to file 10-Q",
+    "Nvidia never missed an SEC deadline", "Will Nvidia seek extension for 10-Q?",
+    "Nvidia did not push back quarterly report", "Penalties for late filing? What to know",
+    "SEC extends deadline for comment letters", "Nvidia seeks extension for tax filing",
+    "Congress pushes back budget report", "Nvidia regains compliance after late filing of Form 10-Q",
+])
+def test_standard_wording_lookalikes_do_not_match(title):
+    assert "late_filing" not in red_flag.classes(title)
+
+
+@pytest.mark.parametrize("title", [
+    # Review of bd49a4fe: resolved and non-periodic "SEC deadline" titles.
+    "Nvidia files 10-Q after missing SEC deadline", "Nvidia files 10-Q a day after missing SEC deadline",
+    "Nvidia files 10-Q following Notification of Late Filing",
+    "Nvidia files 10-Q after getting extension for quarterly report",
+    "Nvidia files 10-Q after pushing back quarterly report", "Nvidia avoids missing SEC deadline",
+    "Nvidia regains compliance after its late filing of Form 10-Q",
+    "Nvidia regains compliance following the late filing of Form 10-Q",
+    "Nvidia Regains Compliance With Nasdaq; Late Filing of Form 10-Q Cured",
+    "Nvidia resolves late filing of 10-Q", "No late filing of 10-Q, Nvidia says",
+    "Nvidia misses SEC deadline to respond to comment letter", "Tesla misses SEC deadline for proxy statement",
+    "Nvidia will not meet SEC deadline for climate disclosure rule", "SEC fee for the late filing of Form 10-Q",
+])
+def test_resolved_and_non_periodic_deadline_titles_do_not_match(title):
+    assert "late_filing" not in red_flag.classes(title)
+
+
+@pytest.mark.parametrize("title", [
+    "NVIDIA Receives Nasdaq Notice Regarding Late Filing of Quarterly Report on Form 10-Q",
+    "Nvidia misses SEC deadline for 10-Q", "Nvidia misses SEC deadline to file quarterly report",
+    "Nvidia misses SEC deadline in blow to investors", "Nvidia will not meet SEC deadline for annual report",
+    "Nvidia files 10-K after Super Micro delays 10-Q", "AMD files 10-Q; Nvidia misses SEC deadline",
+    "Nvidia files annual report but pushes back 10-Q", "Nvidia files 10-K late, now will not meet 10-Q deadline",
+    "Nvidia has filed its 10-K but needs more time to file 10-Q",
+])
+def test_real_events_beside_a_filed_phrase_still_match(title):
+    assert "late_filing" in red_flag.classes(title)
+
+
+@pytest.mark.parametrize("title", [
+    # Delta review of 1aafe4c9: a new event after a conjunction, and real
+    # "SEC deadline" objects.
+    "Nvidia files 10-K after delay but misses SEC deadline for 10-Q",
+    "Nvidia files 10-K after missing deadline and now delays 10-Q",
+    "Nvidia files 10-K following extension but needs more time to file 10-Q",
+    "Nvidia files 10-K after delay as it pushes back 10-Q", "Nvidia files 10-K after delay while 10-Q delayed",
+    "Nvidia files annual report after getting extension and will not meet 10-Q deadline",
+    "Nvidia files 10-K after delaying it twice and now seeks extension for 10-Q",
+    "Nvidia files 10-Q after delay as AMD delays 10-K",
+    "Nvidia misses SEC deadline for third-quarter report", "Nvidia misses SEC deadline for Q3 report",
+    "Nvidia misses SEC deadline for financial report", "Nvidia misses SEC deadline for second time",
+    "Nvidia misses SEC deadline on Tuesday", "Nvidia misses SEC deadline to submit 10-Q",
+])
+def test_conjoined_events_and_report_deadlines_match(title):
+    assert "late_filing" in red_flag.classes(title)
+
+
+@pytest.mark.parametrize("title", [
+    "Nvidia misses SEC deadline for annual meeting proxy", "Nvidia misses SEC deadline for filing proxy statement",
+    "Nvidia misses SEC deadline on quarterly 13F", "Coinbase won't meet SEC deadline in Wells notice response",
+])
+def test_non_periodic_sec_deadlines_do_not_match(title):
+    assert "late_filing" not in red_flag.classes(title)

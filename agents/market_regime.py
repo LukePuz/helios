@@ -813,6 +813,64 @@ def _regime_shadow_200(ticker: str, live_raws: dict, live_score: float, live_reg
     return rec
 
 
+# Record-only (audit 2026-12-11 19:20 #2): when FRED's VIXCLS is missing,
+# volatility scores Neutral (12-10: Neutral all session through the CPI
+# selloff after a FRED 500). This records what the score and label would
+# have been on the cached live ^VIX (helios:vix_live, kept fresh by
+# tasks.cache_live_vix), so a fallback can be judged before it touches a
+# gate. Lives at signals.volatility.vix_live_fallback; never in notes,
+# reasoning, missing_inputs, drivers or risks; the research panel's
+# SIGNALS_SKIP leaves it out of its slice; the analyst prompt reads none of it.
+VIX_LIVE_FALLBACK_KEY = "helios:vix_live"
+VIX_LIVE_FALLBACK_MAX_AGE_S = 300
+
+
+def _vix_live_fallback_record(raws: dict, trend_raw, breadth_raw, live_score, live_regime,
+                              now=None, cache_get=None) -> dict:
+    """{"status", "vix_live", "vix_live_at", "volatility_score", "score",
+    "regime", "live_score", "live_regime"}. status: ok, no_cache, stale
+    (older than 5 min), the cached fetch's own error, or read_error:<Type>.
+    Scores are filled only on ok. Never raises."""
+    rec = {"status": None, "vix_live": None, "vix_live_at": None, "volatility_score": None,
+           "score": None, "regime": None, "live_score": live_score, "live_regime": live_regime}
+    try:
+        now = now or datetime.now(timezone.utc)
+        try:
+            if cache_get is None:
+                import json
+                import redis
+                client = redis.Redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0"),
+                                              socket_timeout=0.5, socket_connect_timeout=0.5)
+                raw = client.get(VIX_LIVE_FALLBACK_KEY)
+                c = json.loads(raw) if raw else None
+            else:
+                c = cache_get()
+        except Exception as e:
+            rec["status"] = f"read_error:{type(e).__name__}"
+            return rec
+        if not c:
+            rec["status"] = "no_cache"
+            return rec
+        rec["vix_live_at"] = c.get("at")
+        age = (now - datetime.fromisoformat(c["at"])).total_seconds()
+        if age > VIX_LIVE_FALLBACK_MAX_AGE_S:
+            rec["status"] = "stale"
+            return rec
+        if c.get("vix") is None:
+            rec["status"] = c.get("error") or "none"
+            return rec
+        v = float(c["vix"])
+        vol_raw, _ = _score_volatility(v, trend_raw, breadth_raw)
+        weighted = sum(r * _WEIGHTS[k] for k, r in raws.items() if k != "volatility") \
+            + vol_raw * _WEIGHTS["volatility"]
+        sc = _normalize(weighted)
+        rec.update(status="ok", vix_live=v, volatility_score=vol_raw, score=sc,
+                   regime=_regime_from_score(sc))
+    except Exception as e:
+        rec["error"] = type(e).__name__
+    return rec
+
+
 # ---------------------------------------------------------------------------
 # Main assessment function
 # ---------------------------------------------------------------------------
@@ -1041,6 +1099,13 @@ def assess_regime(*, record_shadow: bool = True) -> dict:
         live_bars=spy_bars, vix=vix, breadth_proxy=breadth_from_proxy) if record_shadow else None
     if shadow is not None:
         packet["signals"]["trend"]["shadow_200"] = shadow
+
+    if vix is None:
+        fb = _vix_live_fallback_record({name: raw for name, (raw, _) in scores_map.items()},
+                                       trend_raw, breadth_raw, score, regime)
+        packet["signals"]["volatility"]["vix_live_fallback"] = fb
+        log.info(f"Regime VIX fallback shadow: {fb.get('status')}, live VIX {fb.get('vix_live')}, "
+                 f"would score {fb.get('score')} ({fb.get('regime')}) vs {score} ({regime})")
 
     # --- Persist to DB ---
     try:

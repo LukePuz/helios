@@ -188,6 +188,13 @@ def _instrument_source_health(sender=None, **_):
         source_health.instrument()
     except Exception as e:
         log.warning(f"source health instrument failed: {type(e).__name__}: {e}")
+    # FRED: one retry after a 5xx, also from outside ingestion/macro.py
+    # (ingestion/fred_retry.py). Independent of the source-health switch.
+    try:
+        from ingestion import fred_retry
+        fred_retry.install()
+    except Exception as e:
+        log.warning(f"FRED retry install failed: {type(e).__name__}: {e}")
 
 
 @worker_process_shutdown.connect
@@ -10281,6 +10288,85 @@ def _plan_cross_section_components(v: dict | None, snapshot_day) -> dict:
     return out
 
 
+def _log_book_plans(now=None) -> int:
+    """Record only (BOOK_PLAN_RECORD_ENABLED): once per trading day, after
+    the nightly price refresh, the target books (books/planner.py:
+    portfolio, industry pairs, rank long-short; each scorer, each industry
+    grouping) at the live account size (the latest portfolio snapshot) and
+    at the counterfactual sizes. One activity_feed row per (book, scorer,
+    grouping), stage book_plan, dedup by shadow_key
+    {env}:{date}:{book}:{scorer}:{grouping}. DB and file reads only (the
+    S&P 500 cache may refresh from Wikipedia, as elsewhere); no broker call;
+    nothing is queued or traded. Returns rows written. Never raises."""
+    try:
+        import config
+        if not getattr(config, "BOOK_PLAN_RECORD_ENABLED", False):
+            return 0
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+        import db
+        from config import TRADING_ENV
+        from market_calendar import NYSE_HOLIDAYS
+        from knowledge_loader import get_all_tickers, get_etf_tickers
+        from agents.analyst import shadow_versions
+        from books import planner
+        now = now or datetime.now(timezone.utc)
+        day = now.astimezone(ZoneInfo("America/New_York")).date()
+        if day.weekday() >= 5 or day in NYSE_HOLIDAYS:
+            return 0
+        snapshot_date = day.isoformat()
+        done = db.get_activity_shadow_keys("book_plan")
+        if done is None:
+            log.warning(f"book plans {snapshot_date} skipped: the dedup read failed")
+            return 0
+        watch = list(get_all_tickers())
+        etfs = set(get_etf_tickers())
+        verdicts = db.get_latest_verdicts(days=planner.VERDICT_MAX_AGE_DAYS, tickers=watch)
+        info = db.get_industry_beta_bulk(watch)
+        if verdicts is None or info is None:
+            log.warning(f"book plans {snapshot_date} skipped: the verdict or fundamentals read failed")
+            return 0
+        bars = db.get_price_history_bulk(watch + [planner.BETA_BENCHMARK], days=planner.BETA_LOOKBACK + 5)
+        if not bars:
+            log.warning(f"book plans {snapshot_date} skipped: no cached bars")
+            return 0
+        try:
+            from ingestion.sp500_universe import get_sp500_constituents
+            sp = get_sp500_constituents() or {}
+        except Exception as e:
+            log.warning(f"book plans: S&P 500 classification unavailable ({e})")
+            sp = {}
+        groupings = {
+            "gics": {t: sp[t]["gics_sub_industry"] for t in watch
+                     if t in sp and sp[t].get("gics_sub_industry")},
+            "yahoo": {t: v["industry"] for t, v in info.items() if v.get("industry")},
+        }
+        hist = db.get_portfolio_history(limit=1)
+        live_nav = hist[-1]["total_value"] if hist else None
+        records = planner.build_records(verdicts, groupings, bars, live_nav, now=now, exclude=etfs)
+        versions = shadow_versions()
+        written = 0
+        for rec in records:
+            key = f"{TRADING_ENV}:{snapshot_date}:{rec['book']}:{rec['scorer']}:{rec['grouping']}"
+            if key in done:
+                continue
+            live = rec["sizes"].get("live") or {}
+            extra = {"snapshot_date": snapshot_date, "shadow_key": key, "env": TRADING_ENV,
+                     "live_size_known": "live" in rec["sizes"], **versions, **rec}
+            msg = (f"book plan {snapshot_date}: {rec['book']} / {rec['scorer']}"
+                   f"{' / ' + rec['grouping'] if rec['grouping'] else ''}: "
+                   f"{live.get('n_long', 0)} long, {live.get('n_short', 0)} short at the live size")
+            if db.log_activity("book_plan", "", msg, "neutral", extra):
+                written += 1
+            else:
+                log.warning(f"book plans {snapshot_date}: write failed at {key}; stopping")
+                break
+        return written
+    except Exception as e:
+        log.warning(f"book plans failed: {e}")
+        return 0
+
+
 def _log_plan_cross_section(now=None) -> int:
     """Log-only (audit 2026-11-03 01:29 #5): each ticker is judged alone,
     so nothing records the held and candidate names side by side. Once per
@@ -10423,7 +10509,7 @@ def _log_plan_cross_section(now=None) -> int:
 
 @app.task(name="tasks.refresh_price_history", bind=True, max_retries=2)
 def refresh_price_history(self):
-    """Nightly refresh of the price_history cache (watchlist + SPY/QQQ)."""
+    """Nightly refresh of the price_history cache (watchlist + SPY/QQQ/XLK)."""
     try:
         from ingestion.price_history import refresh_all_price_history
         count = refresh_all_price_history()
@@ -10454,6 +10540,11 @@ def refresh_price_history(self):
         except Exception as e:
             hooks["plan_cross_section"] = "failed"
             log.warning(f"plan cross-section hook failed: {e}")
+        try:
+            hooks["book_plans"] = _log_book_plans()   # record only; never fails this task
+        except Exception as e:
+            hooks["book_plans"] = "failed"
+            log.warning(f"book plans hook failed: {e}")
         try:
             hooks["tranche2_shadow"] = _check_tranche2_shadow()   # log-only; never fails this task
         except Exception as e:
@@ -11276,7 +11367,7 @@ def watch_plan_levels():
 def take_portfolio_snapshot(self):
     """
     Takes a portfolio snapshot and logs to Supabase for the dashboard.
-    Also snapshots SPY/QQQ (via yfinance — free, no extra IBKR market data
+    Also snapshots SPY/QQQ/XLK (via yfinance — free, no extra IBKR market data
     lines) alongside it, so the equity curve can be compared to a real
     benchmark instead of only a flat starting-dollar-value line.
     """
@@ -11289,7 +11380,7 @@ def take_portfolio_snapshot(self):
         benchmark = {}
         try:
             import yfinance as yf
-            for sym in ("SPY", "QQQ"):
+            for sym in ("SPY", "QQQ", "XLK"):
                 price = yf.Ticker(sym).fast_info.last_price
                 if price:
                     benchmark[sym] = float(price)

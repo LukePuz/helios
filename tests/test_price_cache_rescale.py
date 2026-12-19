@@ -209,8 +209,8 @@ def test_nightly_refresh_goes_through_store_bars():
          patch("ingestion.price_history._fetch_bars", return_value=[_bar(DATES[0], 1.0)]), \
          patch("ingestion.price_history._store_bars", return_value=1) as sb, \
          patch("ingestion.price_history.time.sleep"):
-        assert ph.refresh_all_price_history() == 3      # SNDK, SPY, QQQ
-    assert [c.args[0] for c in sb.call_args_list] == ["SNDK", "SPY", "QQQ"]
+        assert ph.refresh_all_price_history() == 4      # SNDK, SPY, QQQ, XLK
+    assert [c.args[0] for c in sb.call_args_list] == ["SNDK", "SPY", "QQQ", "XLK"]
 
 
 def test_sp500_refresh_goes_through_store_bars():

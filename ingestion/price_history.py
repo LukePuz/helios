@@ -19,7 +19,7 @@ import yfinance as yf
 
 log = logging.getLogger(__name__)
 
-BENCHMARK_TICKERS = ["SPY", "QQQ"]
+BENCHMARK_TICKERS = ["SPY", "QQQ", "XLK"]   # XLK: sector benchmark (tech-heavy book)
 
 
 def _fetch_bars(ticker: str, period: str = "1y") -> list[dict]:

@@ -359,6 +359,16 @@ def _no_scan_tier_funnel(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_book_plan_record(monkeypatch):
+    """The nightly price-refresh hooks write record-only book plans
+    (tasks._log_book_plans, BOOK_PLAN_RECORD_ENABLED). Off here so existing
+    refresh tests see no new read or row; tests/test_books_planner.py turns
+    it on."""
+    import config
+    _switch_off(monkeypatch, config, "BOOK_PLAN_RECORD_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
 def _no_plan_keys_record(monkeypatch):
     """A REVISE observation reads the trades table and each exit frame row
     reads the active plan and the next earnings date (record only,
@@ -631,7 +641,8 @@ def _explicit_switches(request, monkeypatch, _no_entry_quality_row, _no_recheck_
                        _no_more_stop_qty_from_broker, _no_story_dedup_read,
                        _no_plan_compiled_hit_row, _no_late_fill_held_before, _no_held_exit_reads,
                        _no_price_source_buy_record, _no_stale_earnings_read,
-                       _no_plan_keys_record, _no_latency_record, _no_ib_link_guard_shadow):
+                       _no_plan_keys_record, _no_latency_record, _no_ib_link_guard_shadow,
+                       _no_book_plan_record):
     """@pytest.mark.switches(NAME=value, ...): set by name on config, in both
     modes. It depends on every switch-off fixture, so it runs after them and
     the marker wins. A name config.py lacks is an error (a typo would test

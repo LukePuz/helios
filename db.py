@@ -8131,3 +8131,34 @@ def get_recent_news_for_ticker(ticker: str, limit: int = 15) -> list[dict]:
         return []
     finally:
         _put_conn(conn)
+
+
+def get_industry_beta_bulk(tickers: list[str]) -> dict[str, dict] | None:
+    """{ticker: {"industry", "sector", "beta"}} from the fundamentals table
+    (Yahoo's industry and sector labels; beta as Yahoo reports it), for the
+    portfolio-book planners. Missing tickers are absent; a value Yahoo didn't
+    give is None. Read-only. None on a failed read."""
+    if not tickers:
+        return {}
+    conn = None
+    try:
+        conn = _get_conn()
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = 10000")
+            cur.execute("SELECT ticker, industry, sector, beta FROM fundamentals WHERE ticker = ANY(%s)",
+                        (list(tickers),))
+            rows = cur.fetchall()
+        conn.commit()
+        return {r[0]: {"industry": r[1], "sector": r[2],
+                       "beta": float(r[3]) if r[3] is not None else None} for r in rows}
+    except Exception as e:
+        logging.error(f"get_industry_beta_bulk failed: {e}")
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if conn is not None:
+            _put_conn(conn)

@@ -3820,6 +3820,7 @@ def analyze_batch(
     max_candidates: int = 10,
     positions: dict[str, dict] | None = None,
     trading_client=None,
+    held_as_of: str | None = None,
 ) -> list[dict]:
     """
     Analyze a batch of scanner candidates.
@@ -3851,10 +3852,16 @@ def analyze_batch(
 
         # A held name in the scan: held_review (read only by the
         # malformed-catalyst sell alert) on a copy, from the positions the
-        # caller already read; "held" is left alone so the gates, prompt and
-        # provenance see the candidate as before.
+        # caller already read.
         if positions and ticker in positions:
             candidate = {**candidate, "held_review": True}
+        # "held" from that same read, only when the caller says it succeeded
+        # (held_as_of set): the unheld ADD/HOLD -> OPEN/WATCH rule then
+        # applies on the scan path as on the event path (audit 2026-12-11
+        # 19:20 #3: an unheld PANW ADD skipped the OPEN-only gates). An
+        # unreadable book leaves "held" unset, as before. Not in the prompt.
+        if held_as_of is not None and isinstance(positions, dict) and "held" not in candidate:
+            candidate = {**candidate, "held": ticker in positions, "held_as_of": held_as_of}
         try:
             result = analyze(candidate, situation_brief=brief, regime_packet=regime_packet,
                              trigger=trigger_record("daily_scan", {"source": "scanner"}))

@@ -806,6 +806,7 @@ with tab_performance:
             df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
             df["spy"] = df["benchmark"].apply(lambda b: b.get("SPY") if isinstance(b, dict) else None)
             df["qqq"] = df["benchmark"].apply(lambda b: b.get("QQQ") if isinstance(b, dict) else None)
+            df["xlk"] = df["benchmark"].apply(lambda b: b.get("XLK") if isinstance(b, dict) else None)
 
             has_benchmark = df["spy"].notna().any()
 
@@ -818,7 +819,8 @@ with tab_performance:
             if has_benchmark:
                 base_value = df["total_value"].iloc[0]
                 for col, name, color in (("spy", "SPY (rebased)", "#3399ff"),
-                                         ("qqq", "QQQ (rebased)", "#ff9900")):
+                                         ("qqq", "QQQ (rebased)", "#ff9900"),
+                                         ("xlk", "XLK (rebased)", "#aa66cc")):
                     sub = df[df[col].notna()]
                     if len(sub) < 2:
                         continue

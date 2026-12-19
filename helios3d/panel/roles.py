@@ -69,7 +69,9 @@ SIGNALS_TEXT_CAP = 160
 # flattened signals, so adding one cannot change the macro role's slice or
 # which keys fit under SIGNALS_MAX_KEYS. credit.source / credit.as_of: which
 # yield-curve input the credit signal used (batch-1135 row 20).
-SIGNALS_SKIP = frozenset({"trend.shadow_200", "credit.source", "credit.as_of"})
+# volatility.vix_live_fallback: the live-VIX shadow (audit 2026-12-11 19:20 #2).
+SIGNALS_SKIP = frozenset({"trend.shadow_200", "credit.source", "credit.as_of",
+                          "volatility.vix_live_fallback"})
 
 # Parents whose scalar values keep their keys (see SCRUBBING above).
 _SCALAR_EXEMPT_PARENTS = ("fundamentals", "regime.signals")

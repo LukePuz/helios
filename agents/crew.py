@@ -1779,10 +1779,12 @@ def process_candidates(candidates: list[dict], max_per_run: int = 5) -> list[dic
     # analysis sees is falsely empty. The verdicts are still logged, but no
     # pass is routed: each gets a ROUTE_NO_BROKER row, plus one alert a day.
     broker_error = None
+    held_as_of = None
     try:
         from ibkr import IBKRClient
         client = IBKRClient()
         positions = _get_positions(client, strict=True)
+        held_as_of = datetime.now(timezone.utc).isoformat()
         if positions is None:
             broker_error = "broker positions unreadable"
             positions = {}
@@ -1796,7 +1798,8 @@ def process_candidates(candidates: list[dict], max_per_run: int = 5) -> list[dic
     from agents.scan_guard import log_lost_candidates
     try:
         results = analyze_batch(to_analyze, regime_packet=regime,
-                                positions=positions, trading_client=client)
+                                positions=positions, trading_client=client,
+                                held_as_of=held_as_of if broker_error is None else None)
     except Exception as e:
         # A logging failure must not replace the batch's own exception.
         try:

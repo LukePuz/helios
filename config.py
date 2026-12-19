@@ -1938,3 +1938,12 @@ IB_LINK_GUARD_SHADOW_ENABLED = True
 # IBKR link poll (audit 2026-12-07 21:23 #2): tasks.ib_link_poll every 30 s
 # in regular hours reads link codes TWS already queued (no order effect).
 IB_LINK_POLL_ENABLED = True
+
+# Portfolio-book planners (books/): once per trading day, after the nightly
+# price refresh, tasks._log_book_plans writes activity_feed rows (stage
+# book_plan) with the target portfolio, industry-pair and rank long-short
+# books under each scorer and industry grouping, at the live account size
+# and at books.planner.COUNTERFACTUAL_SIZES. Percent, shares and scores
+# only. Record only: no order, stop or sizing change; nothing reads it.
+# Off: no row. Not read from .env.
+BOOK_PLAN_RECORD_ENABLED = True

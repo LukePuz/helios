@@ -24,6 +24,8 @@ def main(apply: bool) -> None:
         print(f"{len(rows)} stored prompts, {len(changed)} need redaction")
         if apply and changed:
             with conn.cursor() as cur:
+                # signals is append-only (migration 96); this transaction may edit it.
+                cur.execute("SET LOCAL helios.signals_edit = 'allow'")
                 cur.executemany("UPDATE signals SET prompt=%s WHERE id=%s",
                                 [(p, rid) for rid, p in changed])
             conn.commit()

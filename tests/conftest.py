@@ -424,6 +424,7 @@ def _no_daily_records(monkeypatch):
         return real(script, args, run)
     monkeypatch.setattr(daily_records, "_run", guarded)
     _switch_off(monkeypatch, config, "DAILY_RECORDS_ENABLED", False)
+    _switch_off(monkeypatch, config, "MINUTE_BARS_ENABLED", False)
 
 
 @pytest.fixture(autouse=True)

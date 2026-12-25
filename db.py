@@ -974,6 +974,30 @@ _MIGRATIONS: list[tuple[int, str]] = [
     # stamp to NULL. ADD COLUMN with no default: catalog-only.
     (93, "ALTER TABLE orders ADD COLUMN IF NOT EXISTS fill_time_complete BOOLEAN;"),
     (94, "ALTER TABLE trade_outcomes ADD COLUMN IF NOT EXISTS exit_fill_complete BOOLEAN;"),
+    # signals (every analyst verdict and its prompt) is append-only: an
+    # UPDATE, DELETE or TRUNCATE raises. No code edits a stored verdict; the
+    # one maintenance script that may (scripts/redact_stored_prompts.py) sets
+    # helios.signals_edit to 'allow' for its own transaction. This stops
+    # accidents, not an owner who drops the trigger; the hash log
+    # (agents/commit_log.py) is what shows a deliberate edit. INSERT and
+    # ALTER TABLE are unaffected. (95 is taken on another branch.)
+    (96, """
+CREATE OR REPLACE FUNCTION signals_append_only() RETURNS trigger LANGUAGE plpgsql AS $fn$
+BEGIN
+    IF current_setting('helios.signals_edit', true) = 'allow' THEN
+        IF TG_OP = 'UPDATE' THEN RETURN NEW; END IF;
+        IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+        RETURN NULL;
+    END IF;
+    RAISE EXCEPTION 'signals rows are append-only';
+END $fn$;
+DROP TRIGGER IF EXISTS signals_no_edit ON signals;
+CREATE TRIGGER signals_no_edit BEFORE UPDATE OR DELETE ON signals
+    FOR EACH ROW EXECUTE FUNCTION signals_append_only();
+DROP TRIGGER IF EXISTS signals_no_truncate ON signals;
+CREATE TRIGGER signals_no_truncate BEFORE TRUNCATE ON signals
+    FOR EACH STATEMENT EXECUTE FUNCTION signals_append_only();
+"""),
 ]
 
 _SCHEMA_VERSION_TABLE = """
@@ -2766,6 +2790,27 @@ def get_activity_shadow_keys(stage: str) -> set[str] | None:
             return {r[0] for r in cur.fetchall() if r[0]}
     except Exception as e:
         logging.error(f"get_activity_shadow_keys failed: {e}")
+        return None
+    finally:
+        if conn is not None:
+            _put_conn(conn)
+
+
+def get_verdict_prompts(after_id: int, since, limit: int = 100) -> list[tuple] | None:
+    """[(id, timestamp, prompt)] of this env's signals rows with a stored
+    prompt, id above after_id and timestamp from `since`, by id. None on a
+    failed read."""
+    conn = None
+    try:
+        conn = _get_conn()
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = 15000")
+            cur.execute("SELECT id, timestamp, prompt FROM signals WHERE trading_env=%s AND id > %s "
+                        "AND timestamp >= %s AND prompt IS NOT NULL ORDER BY id LIMIT %s",
+                        (TRADING_ENV, after_id, since, limit))
+            return cur.fetchall()
+    except Exception as e:
+        logging.error(f"get_verdict_prompts failed: {e}")
         return None
     finally:
         if conn is not None:

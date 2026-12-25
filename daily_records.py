@@ -1,4 +1,4 @@
-"""Two once-a-day research records, run by tasks.record_daily_snapshots.
+"""Once-a-day research records. tasks.record_daily_snapshots runs two:
 
   tradeable   scripts/sizing_dryrun.py --csv: for each watchlist name, whether
               the account could have bought it that day at conviction 7, and a
@@ -7,9 +7,13 @@
               DAILY_NONFINITE_LOG naming price_history bars with a NaN or
               infinite price.
 
+tasks.record_minute_bars runs a third, scripts/minute_bars_daily.py --out:
+one file of one-minute prices per finished trading day in MINUTE_BARS_DIR
+(no database read; Yahoo keeps these for about 30 days).
+
 Each script runs in its own process: sizing_dryrun patches db, alerts, ibkr
 and risk_manager while it runs, which must never happen inside a live worker.
-Both are read-only on the database (transaction pooler, port 6543), open no
+The first two are read-only on the database (transaction pooler, port 6543), open no
 broker connection and send nothing.
 
 A day already in the file is not run again. A missed day stays missing: the
@@ -87,6 +91,22 @@ def record(name: str, script: str, flag: str, path: str, count, day: date,
     rows = count(out, day)
     return {**res, "status": "recorded" if rows else "failed", "rows": rows, "rc": rc,
             "error": err, "seconds": round(time.monotonic() - t0, 1)}
+
+
+def run_minute_bars(folder: str, run=subprocess.run) -> dict:
+    """Archive the finished trading days that have no file yet. status:
+    recorded (new files, named in "days"), current (nothing to add),
+    no_folder, or failed."""
+    out = Path(os.path.expanduser(folder))
+    res = {"record": "minute_bars", "days": [], "rc": None, "error": "", "seconds": 0.0}
+    if not folder or not out.is_dir():
+        return {**res, "status": "no_folder"}
+    before = {p.name for p in out.glob("*.csv.gz")}
+    t0 = time.monotonic()
+    rc, err = _run("minute_bars_daily.py", ["--out", str(out)], run)
+    new = sorted(p.name[:10] for p in out.glob("*.csv.gz") if p.name not in before)
+    return {**res, "status": "failed" if rc != 0 else "recorded" if new else "current",
+            "days": new, "rc": rc, "error": err, "seconds": round(time.monotonic() - t0, 1)}
 
 
 def run_all(day: date, tradeable_csv: str, nonfinite_log: str, run=subprocess.run) -> list[dict]:

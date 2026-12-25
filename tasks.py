@@ -760,6 +760,24 @@ app.conf.beat_schedule = {
         "schedule": crontab(hour=15, minute=35, day_of_week="mon-fri"),
         "options":  {"queue": INGESTION_QUEUE, "expires": 600},
     },
+    # Record only: one-minute prices of the finished trading days.
+    "minute-bars": {
+        "task":     "tasks.record_minute_bars",
+        "schedule": crontab(hour=5, minute=40, day_of_week="mon-fri"),
+        "options":  {"queue": INGESTION_QUEUE, "expires": 6 * 3600},
+    },
+    # Record only: were the day's analyst inputs all dated before the verdict?
+    "input-time-check": {
+        "task":     "tasks.record_input_times",
+        "schedule": crontab(hour=18, minute=45, day_of_week="mon-fri"),
+        "options":  {"queue": INGESTION_QUEUE, "expires": 600},
+    },
+    # Record only: the day's watchlist and its file hash, once per version.
+    "watchlist-snapshot": {
+        "task":     "tasks.record_watchlist_snapshot",
+        "schedule": crontab(hour="5-18", minute=17, day_of_week="mon-fri"),
+        "options":  {"queue": INGESTION_QUEUE, "expires": 1800},
+    },
     # Record only (daily_records.py): the day's tradeable-names snapshot and
     # non-finite price-bar line. 10:05 runs only what 09:50 missed.
     "daily-snapshots": {
@@ -9178,6 +9196,124 @@ def _log_would_reassess(live_vix: float) -> None:
             db.set_state(key, row_at)
     except Exception as e:
         log.debug(f"would_reassess log failed: {e}")
+
+
+@app.task(name="tasks.record_minute_bars")
+def record_minute_bars(run=None) -> str:
+    """Record only (MINUTE_BARS_ENABLED): scripts/minute_bars_daily.py in its
+    own process. One activity_feed row (stage daily_record) when a file was
+    added or the run failed. Returns the status. Never raises."""
+    try:
+        import config
+        if not getattr(config, "MINUTE_BARS_ENABLED", False):
+            return "off"
+        import subprocess
+        import daily_records
+        import db
+        from config import TRADING_ENV
+        r = daily_records.run_minute_bars(config.MINUTE_BARS_DIR, run or subprocess.run)
+        if r["status"] == "failed":
+            log.warning(f"minute bars failed: rc={r['rc']} {r['error']}")
+        if r["status"] in ("recorded", "failed"):
+            db.log_activity("daily_record", "", f"daily record minute_bars: {r['status']}, "
+                            f"{len(r['days'])} day(s)", "neutral", {**r, "env": TRADING_ENV})
+        return r["status"]
+    except Exception as e:
+        log.warning(f"minute bars failed: {type(e).__name__}")
+        return "failed"
+
+
+@app.task(name="tasks.record_input_times")
+def record_input_times(now=None) -> int:
+    """Record only (INPUT_TIME_CHECK_ENABLED): one activity_feed row, stage
+    input_time_check, over today's (New York) stored analyst prompts
+    (input_times.summarize). A late input is also logged as a warning. Dedup
+    by shadow_key {env}:{date}; verdicts after this run fall in no day's row,
+    which "to_id" shows. Returns verdicts checked. Never raises."""
+    try:
+        import config
+        if not getattr(config, "INPUT_TIME_CHECK_ENABLED", False):
+            return 0
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+        import db
+        import input_times
+        from config import TRADING_ENV
+        ny = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo("America/New_York"))
+        day = ny.date().isoformat()
+        key = f"{TRADING_ENV}:{day}"
+        done = db.get_activity_shadow_keys("input_time_check")
+        if done is None or key in done:
+            return 0
+        since, last, rows = ny.replace(hour=0, minute=0, second=0, microsecond=0), 0, []
+        for _ in range(30):
+            page = db.get_verdict_prompts(last, since)
+            if page is None:
+                log.warning(f"input time check {day} skipped: a prompt read failed")
+                return 0
+            rows += page
+            if len(page) < 100:
+                break
+            last = page[-1][0]
+        if not rows:
+            return 0
+        rec = input_times.summarize(rows)
+        if rec["n_late"]:
+            log.warning(f"input time check {day}: {rec['n_late']} verdict(s) read an input dated after "
+                        f"the brief: {rec['late'][:5]}")
+        extra = {"check_date": day, "shadow_key": key, "env": TRADING_ENV,
+                 "from_id": rows[0][0], "to_id": rows[-1][0], **rec}
+        msg = f"input time check {day}: {rec['n']} verdicts, {rec['n_late']} with a late input"
+        return rec["n"] if db.log_activity("input_time_check", "", msg, "neutral", extra) else 0
+    except Exception as e:
+        log.warning(f"input time check failed: {type(e).__name__}")
+        return 0
+
+
+@app.task(name="tasks.record_watchlist_snapshot")
+def record_watchlist_snapshot(now=None) -> int:
+    """Record only (WATCHLIST_SNAPSHOT_ENABLED): one activity_feed row, stage
+    watchlist_snapshot, for today's knowledge/watchlist.md: its SHA-256, the
+    parsed tickers with role and tier, and the ticker rows that didn't parse
+    (those names are outside the universe). Dedup by shadow_key
+    {env}:{date}:{sha12}, so a mid-day edit adds a second row. Returns rows
+    written. Never raises."""
+    try:
+        import config
+        if not getattr(config, "WATCHLIST_SNAPSHOT_ENABLED", False):
+            return 0
+        import hashlib
+        import re
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+        import db
+        import knowledge_loader
+        from config import TRADING_ENV
+        now = now or datetime.now(timezone.utc)
+        day = now.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+        text = knowledge_loader._read("watchlist.md")
+        sha = hashlib.sha256(text.encode()).hexdigest()
+        # Re-parsed from the file: load_watchlist keeps this process's first
+        # read, which is what the workers act on until a restart.
+        names = knowledge_loader.load_watchlist.__wrapped__()
+        if not names:
+            log.warning("watchlist snapshot skipped: no ticker parsed")
+            return 0
+        key = f"{TRADING_ENV}:{day}:{sha[:12]}"
+        done = db.get_activity_shadow_keys("watchlist_snapshot")
+        if done is None or key in done:
+            return 0
+        listed = set(re.findall(r"^\|\s*([A-Z]{1,6})\s*\|", text, re.M))
+        extra = {"snapshot_date": day, "shadow_key": key, "env": TRADING_ENV,
+                 "taken_at": now.isoformat(), "file_sha256": sha, "n": len(names),
+                 "tickers": {t: [e["role"], e["tier"]] for t, e in sorted(names.items())},
+                 "rows_not_parsed": sorted(listed - set(names)),
+                 "in_use_matches_file": knowledge_loader.load_watchlist() == names}
+        msg = f"watchlist snapshot {day}: {len(names)} names, file {sha[:12]}"
+        return 1 if db.log_activity("watchlist_snapshot", "", msg, "neutral", extra) else 0
+    except Exception as e:
+        log.warning(f"watchlist snapshot failed: {type(e).__name__}")
+        return 0
 
 
 @app.task(name="tasks.record_daily_snapshots")

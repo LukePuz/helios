@@ -1967,3 +1967,27 @@ BORROW_SNAPSHOT_RECORD_ENABLED = True
 DAILY_RECORDS_ENABLED = True
 DAILY_TRADEABLE_CSV = "~/helios-research/01 Data/pilot-2026/tradeable-by-day.csv"
 DAILY_NONFINITE_LOG = "~/helios-research/01 Data/nonfinite-bars-daily.log"
+
+# The day's universe, for the record (tasks.record_watchlist_snapshot, hourly
+# at :17, 05:17-18:17 weekdays): one activity_feed row (stage
+# watchlist_snapshot) per day and per version of knowledge/watchlist.md, with
+# the file's SHA-256 and each ticker's role and tier. Record only: nothing
+# reads it. Off: no row. Not read from .env.
+WATCHLIST_SNAPSHOT_ENABLED = True
+
+# Was everything the analyst read dated before its decision? (input_times.py,
+# tasks.record_input_times, weekdays 18:45): one activity_feed row (stage
+# input_time_check) per day over that day's stored prompts, with counts, every
+# late input and, per verdict, its latest dated input. Record only: read from
+# stored rows after the fact, nothing on the decision path. Off: no read, no
+# row. Not read from .env.
+INPUT_TIME_CHECK_ENABLED = True
+
+# One-minute prices for the watchlist and SPY/QQQ/XLK, one file per finished
+# trading day (scripts/minute_bars_daily.py, tasks.record_minute_bars, weekdays
+# 05:40; a missed day is caught up within a week), so the market price at any
+# past verdict can be looked up. Yahoo drops these after about 30 days. A
+# folder that doesn't exist is skipped, never created. Record only: nothing
+# reads the files. Off: no fetch. Not read from .env.
+MINUTE_BARS_ENABLED = True
+MINUTE_BARS_DIR = "~/helios-research/01 Data/minute-bars"

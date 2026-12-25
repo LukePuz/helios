@@ -5,8 +5,10 @@ Book series: a plan recorded on session d (built on d's closes) is held from
 close(d) to close(next session). Its return on the next session is
 sum_i w_i x r_i over its holdings, w_i the recorded signed weight (short
 negative), r_i the name's close-to-close return. The rest of the book is
-cash at 0. Shorts can pay a borrow fee (annual percent, charged daily on the
-short weight); the default is 0, and the readout says which fee it used.
+cash at 0. Shorts can pay a borrow fee (annual percent, charged per session on
+the short weight as fee/252): the rate recorded on the plan's day when there is
+one, else a flat fallback (default 0). The readout says how many short
+name-days had a recorded rate.
 
 Account series: the last in-session snapshot value per session, close to
 close. Days where the value moved much more than the positions could explain
@@ -38,12 +40,16 @@ def returns_from_closes(bars: list[dict]) -> dict[str, float]:
 
 
 def book_series(plans_by_date: dict[str, list[dict]], name_returns: dict[str, dict[str, float]],
-                sessions: list[str], borrow_fee_pct_annual: float = 0.0) -> dict[str, float]:
+                sessions: list[str], borrow_fee_pct_annual: float = 0.0,
+                borrow_rates: dict[str, dict[str, float]] | None = None,
+                fee_use: dict[str, int] | None = None) -> dict[str, float]:
     """plans_by_date: {session: holdings} (each holding: ticker, weight_pct).
     sessions: every session date in order (from the benchmark's bars). The
     plan of the latest session strictly before s sets s's return; a held name
     with no return on s (missing bar) contributes 0 and is not dropped
-    silently: see missing_returns."""
+    silently: see missing_returns. borrow_rates: {plan day: {ticker: annual
+    percent}}. fee_use, when given, counts short name-days charged at a
+    "recorded" rate or at the "fallback"."""
     out = {}
     plan_days = sorted(plans_by_date)
     j = -1
@@ -58,8 +64,12 @@ def book_series(plans_by_date: dict[str, list[dict]], name_returns: dict[str, di
             rr = name_returns.get(h["ticker"], {}).get(s)
             if rr is not None:
                 r += w * rr
-            if w < 0 and borrow_fee_pct_annual:
-                r -= abs(w) * borrow_fee_pct_annual / 100.0 / 252.0
+            if w < 0:
+                fee = (borrow_rates or {}).get(plan_days[j], {}).get(h["ticker"])
+                if fee_use is not None:
+                    k = "recorded" if fee is not None else "fallback"
+                    fee_use[k] = fee_use.get(k, 0) + 1
+                r -= abs(w) * (borrow_fee_pct_annual if fee is None else fee) / 100.0 / 252.0
         out[s] = r
     return out
 

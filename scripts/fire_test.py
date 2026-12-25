@@ -98,6 +98,8 @@ def main():
     }
     brief = f"BREAKING EVENT:\n{TEST_EVENT['title']}\n\n{TEST_EVENT['text']}"
 
+    import config
+    config.HASH_COMMIT_LOG_ENABLED = False      # a test verdict never enters the hash chain
     result = analyze(candidate, situation_brief=brief, regime_packet=regime)
 
     print(f"  action    : {result.get('action')}")

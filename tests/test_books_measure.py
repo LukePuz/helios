@@ -74,3 +74,36 @@ def test_readout_account_values_takes_last_in_session_snapshot():
              (datetime(2026, 12, 18, 22, 0, tzinfo=utc), 150.0),     # 17:00 ET: after close
              (datetime(2026, 12, 19, 16, 0, tzinfo=utc), 90.0)]      # Saturday
     assert mod.account_values(snaps) == {"2026-12-18": 101.0}
+
+
+def test_readout_keeps_the_first_account_return_and_stops_at_the_last_bar(monkeypatch):
+    """Bars are read from before --since, so the first snapshot's session is
+    known; account values after the last benchmark bar are left out."""
+    from datetime import date
+    from scripts import book_readout as B
+
+    asked = []
+
+    class Cur:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def execute(self, sql, params=None): asked.append((sql, params))
+        def fetchall(self): return []
+
+    class Conn:
+        def cursor(self): return Cur()
+        def rollback(self): pass
+
+    import db
+    monkeypatch.setattr(db, "_get_conn", lambda: Conn())
+    monkeypatch.setattr(db, "_put_conn", lambda c: None)
+    B._fetch(date(2026, 8, 17), "live")
+    bar_start = [p for s, p in asked if "price_history" in s][0][1]
+    assert bar_start == date(2026, 8, 7)
+
+    sessions = ["2026-08-14", "2026-08-17", "2026-08-18"]        # return dates, lead included
+    vals = B.through_last_bar({"2026-08-17": 100.0, "2026-08-18": 101.0, "2026-08-19": 102.0}, sessions)
+    ser, flagged, starts = M.account_series(vals, 8.0)
+    assert ser == {"2026-08-18": pytest.approx(0.01)} and flagged == []
+    assert M.single_session(starts, sessions) == {"2026-08-18"}
+    assert B.through_last_bar(vals, []) == {}

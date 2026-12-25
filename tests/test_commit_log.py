@@ -222,10 +222,24 @@ def test_switch_off_does_nothing(tmp_path, monkeypatch):
     assert config.HASH_COMMIT_LOG_DIR and getattr(config, "HASH_COMMIT_LOG_ENABLED") is False
 
 
-def test_shipped_default_is_off():
+def test_config_reload_does_not_point_tests_at_the_real_store(monkeypatch):
     import importlib
+    keep = dict(vars(config))
+    try:
+        importlib.reload(config)
+        assert config.HASH_COMMIT_LOG_DIR == cl.DEFAULT_DIR       # the reload undid the redirect
+        assert os.path.realpath(cl._root()) != os.path.realpath(os.path.expanduser(cl.DEFAULT_DIR))
+    finally:
+        vars(config).update(keep)
+
+
+def test_shipped_default_is_on_and_tests_never_use_the_real_store():
     src = open(os.path.join(os.path.dirname(config.__file__), "config.py")).read()
-    assert "\nHASH_COMMIT_LOG_ENABLED = False\n" in src
+    assert "\nHASH_COMMIT_LOG_ENABLED = True\n" in src
+    real = os.path.realpath(os.path.expanduser(cl.DEFAULT_DIR))
+    # _root(), not config.HASH_COMMIT_LOG_DIR: another file's config reload may
+    # have put the real path back in config, and conftest's _root wrap covers that.
+    assert os.path.realpath(cl._root()) != real
 
 
 def test_enqueue_writes_through_thread_and_drains(on, monkeypatch):

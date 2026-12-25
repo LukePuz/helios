@@ -4955,16 +4955,30 @@ def upsert_price_bars(ticker: str, bars: list[dict]) -> int:
         _put_conn(conn)
 
 
+def _finite_bar(b: dict) -> bool:
+    """True when the bar's open, high, low and close are all finite numbers."""
+    import math
+    try:
+        return all(math.isfinite(float(b[c])) for c in ("open", "high", "low", "close"))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def _upsert_price_bars_cur(cur, ticker: str, bars: list[dict]) -> None:
-    """upsert_price_bars' insert loop on an open cursor (no commit)."""
+    """upsert_price_bars' insert loop on an open cursor (no commit). A bar
+    with a NaN or infinite price is written only for a date with no row yet:
+    Yahoo sometimes returns an empty first bar in a one-year request, and
+    those replaced good stored bars about a year back (102 of them by
+    2026-12-24)."""
     for b in bars:
+        on_conflict = """DO UPDATE SET
+                open=EXCLUDED.open, high=EXCLUDED.high, low=EXCLUDED.low,
+                close=EXCLUDED.close, volume=EXCLUDED.volume""" if _finite_bar(b) else "DO NOTHING"
         cur.execute(
-            """
+            f"""
             INSERT INTO price_history (ticker, date, open, high, low, close, volume)
             VALUES (%s,%s,%s,%s,%s,%s,%s)
-            ON CONFLICT (ticker, date) DO UPDATE SET
-                open=EXCLUDED.open, high=EXCLUDED.high, low=EXCLUDED.low,
-                close=EXCLUDED.close, volume=EXCLUDED.volume
+            ON CONFLICT (ticker, date) {on_conflict}
             """,
             (ticker, b["date"], b["open"], b["high"], b["low"], b["close"], b["volume"]),
         )
@@ -4988,7 +5002,10 @@ def rescale_and_upsert_price_bars(ticker: str, k: float, bars: list[dict], volum
     if not bars or not pos(k):
         return None
     vk = volume_k if pos(volume_k) else k
-    dates = sorted({str(b["date"])[:10] for b in bars})
+    # A non-finite bar replaces no stored row, so that row is rescaled too.
+    dates = sorted({str(b["date"])[:10] for b in bars if _finite_bar(b)})
+    if not dates:
+        return None
     conn = _get_conn()
     try:
         with conn.cursor() as cur:

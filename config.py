@@ -1035,13 +1035,13 @@ NEWS_TIMELINE_PATHS = ("event", "daily_scan", "scheduled_review", "earnings_revi
                        "plan_level_review", "red_flag_review")
 
 # Hash-commitment log (record only; agents/commit_log.py, design in
-# helios-research 09 Research Site/hash-log-design.md). Off (the shipped
-# default): nothing is queued and no directory is made. On: each analyst
+# helios-research 09 Research Site/hash-log-design.md). Off: nothing is
+# queued and no directory is made. On (the shipped default): each analyst
 # verdict is committed to a salted SHA-256 on a side thread and appended to a
 # private append-only store under HASH_COMMIT_LOG_DIR (outside the repo and any
 # sync), with a public line that carries no ticker, action or size. Never read
-# by the prompt, gates or routing. Turning it on is the lead's. Not read from .env.
-HASH_COMMIT_LOG_ENABLED = False
+# by the prompt, gates or routing. Nothing is published. Not read from .env.
+HASH_COMMIT_LOG_ENABLED = True
 HASH_COMMIT_LOG_DIR = "~/helios-private/commitlog"
 
 # 7B screen read timeout (audit 2026-11-26-1253 #3). Off (the shipped
@@ -1947,3 +1947,23 @@ IB_LINK_POLL_ENABLED = True
 # only. Record only: no order, stop or sizing change; nothing reads it.
 # Off: no row. Not read from .env.
 BOOK_PLAN_RECORD_ENABLED = True
+
+# IBKR's public stock-loan file (books/borrow.py): once per trading day, next
+# to the book plans, tasks._log_borrow_snapshot writes one activity_feed row
+# (stage borrow_snapshot) with the indicative borrow fee and shares available
+# for the watchlist. The file isn't archived, so a missed day stays missing.
+# Record only: read by scripts/book_readout.py. Off: no fetch, no row. Not
+# read from .env.
+BORROW_SNAPSHOT_RECORD_ENABLED = True
+
+# Two daily research records (daily_records.py, tasks.record_daily_snapshots,
+# weekdays 09:50 and again 10:05 for a record the first run missed): which
+# watchlist names the account could have bought that day
+# (scripts/sizing_dryrun.py) and any price bar with a NaN or infinite value
+# (scripts/nonfinite_bars_daily.py). Each script runs in its own process and
+# appends to its file; a folder that doesn't exist is skipped, never created.
+# Record only: no order, stop or sizing change. Off: nothing runs. Not read
+# from .env.
+DAILY_RECORDS_ENABLED = True
+DAILY_TRADEABLE_CSV = "~/helios-research/01 Data/pilot-2026/tradeable-by-day.csv"
+DAILY_NONFINITE_LOG = "~/helios-research/01 Data/nonfinite-bars-daily.log"

@@ -8,6 +8,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import execution
+# Imported here, not in the harness: its _REAL_LIVE_CHECK must be read before
+# conftest's shipped-mode stub of that function is in place.
+import test_stale_quote_fallback_live as live_file
 
 STALE = {"price": 100.0, "is_stale": True, "age_minutes": 2251.0, "market_open": True,
          "price_source": "daily_fallback"}
@@ -156,10 +159,9 @@ def _live_harness(monkeypatch):
     quote_fallback's clock at Mon 12-07 09:40 ET and the real live check
     (conftest stubs it in shipped-defaults mode)."""
     import quote_fallback
-    import test_stale_quote_fallback_live as live
-    monkeypatch.setattr(quote_fallback, "datetime", live._FixedDT)
-    monkeypatch.setattr(quote_fallback, "live_fallback_check", live._REAL_LIVE_CHECK)
-    return live
+    monkeypatch.setattr(quote_fallback, "datetime", live_file._FixedDT)
+    monkeypatch.setattr(quote_fallback, "live_fallback_check", live_file._REAL_LIVE_CHECK)
+    return live_file
 
 
 def test_end_to_end_reread_accept_places_the_order(monkeypatch):

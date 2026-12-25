@@ -285,6 +285,9 @@ def _strip(kw):
     risk["correlation_cut"] = {k: v for k, v in risk["correlation_cut"].items() if k not in NEW_KEYS}
     if isinstance(risk.get("arrival"), dict):
         risk["arrival"] = {k: v for k, v in risk["arrival"].items() if k != "sizing_at"}
+    if isinstance(risk.get("price_source_buy"), dict):   # ticks every 6 s
+        risk["price_source_buy"] = {k: v for k, v in risk["price_source_buy"].items()
+                                    if k != "minutes_since_open"}
     return {**kw, "risk_json": risk}
 
 

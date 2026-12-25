@@ -52,6 +52,31 @@ def _switch_off(monkeypatch, config, name, value):
         monkeypatch.setattr(config, name, value)
 
 
+_SESSION_COMMIT_LOG_DIR = os.path.join(tempfile.mkdtemp(prefix="helios-test-commitlog-"), "commitlog")
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _commit_log_dir_session_temp():
+    """config.HASH_COMMIT_LOG_DIR defaults to ~/helios-private/commitlog, the
+    real private store. Set once for the session and never undone (both
+    modes), so the commit log's writer thread lands on a temp dir even after a
+    test's own monkeypatch of the dir is undone; a test that patches it gets
+    this value back, not the real path. importlib.reload(config) (several
+    tests) puts the real path back, so commit_log._root is wrapped as well:
+    it never returns the real store in a test run."""
+    import config
+    from agents import commit_log
+    config.HASH_COMMIT_LOG_DIR = _SESSION_COMMIT_LOG_DIR
+    real = os.path.realpath(os.path.expanduser(commit_log.DEFAULT_DIR))
+    configured_root = commit_log._root
+
+    def test_root():
+        root = configured_root()
+        return _SESSION_COMMIT_LOG_DIR if os.path.realpath(root) == real else root
+    commit_log._root = test_root
+    yield
+
+
 def pytest_report_header(config):
     return ("config switches: SHIPPED DEFAULTS (HELIOS_TEST_SHIPPED_DEFAULTS=1)"
             if SHIPPED_DEFAULTS else "config switches: conftest switch-off defaults")
@@ -369,6 +394,48 @@ def _no_book_plan_record(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_borrow_snapshot(monkeypatch):
+    """The nightly price-refresh hooks fetch IBKR's public borrow file
+    (tasks._log_borrow_snapshot, BORROW_SNAPSHOT_RECORD_ENABLED). No test may
+    reach the network: the fetch raises in both modes, and the switch is off
+    unless tests/test_books_borrow.py turns it on."""
+    import config
+    from books import borrow
+
+    def no_network(*a, **k):
+        raise OSError("borrow.fetch is blocked in tests")
+    monkeypatch.setattr(borrow, "fetch", no_network)
+    _switch_off(monkeypatch, config, "BORROW_SNAPSHOT_RECORD_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_daily_records(monkeypatch):
+    """tasks.record_daily_snapshots runs two scripts that read the database
+    and append to the research folder. In both modes a test must pass its own
+    runner; the real subprocess.run raises. The switch is off by default."""
+    import subprocess
+    import config
+    import daily_records
+    real = daily_records._run
+
+    def guarded(script, args, run=subprocess.run):
+        if run is subprocess.run:
+            raise OSError("daily_records scripts are blocked in tests")
+        return real(script, args, run)
+    monkeypatch.setattr(daily_records, "_run", guarded)
+    _switch_off(monkeypatch, config, "DAILY_RECORDS_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_commit_log(monkeypatch):
+    """The hash-commitment log queues every verdict to a writer thread
+    (agents/commit_log.py, HASH_COMMIT_LOG_ENABLED). Off here so existing
+    analyst tests start no thread; tests/test_commit_log.py turns it on."""
+    import config
+    _switch_off(monkeypatch, config, "HASH_COMMIT_LOG_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
 def _no_plan_keys_record(monkeypatch):
     """A REVISE observation reads the trades table and each exit frame row
     reads the active plan and the next earnings date (record only,
@@ -642,7 +709,8 @@ def _explicit_switches(request, monkeypatch, _no_entry_quality_row, _no_recheck_
                        _no_plan_compiled_hit_row, _no_late_fill_held_before, _no_held_exit_reads,
                        _no_price_source_buy_record, _no_stale_earnings_read,
                        _no_plan_keys_record, _no_latency_record, _no_ib_link_guard_shadow,
-                       _no_book_plan_record):
+                       _no_book_plan_record, _no_borrow_snapshot,
+                       _no_daily_records, _no_commit_log):
     """@pytest.mark.switches(NAME=value, ...): set by name on config, in both
     modes. It depends on every switch-off fixture, so it runs after them and
     the marker wins. A name config.py lacks is an error (a typo would test

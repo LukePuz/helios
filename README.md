@@ -75,8 +75,10 @@ Small accounts: percentage caps sized for a large account round down to zero sha
 ## Status
 
 - Paper trading from June to August 2026; live since 2026-08-17. A `TRADING_ENV` setting selects paper or live. The tables that make up the trade record (orders, trades, approvals, outcomes, stops, trade plans, signals and portfolio snapshots) carry the environment on every row, so paper and live trades never mix; a few logging tables (the activity feed, the market regime log, scanner candidates and the trade ladder) are not split by environment. Live trading also needs a second, separate opt-in.
-- Live record so far: 6 buys (the last on 2026-09-17), 4 closed trades, 2 open positions. Most recent analyst passes size to zero or one share at the current account size, which is why there have been no new live entries since mid-September.
-- Code: about 55,000 lines of Python in 195 files; 116 test files with 1,234 tests, run on every push by GitHub Actions; 735 commits since 2026-06-20 (as of 2026-11-02).
+- Live record as of 2026-12-24: 14 buys (the last that day), 10 of them closed and 4 still open across 3 stocks. Most buy recommendations never become orders: the entry rules stop them, or they size to zero shares at the current account size.
+- Benchmarks: account snapshots record SPY and, since 2026-12-21, XLK (the technology sector fund).
+- Simulated books, recorded since 2026-12-21 and never traded: a weighted portfolio, long-short pairs within an industry, and a ranked long-short book. They are planned once per trading day at the live account size and at four larger sizes (`books/`).
+- Code: about 109,000 lines of Python in 203 files, plus 498 test files with about 11,900 tests that run on every push by GitHub Actions (as of 2026-12-24). Development started on 2026-06-20.
 
 ## Running the tests
 
@@ -111,6 +113,7 @@ For unattended operation, see [`deploy/systemd/`](deploy/systemd/).
 |---|---|
 | `main.py`, `tasks.py` | Entry point and the Celery task schedule (ingestion, pipeline runs, monitors) |
 | `agents/` | Screener, analyst, market regime model, candidate scanner, pipeline orchestration |
+| `books/` | Simulated portfolio and long-short books, factor regression and borrow rates (record only) |
 | `risk_manager.py`, `execution.py`, `ibkr.py` | Sizing and stops, order execution, broker client |
 | `context_engine.py`, `vector_store.py`, `knowledge_loader.py` | Situation briefs, vector-store retrieval, knowledge base loading |
 | `ingestion/` | One module per data source (EDGAR, options flow, insider, congressional, macro, news) |

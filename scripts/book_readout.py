@@ -13,8 +13,9 @@ Series:
            deposits/withdrawals and left out.
   books    each (book, scorer, grouping) at --size (default live): the plan
            recorded on session d is held from close(d) to the next close.
-           Shorts pay --borrow-fee (annual percent of the short weight; 0
-           unless given). A planned short while short_allowed is False still
+           Shorts pay the borrow fee recorded that day (stage
+           borrow_snapshot, IBKR's indicative rate); a name or day without
+           one pays --borrow-fee (annual percent; 0 unless given). A planned short while short_allowed is False still
            counts here: the series is what the plan would have returned.
 Factor regression: excess over the factor file's RF by default (--raw to
 regress the raw series); the Newey-West lag is the plug-in rule unless
@@ -34,7 +35,7 @@ import json
 import os
 import sys
 from collections import defaultdict
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -47,6 +48,9 @@ NY = ZoneInfo("America/New_York")
 BENCHES = ("SPY", "QQQ", "XLK")
 RTH_CLOSE = time(16, 0)
 STATEMENT_TIMEOUT_MS = 20000
+# Bars are read from this many days before --since, so the session before the
+# first account snapshot is known and the first one-session return is kept.
+BAR_LEAD_DAYS = 10
 
 
 def _fetch(since: date, env: str):
@@ -64,17 +68,32 @@ def _fetch(since: date, env: str):
                         "AND ts >= %s ORDER BY ts", (datetime.combine(since, time(0), NY),))
             plans = [(ts, x) for ts, x in cur.fetchall()
                      if isinstance(x, dict) and x.get("env") in (env, None)]
+            cur.execute("SELECT extra_json FROM activity_feed WHERE stage = 'borrow_snapshot' "
+                        "AND ts >= %s ORDER BY ts", (datetime.combine(since, time(0), NY),))
+            fees = borrow_rates([x for (x,) in cur.fetchall()], env)
             tickers = sorted({h["ticker"] for _, x in plans for p in (x.get("sizes") or {}).values()
                               for h in p.get("holdings", [])} | set(BENCHES))
             cur.execute("SELECT ticker, date, close FROM price_history WHERE ticker = ANY(%s) "
-                        "AND date >= %s ORDER BY ticker, date", (tickers, since))
+                        "AND date >= %s ORDER BY ticker, date",
+                        (tickers, since - timedelta(days=BAR_LEAD_DAYS)))
             bars = defaultdict(list)
             for t, d, c in cur.fetchall():
                 bars[t].append({"date": str(d), "close": float(c) if c is not None else None})
         conn.rollback()
-        return snaps, plans, bars
+        return snaps, plans, bars, fees
     finally:
         db._put_conn(conn)
+
+
+def borrow_rates(rows: list, env: str) -> dict[str, dict[str, float]]:
+    """{day: {ticker: annual fee percent}} from borrow_snapshot rows; a name
+    listed without a fee is left out (it falls back)."""
+    out = {}
+    for x in rows:
+        if isinstance(x, dict) and x.get("env") in (env, None) and x.get("snapshot_date"):
+            out[x["snapshot_date"]] = {t: float(r[0]) for t, r in (x.get("rates") or {}).items()
+                                       if r and r[0] is not None}
+    return out
 
 
 def account_values(snaps) -> dict[str, float]:
@@ -86,6 +105,12 @@ def account_values(snaps) -> dict[str, float]:
             continue
         out[local.date().isoformat()] = float(v)
     return out
+
+
+def through_last_bar(values: dict[str, float], sessions: list[str]) -> dict[str, float]:
+    """Account values up to the last session the benchmarks have a bar for:
+    before the nightly refresh today's account value has no benchmark bar."""
+    return {d: v for d, v in values.items() if sessions and d <= sessions[-1]}
 
 
 def _fmt(x, nd=2, pct=False):
@@ -132,7 +157,7 @@ def main(argv=None):
     if os.getenv("SUPABASE_PORT") != "6543":
         sys.exit("SUPABASE_PORT must be 6543 (transaction pooler)")
     since = date.fromisoformat(a.since)
-    snaps, plans, bars = _fetch(since, a.env)
+    snaps, plans, bars, fees = _fetch(since, a.env)
 
     rets = {t: M.returns_from_closes(b) for t, b in bars.items()}
     sessions = sorted(rets.get("SPY", {}))
@@ -141,7 +166,8 @@ def main(argv=None):
     rf = {d.isoformat(): v["rf"] for d, v in fs.rows.items() if "rf" in v}
 
     series = {}
-    acct, flagged, starts = M.account_series(account_values(snaps), a.flow_flag)
+    acct, flagged, starts = M.account_series(
+        through_last_bar(account_values(snaps), sessions), a.flow_flag)
     series["account"] = acct
     acct_bench = {b: M.interval_returns(bench[b], starts, sessions) for b in BENCHES}
     acct_rf = M.interval_returns(rf, starts, sessions)
@@ -157,13 +183,15 @@ def main(argv=None):
             continue
         key = f"{x['book']} / {x['scorer']}" + (f" / {x['grouping']}" if x.get("grouping") else "")
         grouped[key][x["snapshot_date"]] = p.get("holdings", [])
-    missing = {}
+    missing, fee_use = {}, {}
     for key, by_day in sorted(grouped.items()):
-        series[key] = M.book_series(by_day, rets, sessions, a.borrow_fee)
+        series[key] = M.book_series(by_day, rets, sessions, a.borrow_fee, fees, fee_use)
         missing[key] = len(M.missing_returns(by_day, rets, sessions))
 
     out = [f"# Book and account readout ({a.env}), since {a.since}", "",
-           f"Size: {a.size}. Borrow fee on shorts: {a.borrow_fee}%/yr. Factor file through "
+           f"Size: {a.size}. Borrow fee on shorts: recorded IBKR indicative rate on "
+           f"{fee_use.get('recorded', 0)} short position-days (summed over all books), "
+           f"{a.borrow_fee}%/yr on the other {fee_use.get('fallback', 0)}. Factor file through "
            f"{fs.last_date} (sha {', '.join(s[:12] for s in fs.shas.values())}). "
            "Engineering readout, not a study result.", ""]
     if multi:

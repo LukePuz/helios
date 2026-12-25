@@ -760,6 +760,18 @@ app.conf.beat_schedule = {
         "schedule": crontab(hour=15, minute=35, day_of_week="mon-fri"),
         "options":  {"queue": INGESTION_QUEUE, "expires": 600},
     },
+    # Record only (daily_records.py): the day's tradeable-names snapshot and
+    # non-finite price-bar line. 10:05 runs only what 09:50 missed.
+    "daily-snapshots": {
+        "task":     "tasks.record_daily_snapshots",
+        "schedule": crontab(hour=9, minute=50, day_of_week="mon-fri"),
+        "options":  {"queue": INGESTION_QUEUE, "expires": 600},
+    },
+    "daily-snapshots-retry": {
+        "task":     "tasks.record_daily_snapshots",
+        "schedule": crontab(hour=10, minute=5, day_of_week="mon-fri"),
+        "options":  {"queue": INGESTION_QUEUE, "expires": 600},
+    },
     # arXiv papers — once per day at 9 AM ET
     "poll-arxiv": {
         "task":     "tasks.poll_arxiv",
@@ -9168,6 +9180,43 @@ def _log_would_reassess(live_vix: float) -> None:
         log.debug(f"would_reassess log failed: {e}")
 
 
+@app.task(name="tasks.record_daily_snapshots")
+def record_daily_snapshots(now=None, run=None) -> dict:
+    """Record only (DAILY_RECORDS_ENABLED): run daily_records' two scripts,
+    each in its own process, for today if today is a trading day and not in
+    the file yet. One activity_feed row (stage daily_record) per script that
+    ran, with counts and an error class only. No broker call, order or
+    message. Returns {record: status}. Never raises."""
+    try:
+        import config
+        if not getattr(config, "DAILY_RECORDS_ENABLED", False):
+            return {}
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+        import subprocess
+        import daily_records
+        import db
+        from config import TRADING_ENV
+        from market_calendar import NYSE_HOLIDAYS
+        day = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo("America/New_York")).date()
+        if day.weekday() >= 5 or day in NYSE_HOLIDAYS:
+            return {}
+        out = {}
+        for r in daily_records.run_all(day, config.DAILY_TRADEABLE_CSV, config.DAILY_NONFINITE_LOG,
+                                       run or subprocess.run):
+            out[r["record"]] = r["status"]
+            if r["status"] not in ("recorded", "failed"):
+                continue
+            if r["status"] == "failed":
+                log.warning(f"daily record {r['record']} {day} failed: rc={r['rc']} {r['error']}")
+            db.log_activity("daily_record", "", f"daily record {r['record']} {day}: {r['status']}, "
+                            f"{r['rows']} row(s)", "neutral", {**r, "env": TRADING_ENV})
+        return out
+    except Exception as e:
+        log.warning(f"daily records failed: {type(e).__name__}")
+        return {}
+
+
 @app.task(name="tasks.cache_live_vix")
 def cache_live_vix():
     """Log-only input: fetch live ^VIX (get_intraday_vix) on this task's own
@@ -10288,6 +10337,46 @@ def _plan_cross_section_components(v: dict | None, snapshot_day) -> dict:
     return out
 
 
+def _log_borrow_snapshot(now=None, fetch=None) -> int:
+    """Record only (BORROW_SNAPSHOT_RECORD_ENABLED): once per trading day,
+    the watchlist's indicative borrow fees and shares available from IBKR's
+    public stock-loan file (books/borrow.py). One activity_feed row, stage
+    borrow_snapshot, dedup by shadow_key {env}:{date}. One FTP read, no
+    broker call, nothing queued or traded. A failed fetch writes nothing and
+    is not retried for a past day. Returns rows written. Never raises."""
+    try:
+        import config
+        if not getattr(config, "BORROW_SNAPSHOT_RECORD_ENABLED", False):
+            return 0
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+        import db
+        from config import TRADING_ENV
+        from market_calendar import NYSE_HOLIDAYS
+        from knowledge_loader import get_all_tickers
+        from books import borrow
+        now = now or datetime.now(timezone.utc)
+        day = now.astimezone(ZoneInfo("America/New_York")).date()
+        if day.weekday() >= 5 or day in NYSE_HOLIDAYS:
+            return 0
+        key = f"{TRADING_ENV}:{day.isoformat()}"
+        done = db.get_activity_shadow_keys("borrow_snapshot")
+        if done is None:
+            log.warning(f"borrow snapshot {day} skipped: the dedup read failed")
+            return 0
+        if key in done:
+            return 0
+        snap = borrow.snapshot(get_all_tickers(), (fetch or borrow.fetch)())
+        extra = {"snapshot_date": day.isoformat(), "shadow_key": key, "env": TRADING_ENV,
+                 "fetched_at": now.isoformat(), "source": "ibkr_shortstock_usa", **snap}
+        msg = (f"borrow snapshot {day}: {len(snap['rates'])} names, "
+               f"{len(snap['not_listed'])} not listed")
+        return 1 if db.log_activity("borrow_snapshot", "", msg, "neutral", extra) else 0
+    except Exception as e:
+        log.warning(f"borrow snapshot failed: {type(e).__name__}: {e}")
+        return 0
+
+
 def _log_book_plans(now=None) -> int:
     """Record only (BOOK_PLAN_RECORD_ENABLED): once per trading day, after
     the nightly price refresh, the target books (books/planner.py:
@@ -10555,6 +10644,11 @@ def refresh_price_history(self):
         except Exception as e:
             hooks["c6_bar_outcomes"] = "failed"
             log.warning(f"c6 bar outcomes hook failed: {e}")
+        try:   # last: the only hook that waits on an outside server
+            hooks["borrow_snapshot"] = _log_borrow_snapshot()   # record only; never fails this task
+        except Exception as e:
+            hooks["borrow_snapshot"] = "failed"
+            log.warning(f"borrow snapshot hook failed: {e}")
         log.info("Price history hooks: " + ", ".join(
             f"{k}={v if isinstance(v, (int, str)) else '?'}" for k, v in hooks.items()))
     except Exception as e:

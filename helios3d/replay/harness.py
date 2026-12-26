@@ -244,6 +244,11 @@ def gate_inputs(rec: dict, sig: dict, approval: dict | None) -> tuple[dict, dict
     if isinstance(tt, dict) and isinstance(tt.get("pass"), bool):
         inp["trend_template_pass"] = tt["pass"]
         src["trend_template_pass"] = "decision.trend_template.pass"
+        # A failed check the business test let through (agents/trend_bypass.py)
+        # did not downgrade the buy, so the gate chain sees a pass.
+        if (dec.get("trend_bypass") or {}).get("applied") is True:
+            inp["trend_template_pass"] = True
+            src["trend_template_pass"] = "decision.trend_bypass.applied"
     elif isinstance(tt, dict) and tt.get("status") in ("insufficient_history", "read_error"):
         inp["trend_template_pass"] = None
         src["trend_template_pass"] = f"decision.trend_template.status ({tt['status']})"

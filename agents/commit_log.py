@@ -35,7 +35,7 @@ What is built per verdict
                   with a fresh 32-byte salt per record (secrets.token_bytes).
   public line     {"v":1,"seq":N,"t":"...Z","p":"<private commitment>",
                   "i":"<inputs manifest sha256>","b":"<prompt_template_full_sha>",
-                  "h":"<sha256 of the previous public line's bytes>"}
+                  "h":"<sha256 of the previous public line's bytes, newline included>"}
                   No ticker, no action, no size, price or account figure.
                   The design's separate public_record layer (allowlist
                   projection, leak scan) and its commitment are NOT built

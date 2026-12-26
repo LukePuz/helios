@@ -1749,13 +1749,16 @@ def _select_for_analysis(candidates: list[dict], max_per_run: int = 5) -> list[d
     return (high + medium)[:max_per_run]
 
 
-def process_candidates(candidates: list[dict], max_per_run: int = 5) -> list[dict]:
+def process_candidates(candidates: list[dict], max_per_run: int = 5,
+                       path: str = "daily_scan") -> list[dict]:
     """
     Analyze a batch of scanner candidates and queue actionable ones for approval.
 
     Args:
         candidates:  List of scanner candidate dicts (HIGH/MEDIUM priority)
         max_per_run: Max candidates to analyze (limits inference time)
+        path:        What asked, stored as provenance.trigger.path
+                     ("daily_scan", or "universe_sweep" from sweep_ticker)
 
     Returns:
         List of analyst recommendation dicts
@@ -1794,21 +1797,34 @@ def process_candidates(candidates: list[dict], max_per_run: int = 5) -> list[dic
         client = None
         positions = {}
 
+    if path == "universe_sweep" and broker_error is not None:
+        # Unlike the daily scan: a prompt with a falsely empty book is not a
+        # comparable verdict, so the name is left out and recorded as missed.
+        log.warning(f"Universe sweep: {[c.get('ticker') for c in to_analyze]} not analyzed ({broker_error})")
+        return []
+
+    if path == "universe_sweep":
+        # Bought since the pass was queued: its own daily review covers it.
+        to_analyze = [c for c in to_analyze if c.get("ticker") not in positions]
+        if not to_analyze:
+            return []
+
     # Lost analyses get a NO_VERDICT row each, so a dead scan is visible.
     from agents.scan_guard import log_lost_candidates
     try:
         results = analyze_batch(to_analyze, regime_packet=regime,
                                 positions=positions, trading_client=client,
-                                held_as_of=held_as_of if broker_error is None else None)
+                                held_as_of=held_as_of if broker_error is None else None,
+                                path=path)
     except Exception as e:
         # A logging failure must not replace the batch's own exception.
         try:
-            log_lost_candidates(to_analyze, None, batch_error=f"{type(e).__name__}: {e}")
+            log_lost_candidates(to_analyze, None, batch_error=f"{type(e).__name__}: {e}", path=path)
         except Exception as log_error:
             log.warning(f"NO_VERDICT logging failed after analyze_batch raised: {log_error}")
         raise
     try:
-        log_lost_candidates(to_analyze, results)
+        log_lost_candidates(to_analyze, results, path=path)
     except Exception as e:
         log.warning(f"NO_VERDICT logging failed: {e}")
 
@@ -1826,13 +1842,30 @@ def process_candidates(candidates: list[dict], max_per_run: int = 5) -> list[dic
     from agents import trim_exit
     for result in results:
         # Trim/exit rule, record only here (TRIM/EXIT verdicts). Never raises.
-        trim_exit.apply(result, path="daily_scan", positions=positions, observe=True)
+        trim_exit.apply(result, path=path, positions=positions, observe=True)
         if result.get("pass_to_risk") and client:
             _route_guarded(result, regime, client)
         else:
             _c6_bar_unrouted(result, regime, client)   # log-only
 
     return results
+
+
+def sweep_ticker(ticker: str) -> list[dict]:
+    """One watchlist name of the scheduled pass (tasks.universe_sweep): the
+    daily scan's path for a single name, with the scan brief (no news item)
+    and the event path's nominal score of 60. A verdict routes like any
+    other. A name not on the watchlist, or an unreadable broker, returns []
+    without a verdict."""
+    from knowledge_loader import get_watchlist_entry
+    entry = get_watchlist_entry(ticker)
+    if not entry:
+        log.warning(f"[{ticker}] universe sweep: not on the watchlist, skipped")
+        return []
+    return process_candidates([{
+        "ticker": ticker, "role": entry.get("role", "Accelerator"), "tier": entry.get("tier", "Watch"),
+        "sector": entry.get("sector", ""), "composite_score": 60, "priority": "MEDIUM",
+    }], max_per_run=1, path="universe_sweep")
 
 
 # ---------------------------------------------------------------------------
@@ -4361,6 +4394,9 @@ def _entry_gate(ticker: str, result: dict, stop_rec: dict | None, trend: dict | 
     activity row (the buy goes on as before). Conviction does not override. On a block writes one
     ENTRY_GATE_BLOCKED row (decision.entry_gate) and returns True; the caller
     returns before sizing. Never raises: an internal error returns False.
+    A trend block asks agents/trend_bypass.py first (TREND_BYPASS_MODE): its
+    record is gate["trend"]["bypass"], and in "enforce" with every check
+    passed the trend half does not block (the stop-out half still can).
 
     path, when given, is recorded as entry_gate.path with extra's keys beside
     it. path "deferred_retry" (tasks._deferred_entry_gate) applies the
@@ -4415,6 +4451,20 @@ def _entry_gate(ticker: str, result: dict, stop_rec: dict | None, trend: dict | 
             t = trend or {}
             hit, gate["trend"] = _trend_gate_eval(t, max_age, market_ticker)
             market = gate["trend"]["market"]
+            bypass = None
+            if hit:
+                # The business test (agents/trend_bypass.py): applied only in
+                # "enforce" with every check passed; None when it is off.
+                from agents import trend_bypass
+                bypass = trend_bypass.evaluate(ticker, result.get("conviction"), "entry_gate")
+                if bypass is not None:
+                    gate["trend"]["bypass"] = bypass
+                    trend_bypass.log_row(ticker, result.get("action"), result.get("conviction"), bypass)
+                    if bypass["applied"]:
+                        hit = gate["trend"]["blocked"] = False
+                        log.info(f"[{ticker}] {trend_bypass.summary(bypass)}")
+                        if row_extra is not None:
+                            row_extra["trend_bypass"] = bypass   # onto the buy's later rows
             if hit:
                 blocks.append(f"close {t.get('pct_vs_sma50')}% vs the 50-day and "
                               f"{t.get('pct_vs_sma200')}% vs the 200-day average"
@@ -6009,6 +6059,8 @@ def _route_to_approval(result: dict, regime: dict, trading_client) -> None:
                         price_info=sizing_price_info)
         if recheck is not None:
             sizing["recheck_contradiction"] = recheck
+        if rx.get("trend_bypass"):
+            sizing["trend_bypass"] = rx["trend_bypass"]   # onto the approval's risk_json
         if consensus is not None:
             sizing["same_day_consensus"] = consensus
         if (add_loser or {}).get("mode") == "shadow":
@@ -6109,6 +6161,8 @@ def _route_to_approval(result: dict, regime: dict, trading_client) -> None:
                                         price_info=sizing_price_info)
                         if recheck is not None:
                             sizing["recheck_contradiction"] = recheck
+                        if rx.get("trend_bypass"):
+                            sizing["trend_bypass"] = rx["trend_bypass"]
                         if consensus is not None:
                             sizing["same_day_consensus"] = consensus
                         if (add_loser or {}).get("mode") == "shadow":

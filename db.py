@@ -2163,6 +2163,76 @@ def get_open_lot_fills(ticker: str, strict: bool = False) -> dict:
         _put_conn(conn)
 
 
+def get_universe_sweep_coverage(day: str) -> tuple[list[str], list[str]]:
+    """(names queued by the day's universe sweep, names with a verdict from
+    it), for the ET day given as an ISO date. Raises on a database error."""
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT extra_json FROM activity_feed WHERE stage='universe_sweep' "
+                        "AND ts >= (%s::date)::timestamp AT TIME ZONE 'America/New_York' "
+                        "ORDER BY ts DESC LIMIT 5", (day,))
+            queued = next((r[0].get("queued") or [] for r in cur.fetchall()
+                           if isinstance(r[0], dict) and r[0].get("day") == day
+                           and r[0].get("env") == TRADING_ENV), [])
+            cur.execute("SELECT DISTINCT symbol FROM signals WHERE trading_env=%s "
+                        "AND timestamp >= (%s::date)::timestamp AT TIME ZONE 'America/New_York' "
+                        "AND timestamp < (%s::date + 1)::timestamp AT TIME ZONE 'America/New_York' "
+                        "AND provenance->'trigger'->>'path' = 'universe_sweep' "
+                        "AND signal IN ('OPEN','ADD','HOLD','WATCH','PASS','TRIM','EXIT')",
+                        (TRADING_ENV, day, day))
+            done = [r[0] for r in cur.fetchall()]
+        conn.rollback()
+        return list(queued), done
+    finally:
+        _put_conn(conn)
+
+
+def get_trend_bypass_inputs(ticker: str, base_before, titles_since) -> dict:
+    """Stored inputs of agents/trend_bypass.py for one ticker, in one READ
+    ONLY transaction with a 3 s statement timeout: the newest consensus
+    record that holds data (status ok or partial: a partial one is never
+    passed over for an older complete one), the baseline (the newest at or
+    before base_before, else the oldest), the newest fundamentals_history
+    row, the stored market cap, the news titles published since titles_since
+    and the publication time of the newest of the last 200 headlines stored
+    for any name. Raises on a database error."""
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute("SET LOCAL statement_timeout = 3000")
+            keys = ("fetched_at", "eps_estimate", "revenue_estimate", "eps_history")
+            q = ("SELECT fetched_at, eps_estimate, revenue_estimate, eps_history "
+                 "FROM earnings_consensus_history WHERE ticker=%s AND status IN ('ok','partial') ")
+
+            def one(tail, *args):
+                cur.execute(q + tail, (ticker, *args))
+                row = cur.fetchone()
+                return dict(zip(keys, row)) if row else None
+            newest = one("ORDER BY fetched_at DESC LIMIT 1")
+            base = (one("AND fetched_at <= %s ORDER BY fetched_at DESC LIMIT 1", base_before)
+                    or one("ORDER BY fetched_at ASC LIMIT 1"))
+            cur.execute("SELECT recorded_at, revenue_growth_yoy FROM fundamentals_history "
+                        "WHERE ticker=%s ORDER BY recorded_at DESC LIMIT 1", (ticker,))
+            f = cur.fetchone()
+            cur.execute("SELECT title FROM news_log WHERE ticker=%s AND published_at >= %s "
+                        "AND title IS NOT NULL", (ticker, titles_since))
+            titles = [r[0] for r in cur.fetchall()]
+            cur.execute("SELECT MAX(published_at) FROM (SELECT published_at FROM news_log "
+                        "ORDER BY id DESC LIMIT 200) t WHERE published_at <= NOW()")
+            news_newest = (cur.fetchone() or [None])[0]
+            cur.execute("SELECT market_cap FROM fundamentals WHERE ticker=%s", (ticker,))
+            cap = (cur.fetchone() or [None])[0]
+        conn.rollback()
+        return {"consensus": newest, "consensus_base": base,
+                "fundamentals": {"recorded_at": f[0], "revenue_growth_yoy": f[1],
+                                 "market_cap": cap} if f else None,
+                "titles": titles, "news_newest_at": news_newest}
+    finally:
+        _put_conn(conn)
+
+
 def get_last_broker_exit(ticker: str, days: int, strict: bool = False) -> dict | None:
     """The newest exit the bot did not place on this ticker (trade_outcomes
     exit_source 'broker_exit': a resting stop fill, or a sale made at the

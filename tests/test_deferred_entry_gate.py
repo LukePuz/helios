@@ -86,6 +86,7 @@ def _execute_args(m):
     return m["execute"].call_args
 
 
+@pytest.mark.switches(DEFERRED_BUY_SPACING_S=0)   # two runs back to back
 @pytest.mark.parametrize("action", ["OPEN", "ADD"])
 def test_no_stop_fill_executes_with_identical_args(gate_on, action, monkeypatch):
     on = _run(_approval(action), {"return_value": None})

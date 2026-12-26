@@ -808,6 +808,49 @@ ENTRY_TREND_GATE_MAX_BAR_AGE_DAYS = 5
 # stands down in an up-market. A failed or stale market read does not block.
 # Empty string turns the condition off (gate on the stock alone).
 ENTRY_TREND_GATE_MARKET_TICKER = "SPY"
+# Trend-rule bypass (agents/trend_bypass.py; Luke, 2026-12-25). A buy that
+# the entry trend gate above or the analyst's 8-point uptrend check would
+# stop may go on when the business has not got worse: conviction at least
+# TREND_BYPASS_MIN_CONVICTION, last reported sales growth at least
+# TREND_BYPASS_MIN_SALES_GROWTH (a fraction), the last quarter's EPS not
+# below the estimate, neither the sales nor the EPS estimate cut by more than
+# TREND_BYPASS_MAX_ESTIMATE_CUT_PCT percent over about
+# TREND_BYPASS_ESTIMATE_LOOKBACK_DAYS days, no late-filing, restatement,
+# internal-controls or auditor headline in TREND_BYPASS_RED_FLAG_DAYS days,
+# and no approved buy of the name in TREND_BYPASS_REBUY_DAYS days. A missing,
+# failed or older-than-TREND_BYPASS_MAX_DATA_AGE_DAYS read leaves the trend
+# rule in force. The stop-out gate, earnings blackout, caps, sizing and stops
+# are untouched. "off" no read; "shadow" records what it would do; "enforce"
+# lets the buy past the trend rule. Not read from .env.
+TREND_BYPASS_MODE = "shadow"
+TREND_BYPASS_MIN_CONVICTION = 7
+TREND_BYPASS_MIN_SALES_GROWTH = 0.10
+TREND_BYPASS_MAX_ESTIMATE_CUT_PCT = 2.0
+TREND_BYPASS_ESTIMATE_LOOKBACK_DAYS = 30
+TREND_BYPASS_RED_FLAG_DAYS = 10
+TREND_BYPASS_REBUY_DAYS = 7
+TREND_BYPASS_MAX_DATA_AGE_DAYS = 5
+# Deferred buys one at a time (tasks.retry_deferred_entry). Buys approved
+# while the market is closed all come due at the open, on three workers. Each
+# re-sizes against the account's cash and positions, so at once they could
+# spend the same cash and pass the same caps. One now re-sizes and executes
+# while the others wait their turn, and after a buy the next one waits this
+# many seconds for the fill to show in the account (IBKR updates cash late).
+# 0 = no turns (shipped: they all run when due, as before). 45 is the tested
+# value, meant to go on with UNIVERSE_SWEEP_ENABLED, which can approve several
+# buys before one open. An unreadable Redis runs them as before. Not read from
+# .env.
+DEFERRED_BUY_SPACING_S = 0
+# Scheduled pass over the watchlist (tasks.universe_sweep; Luke, 2026-12-25).
+# On trading days from 06:00 ET, one full analysis of every watchlist name
+# not held, whether or not it is in the news (held names keep their own daily
+# review), in an order that changes each day. The analyses use the last LLM
+# queue, so news on any name goes first. Nothing starts at or after
+# UNIVERSE_SWEEP_CUTOFF_ET. Verdicts are ordinary ones, marked
+# provenance.trigger.path "universe_sweep": a buy goes through every gate and
+# waits for the open like any pre-market buy. Not read from .env.
+UNIVERSE_SWEEP_ENABLED = False
+UNIVERSE_SWEEP_CUTOFF_ET = (9, 15)
 # Gate-aware routing shadow (agents/crew.py:_gate_route_record; roadmap
 # 04ee). Record only: after each 72B verdict, whether the live buy-side gates
 # above (and a pending approval) would block an OPEN/ADD of the name at that

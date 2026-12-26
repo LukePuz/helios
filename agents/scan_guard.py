@@ -71,12 +71,15 @@ def _lost_reason(candidate: dict, by_ticker: dict) -> str | None:
     return None
 
 
-def log_no_verdict(ticker: str, reason: str, candidate: dict | None = None) -> None:
-    """One NO_VERDICT signals row. Never raises."""
+def log_no_verdict(ticker: str, reason: str, candidate: dict | None = None,
+                   path: str = "daily_scan") -> None:
+    """One NO_VERDICT signals row; path is what asked (crew.process_candidates).
+    Never raises."""
     try:
         import db
         db.log_signal(ticker, "NO_VERDICT", 0.0, reason[:500],
-                      provenance={"trigger": {"path": "daily_scan", "source": "scanner"}},
+                      provenance={"trigger": {"path": path,
+                                              "source": "scanner" if path == "daily_scan" else path}},
                       decision={"no_verdict": reason[:500],
                                 "priority": (candidate or {}).get("priority"),
                                 "composite_score": (candidate or {}).get("composite_score")})
@@ -85,7 +88,7 @@ def log_no_verdict(ticker: str, reason: str, candidate: dict | None = None) -> N
 
 
 def log_lost_candidates(candidates: list[dict], results: list[dict] | None,
-                        batch_error: str | None = None) -> int:
+                        batch_error: str | None = None, path: str = "daily_scan") -> int:
     """NO_VERDICT rows for scan candidates whose analysis was lost. With
     batch_error every candidate is lost. Returns the number of rows."""
     by_ticker = {r.get("ticker"): r for r in (results or [])}
@@ -95,6 +98,6 @@ def log_lost_candidates(candidates: list[dict], results: list[dict] | None,
         reason = (f"analyze_batch raised: {batch_error}" if batch_error is not None
                   else _lost_reason(c, by_ticker))
         if reason:
-            log_no_verdict(ticker, reason, c)
+            log_no_verdict(ticker, reason, c, path=path)
             n += 1
     return n

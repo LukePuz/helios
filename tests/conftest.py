@@ -703,6 +703,15 @@ def _no_held_exit_reads(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_trend_bypass(monkeypatch):
+    """The trend-rule bypass (agents/trend_bypass.py, TREND_BYPASS_MODE) reads
+    the database for a buy a trend rule stops. Off here so existing gate tests
+    see no new read; tests/test_trend_bypass.py turns it on."""
+    import config
+    _switch_off(monkeypatch, config, "TREND_BYPASS_MODE", "off")
+
+
+@pytest.fixture(autouse=True)
 def _explicit_switches(request, monkeypatch, _no_entry_quality_row, _no_recheck_contradiction_read,
                        _no_same_day_consensus_read, _no_news_timeline, _no_scan_tier_funnel,
                        _entry_gates_off, _no_add_lot_r_read, _no_add_stop_qty_from_broker,
@@ -711,7 +720,7 @@ def _explicit_switches(request, monkeypatch, _no_entry_quality_row, _no_recheck_
                        _no_price_source_buy_record, _no_stale_earnings_read,
                        _no_plan_keys_record, _no_latency_record, _no_ib_link_guard_shadow,
                        _no_book_plan_record, _no_borrow_snapshot,
-                       _no_daily_records, _no_commit_log):
+                       _no_daily_records, _no_commit_log, _no_trend_bypass):
     """@pytest.mark.switches(NAME=value, ...): set by name on config, in both
     modes. It depends on every switch-off fixture, so it runs after them and
     the marker wins. A name config.py lacks is an error (a typo would test
@@ -950,6 +959,13 @@ class _FakeRedis:
         _FakeRedis._expire()
         _FakeRedis.expires.pop(key, None)
         return int(_FakeRedis.store.pop(key, None) is not None)
+
+    def expire(self, key, seconds):
+        _FakeRedis._expire()
+        if key not in _FakeRedis.store:
+            return 0
+        _FakeRedis.expires[key] = _FakeRedis.clock + float(seconds)
+        return 1
 
     def ping(self):
         return True

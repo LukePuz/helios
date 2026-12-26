@@ -108,6 +108,7 @@ def test_a_running_chain_is_not_cut_by_the_age_rule(attempts):
     analyse.assert_not_called()
 
 
+@pytest.mark.switches(DEFERRED_BUY_SPACING_S=0)   # two runs back to back
 def test_a_chain_that_crosses_16h_after_its_first_run():
     """First run at 15.9 h executes (say a pending gap); its gap re-check at
     16.1 h is not aged out."""

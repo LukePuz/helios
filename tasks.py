@@ -778,6 +778,19 @@ app.conf.beat_schedule = {
         "schedule": crontab(hour="5-18", minute=17, day_of_week="mon-fri"),
         "options":  {"queue": INGESTION_QUEUE, "expires": 1800},
     },
+    # Scheduled pass over the watchlist (config.UNIVERSE_SWEEP_ENABLED): the
+    # first run with a readable broker enqueues the day's names; later runs
+    # that day do nothing. 09:20 records what got a verdict.
+    "universe-sweep": {
+        "task":     "tasks.universe_sweep",
+        "schedule": crontab(hour="6-8", minute="0,30", day_of_week="mon-fri"),
+        "options":  {"queue": "ops", "expires": 1500},
+    },
+    "universe-sweep-summary": {
+        "task":     "tasks.universe_sweep_summary",
+        "schedule": crontab(hour=9, minute=20, day_of_week="mon-fri"),
+        "options":  {"queue": "ops", "expires": 3600},
+    },
     # Record only (daily_records.py): the day's tradeable-names snapshot and
     # non-finite price-bar line. 10:05 runs only what 09:50 missed.
     "daily-snapshots": {
@@ -2109,10 +2122,79 @@ def _pending_entry_news(approval: dict) -> dict | None:
         return None
 
 
+# One deferred buy at a time (config.DEFERRED_BUY_SPACING_S): the key's holder
+# re-sizes and executes; the key outlives a crashed holder by its TTL only.
+_DEFERRED_BUY_TURN_KEY = "helios:deferred_buy_turn"
+_DEFERRED_BUY_TURN_TTL_S = 300
+_DEFERRED_BUY_WAIT_S = 20
+
+
+def _take_deferred_buy_turn(approval_id) -> bool | None:
+    """True: this approval has the turn. False: another one has it. None: no
+    turns (spacing 0, or Redis unreadable), so the buy runs as before."""
+    try:
+        import config
+        if not float(getattr(config, "DEFERRED_BUY_SPACING_S", 0) or 0) > 0:
+            return None
+        return bool(stop_lock._redis().set(_DEFERRED_BUY_TURN_KEY, str(approval_id), nx=True,
+                                           ex=_DEFERRED_BUY_TURN_TTL_S))
+    except Exception as e:
+        log.warning(f"deferred buy turn unreadable ({type(e).__name__}); approval #{approval_id} "
+                    f"runs without one")
+        return None
+
+
+def _end_deferred_buy_turn(approval_id, bought: bool) -> None:
+    """Give the turn up: at once when nothing was bought, else after
+    DEFERRED_BUY_SPACING_S, so the next buy sizes on the account with this
+    fill in it. Only the holder's own key is touched. Never raises."""
+    try:
+        import config
+        r = stop_lock._redis()
+        held = r.get(_DEFERRED_BUY_TURN_KEY)
+        held = held.decode() if isinstance(held, bytes) else held
+        if held != str(approval_id):
+            return
+        if bought:
+            r.expire(_DEFERRED_BUY_TURN_KEY, max(1, int(config.DEFERRED_BUY_SPACING_S)))
+        else:
+            r.delete(_DEFERRED_BUY_TURN_KEY)
+    except Exception as e:
+        log.warning(f"deferred buy turn not released ({type(e).__name__}); it expires in "
+                    f"{_DEFERRED_BUY_TURN_TTL_S} s")
+
+
 @app.task(name="tasks.retry_deferred_entry", bind=True, max_retries=0)
 def retry_deferred_entry(self, approval_id: int, gap_retry_attempt: int = 1, price_retry_attempt: int = 1,
                          recheck_attempt: int = 1):
+    """Run one deferred OPEN/ADD (_retry_deferred_entry), one at a time across
+    the workers. While another has the turn this one is scheduled again in
+    _DEFERRED_BUY_WAIT_S with the same counters, before anything about it is
+    read or recorded; if that can't be scheduled it runs now, as it did
+    before turns existed."""
+    args = [approval_id, gap_retry_attempt, price_retry_attempt, recheck_attempt]
+    turn = _take_deferred_buy_turn(approval_id)
+    if turn is False:
+        try:
+            retry_deferred_entry.apply_async(args=args, countdown=_DEFERRED_BUY_WAIT_S, queue="ops")
+            log.info(f"retry_deferred_entry: approval #{approval_id} waits for another deferred buy")
+            return
+        except Exception as e:
+            log.warning(f"retry_deferred_entry: approval #{approval_id} could not be put back "
+                        f"({type(e).__name__}); running it now")
+    bought = False
+    try:
+        bought = _retry_deferred_entry(*args)
+    finally:
+        if turn:
+            _end_deferred_buy_turn(approval_id, bool(bought))
+
+
+def _retry_deferred_entry(approval_id: int, gap_retry_attempt: int = 1, price_retry_attempt: int = 1,
+                          recheck_attempt: int = 1) -> bool | None:
     """
+    True when the order executed, else None or False.
+
     Retry for a new-entry (OPEN/ADD) approval that execution.execute_approved
     deferred, for any of three reasons: the market was closed at analysis
     time (scheduled via market_data.next_market_open() -- see
@@ -2329,6 +2411,7 @@ def retry_deferred_entry(self, approval_id: int, gap_retry_attempt: int = 1, pri
     log.info(f"retry_deferred_entry: [{ticker}] approval #{approval_id} "
              f"{'executed' if success else 'still failed'} on retry "
              f"(gap_attempt={gap_retry_attempt}, price_attempt={price_retry_attempt})")
+    return bool(success)
 
 
 HELD_SELL_RETRY_DELAY_S = 300
@@ -10359,6 +10442,118 @@ def _check_c6_bar_outcomes(today=None) -> int:
     except Exception as e:
         log.warning(f"c6 bar outcomes failed: {e}")
         return 0
+
+
+def _sweep_day(now=None):
+    """(now ET, the day's cutoff ET) on a trading day with the sweep on, else
+    None."""
+    import config
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    from market_calendar import NYSE_HOLIDAYS
+    if not getattr(config, "UNIVERSE_SWEEP_ENABLED", False):
+        return None
+    et = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo("America/New_York"))
+    if et.weekday() >= 5 or et.date() in NYSE_HOLIDAYS:
+        return None
+    h, m = config.UNIVERSE_SWEEP_CUTOFF_ET
+    return et, et.replace(hour=h, minute=m, second=0, microsecond=0)
+
+
+def _sweep_order(tickers, day) -> list[str]:
+    """The names in an order fixed by the day (sha256 of day and ticker), so
+    a pass cut short does not always miss the same names and the order can
+    be rebuilt later."""
+    import hashlib
+    return sorted(tickers, key=lambda t: hashlib.sha256(f"{day.isoformat()}|{t}".encode()).hexdigest())
+
+
+@app.task(name="tasks.universe_sweep")
+def universe_sweep(now=None) -> dict:
+    """Enqueue one analysis per watchlist name not held, once per trading day
+    before config.UNIVERSE_SWEEP_CUTOFF_ET (UNIVERSE_SWEEP_ENABLED). The jobs
+    go to the last LLM queue and expire at the cutoff. An unreadable broker
+    enqueues nothing and leaves the day to the next run. One activity_feed
+    row (stage universe_sweep) with the order. Never raises."""
+    try:
+        window = _sweep_day(now)
+        if window is None or window[0] >= window[1]:
+            return {}
+        et, cutoff = window
+        day = et.date()
+        import db
+        from config import TRADING_ENV
+        key = f"universe_sweep_day_{TRADING_ENV}"
+        if db.get_state_strict(key) == day.isoformat():
+            return {"status": "already_queued"}
+        from agents.crew import _get_positions
+        from ibkr import IBKRClient
+        from knowledge_loader import load_watchlist
+        positions = _get_positions(IBKRClient(), strict=True)
+        if positions is None:
+            log.warning("Universe sweep: broker positions unreadable; the next run tries again")
+            return {"status": "no_broker"}
+        names = sorted(load_watchlist())
+        order = _sweep_order([t for t in names if t not in positions], day)
+        # Marked first: a failure part way must not enqueue the names twice.
+        # Without a mark that landed nothing is queued (the next run tries).
+        if db.set_state_verified([(key, day.isoformat())]):
+            log.warning("Universe sweep: the day's mark was not stored; nothing queued")
+            return {"status": "not_marked"}
+        for t in order:
+            universe_sweep_name.apply_async(args=[t, day.isoformat()], queue=SHADOW_LLM_QUEUE,
+                                            expires=cutoff)
+        held = sorted(t for t in names if t in positions)
+        db.log_activity("universe_sweep", "", f"universe sweep {day}: {len(order)} names queued, "
+                        f"{len(held)} held left to their own review", "neutral",
+                        {"day": day.isoformat(), "queued": order, "held": held,
+                         "cutoff": cutoff.isoformat(), "env": TRADING_ENV})
+        log.info(f"Universe sweep {day}: {len(order)} names queued")
+        return {"status": "queued", "names": len(order), "held": len(held)}
+    except Exception as e:
+        log.warning(f"universe sweep not queued: {type(e).__name__}: {e}")
+        return {"status": "error", "error": type(e).__name__}
+
+
+@app.task(name="tasks.universe_sweep_name")
+def universe_sweep_name(ticker: str, day: str, now=None) -> str:
+    """One name of the day's pass (agents.crew.sweep_ticker). Does nothing
+    when the switch is off, on another day, at or after the cutoff, or once
+    the name is held. No retry: a missed name shows in the 09:20 summary."""
+    window = _sweep_day(now)
+    if window is None or window[0].date().isoformat() != day or window[0] >= window[1]:
+        return "skipped"
+    if ticker in _held_tickers():
+        return "held"
+    from agents.crew import sweep_ticker
+    results = sweep_ticker(ticker)
+    return (results[0].get("action") or "none") if results else "no_verdict"
+
+
+@app.task(name="tasks.universe_sweep_summary")
+def universe_sweep_summary(now=None) -> dict:
+    """Record only: how many of the day's queued names have a verdict from
+    the pass, and which do not (activity_feed stage universe_sweep_summary).
+    Never raises."""
+    try:
+        window = _sweep_day(now)
+        if window is None:
+            return {}
+        day = window[0].date().isoformat()
+        import db
+        from config import TRADING_ENV
+        queued, done = db.get_universe_sweep_coverage(day)
+        missed = sorted(set(queued) - set(done))
+        db.log_activity("universe_sweep_summary", "", f"universe sweep {day}: {len(set(queued) & set(done))} of "
+                        f"{len(queued)} names got a verdict", "neutral",
+                        {"day": day, "queued": len(queued), "with_verdict": len(set(queued) & set(done)),
+                         "missed": missed, "env": TRADING_ENV})
+        if missed:
+            log.warning(f"Universe sweep {day}: no verdict for {', '.join(missed)}")
+        return {"queued": len(queued), "missed": missed}
+    except Exception as e:
+        log.warning(f"universe sweep summary failed: {type(e).__name__}: {e}")
+        return {}
 
 
 @app.task(name="tasks.verdict_vote_draw", soft_time_limit=470, time_limit=490)

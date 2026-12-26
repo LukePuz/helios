@@ -3391,6 +3391,7 @@ def _analyze_inner(candidate: dict, situation_brief: str, regime_packet: dict | 
     # Log-only record of the check (M270): the result, or why there is none.
     # The gate below still reads trend_template, so None still passes.
     trend_template_record = {"status": "not_run"}
+    trend_bypass_record = None   # agents/trend_bypass.py, when the check fails
     if bucket == "Accelerator" and action in ("OPEN", "ADD"):
         tt_status: dict = {}
         try:
@@ -3402,6 +3403,15 @@ def _analyze_inner(candidate: dict, situation_brief: str, regime_packet: dict | 
         trend_template_record = (trend_template if trend_template is not None
                                  else {"status": tt_status.get("status") or "insufficient_history"})
         if trend_template is not None and not trend_template["pass"]:
+            # The business test may let the buy past this check
+            # (TREND_BYPASS_MODE "enforce"); None when it is off.
+            from agents import trend_bypass
+            trend_bypass_record = trend_bypass.evaluate(ticker, conviction, "trend_template")
+            trend_bypass.log_row(ticker, action, conviction, trend_bypass_record)
+        if (trend_bypass_record or {}).get("applied"):
+            log.info(f"[{ticker}] Trend Template failed ({trend_template['reasoning']}); "
+                     f"{trend_bypass.summary(trend_bypass_record)}")
+        elif trend_template is not None and not trend_template["pass"]:
             log.info(f"[{ticker}] Trend Template failed ({trend_template['reasoning']}) — downgrading to WATCH")
             gates.append(f"trend template: {action} -> WATCH")
             action = "WATCH"
@@ -3477,6 +3487,14 @@ def _analyze_inner(candidate: dict, situation_brief: str, regime_packet: dict | 
             gates.append(f"{fund_label}: conviction {conviction} -> 6"
                          + (" (ETF; exemption off)" if is_etf else ""))
             conviction = 6
+            from config import TREND_BYPASS_MIN_CONVICTION
+            if (trend_bypass_record or {}).get("applied") and conviction < TREND_BYPASS_MIN_CONVICTION:
+                # The bypass was judged on the conviction before this cap.
+                trend_bypass_record = {**trend_bypass_record, "applied": False, "allowed": False,
+                                       "failed": ["conviction"], "revoked": "conviction capped"}
+                gates.append(f"trend template: {action} -> WATCH (bypass revoked, conviction capped)")
+                action = "WATCH"
+                parsed["pass_to_risk"] = False
 
     # Validate pass_to_risk
     actionable = action in ("OPEN", "ADD", "TRIM", "EXIT")
@@ -3721,6 +3739,9 @@ def _analyze_inner(candidate: dict, situation_brief: str, regime_packet: dict | 
                 # The Trend Template check (M273): its result, or why there
                 # is none; the replay harness reads it.
                 "trend_template": trend_template_record,
+                # The business test on a failed check (agents/trend_bypass.py);
+                # None when the check passed, did not run or the test is off.
+                "trend_bypass": trend_bypass_record,
                 # Record only: would the live buy gates block an OPEN/ADD now
                 # (crew._gate_route_record).
                 "gate_route": gate_route,
@@ -3821,9 +3842,11 @@ def analyze_batch(
     positions: dict[str, dict] | None = None,
     trading_client=None,
     held_as_of: str | None = None,
+    path: str = "daily_scan",
 ) -> list[dict]:
     """
-    Analyze a batch of scanner candidates.
+    Analyze a batch of scanner candidates. path is stored as
+    provenance.trigger.path ("daily_scan" or "universe_sweep").
     Limits to max_candidates to control inference time on smaller models.
 
     Each candidate gets a full situation brief (context_engine.build_scan_brief)
@@ -3864,7 +3887,8 @@ def analyze_batch(
             candidate = {**candidate, "held": ticker in positions, "held_as_of": held_as_of}
         try:
             result = analyze(candidate, situation_brief=brief, regime_packet=regime_packet,
-                             trigger=trigger_record("daily_scan", {"source": "scanner"}))
+                             trigger=trigger_record(
+                                 path, {"source": "scanner" if path == "daily_scan" else path}))
             results.append(result)
         except Exception as e:
             log.error(f"[{ticker}] Analyze failed: {e}")

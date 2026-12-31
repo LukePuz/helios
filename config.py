@@ -1087,6 +1087,14 @@ NEWS_TIMELINE_PATHS = ("event", "daily_scan", "scheduled_review", "earnings_revi
 HASH_COMMIT_LOG_ENABLED = True
 HASH_COMMIT_LOG_DIR = "~/helios-private/commitlog"
 
+# The text the 7B screener read (record only; agents/screen_text.py): one line
+# per screen in a private local file under SCREEN_TEXT_DIR (outside the repo
+# and any sync), so the exact prompt can be rebuilt later. The vector store
+# drops news after 90 days and the signals row never keeps the text. Never read
+# by the screen, the prompt, gates or routing. Off: no file. Not read from .env.
+SCREEN_TEXT_RECORD_ENABLED = True
+SCREEN_TEXT_DIR = "~/helios-private/screen-text"
+
 # 7B screen read timeout (audit 2026-11-26-1253 #3). Off (the shipped
 # default): a 7B read timeout goes straight to the keyword fallback, as
 # before. On: tasks.screen_event retries the screen once, after
@@ -2034,3 +2042,10 @@ INPUT_TIME_CHECK_ENABLED = True
 # reads the files. Off: no fetch. Not read from .env.
 MINUTE_BARS_ENABLED = True
 MINUTE_BARS_DIR = "~/helios-research/01 Data/minute-bars"
+
+# Decisions made on or after this New York date are not compared with later
+# prices, by any readout or nightly record, until the study is registered
+# (study_hold.py), so the study's data stays unseen. Earlier decisions are
+# pilot data and are scored as before. The decisions and prices are still
+# saved, so nothing is lost. None scores everything. Not read from .env.
+OUTCOME_HOLD_FROM = "2027-01-01"

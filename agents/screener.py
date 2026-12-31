@@ -1431,15 +1431,16 @@ def screen(event: dict) -> dict:
         pass
 
     held = _is_held(ticker)
-    prompt = _SCREENER_PROMPT.format(
-        symbols=", ".join(SYMBOLS),
-        source=source,
-        ticker=ticker,
-        tier=tier,
-        held="yes" if held else "no",
-        title=title,
-        content=(event.get("text") or "")[:SCREENER_CONTENT_CAP],
-    )
+    prompt_values = {
+        "symbols": ", ".join(SYMBOLS),
+        "source": source,
+        "ticker": ticker,
+        "tier": tier,
+        "held": "yes" if held else "no",
+        "title": title,
+        "content": (event.get("text") or "")[:SCREENER_CONTENT_CAP],
+    }
+    prompt = _SCREENER_PROMPT.format(**prompt_values)
 
     _CALL_RECORD.last = None
     raw = _call_ollama(prompt)
@@ -1644,6 +1645,11 @@ def screen(event: dict) -> dict:
                 "blank" if not str(rv).strip() else None)
     except Exception as e:
         log.warning(f"screener provenance failed: {e}")
+
+    # Record only: the text this screen read, to a private local file
+    # (agents/screen_text.py). Read by nothing; never raises.
+    from agents import screen_text
+    screen_text.record(event, prompt, _SCREENER_PROMPT, prompt_values, raw, result)
 
     log.info(
         f"Screened [{source}] {ticker}: "

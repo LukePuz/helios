@@ -10277,6 +10277,8 @@ def _check_c6_bar_outcomes(today=None) -> int:
         from agents.analyst import shadow_versions
         rows = db.get_activity_rows(STAGE, "verdict", days=_C6_OUTCOME_LOOKBACK_DAYS)
         rows = [v for v in (rows or []) if v.get("shadow_key") and v.get("as_of") and v.get("ticker")]
+        import study_hold
+        rows, _ = study_hold.scorable(rows, lambda v: v["as_of"])   # study decisions stay unscored
         if not rows:
             return 0
         today = (today or datetime.now(ZoneInfo("America/New_York")).date()).isoformat()

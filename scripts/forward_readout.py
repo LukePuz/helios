@@ -49,6 +49,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import study_hold  # noqa: E402  (repo root, on the path from the line above)
 
 NY = ZoneInfo("America/New_York")
 HORIZONS = (5, 10, 20)
@@ -225,6 +226,11 @@ def conviction_extra(fields) -> dict:
     return {"conviction": conviction_of(fields), "logprob_expected": logprob_expected_of(fields)}
 
 
+class Groups(dict):
+    """collect's label -> records, with the number of rows left unscored."""
+    held_back = 0
+
+
 def collect(rows, bars: dict[str, list[tuple[date, float]]], label_fn=None,
             extra_fn=None) -> dict[str, list[dict]]:
     """rows: (symbol, kind, ts, decision). bars: ticker -> [(date, close)].
@@ -233,15 +239,18 @@ def collect(rows, bars: dict[str, list[tuple[date, float]]], label_fn=None,
     tickers whose non-finite close blocked horizon k (empty when none; the
     row then has f and x None). label_fn(kind, decision) names
     the group (default gate_label); extra_fn(decision) adds fields to each
-    record (default none)."""
+    record (default none). Rows study_hold holds back are left out and
+    counted on the result (Groups.held_back)."""
     label_fn = label_fn or gate_label
+    rows, n_held = study_hold.scorable(rows, lambda r: r[2])
     series = {}
     for t, b in bars.items():
         clean = sorted((d, float(c)) for d, c in b if c is not None)
         series[t] = ({d: c for d, c in clean}, [d for d, _ in clean])
     bench = series.get(BENCHMARK)
     sessions = bench[1] if bench else []
-    seen, out = set(), {}
+    seen, out = set(), Groups()
+    out.held_back = n_held
     for symbol, kind, ts, decision in sorted(rows, key=lambda r: r[2]):
         d0 = session_zero(ts, sessions)
         if d0 is None:
@@ -321,6 +330,9 @@ def readout(groups: dict[str, list[dict]], since: date, env: str, head: str,
         lines.append("| (no rows) | | | | | | | | | |")
     lines += ["", "Small groups are noise: rows of one day move together, so a few sessions "
               "can look like a pattern."]
+    held = study_hold.note(getattr(groups, "held_back", 0))
+    if held:
+        lines += ["", held]
     return "\n".join(lines) + "\n"
 
 

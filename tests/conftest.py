@@ -77,6 +77,26 @@ def _commit_log_dir_session_temp():
     yield
 
 
+_SESSION_SCREEN_TEXT_DIR = os.path.join(tempfile.mkdtemp(prefix="helios-test-screentext-"), "screen-text")
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _screen_text_dir_session_temp():
+    """As above for config.SCREEN_TEXT_DIR (agents/screen_text.py): no test run
+    writes to the real ~/helios-private/screen-text."""
+    import config
+    from agents import screen_text
+    config.SCREEN_TEXT_DIR = _SESSION_SCREEN_TEXT_DIR
+    real = os.path.realpath(os.path.expanduser(screen_text.DEFAULT_DIR))
+    configured_root = screen_text._root
+
+    def test_root():
+        root = configured_root()
+        return _SESSION_SCREEN_TEXT_DIR if os.path.realpath(root) == real else root
+    screen_text._root = test_root
+    yield
+
+
 def pytest_report_header(config):
     return ("config switches: SHIPPED DEFAULTS (HELIOS_TEST_SHIPPED_DEFAULTS=1)"
             if SHIPPED_DEFAULTS else "config switches: conftest switch-off defaults")
@@ -437,6 +457,15 @@ def _no_commit_log(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_screen_text(monkeypatch):
+    """The screener's text record (agents/screen_text.py,
+    SCREEN_TEXT_RECORD_ENABLED) writes a local file per screen. Off here;
+    tests/test_screen_text.py turns it on."""
+    import config
+    _switch_off(monkeypatch, config, "SCREEN_TEXT_RECORD_ENABLED", False)
+
+
+@pytest.fixture(autouse=True)
 def _no_plan_keys_record(monkeypatch):
     """A REVISE observation reads the trades table and each exit frame row
     reads the active plan and the next earnings date (record only,
@@ -720,7 +749,7 @@ def _explicit_switches(request, monkeypatch, _no_entry_quality_row, _no_recheck_
                        _no_price_source_buy_record, _no_stale_earnings_read,
                        _no_plan_keys_record, _no_latency_record, _no_ib_link_guard_shadow,
                        _no_book_plan_record, _no_borrow_snapshot,
-                       _no_daily_records, _no_commit_log, _no_trend_bypass):
+                       _no_daily_records, _no_commit_log, _no_trend_bypass, _no_screen_text):
     """@pytest.mark.switches(NAME=value, ...): set by name on config, in both
     modes. It depends on every switch-off fixture, so it runs after them and
     the marker wins. A name config.py lacks is an error (a typo would test

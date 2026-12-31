@@ -72,6 +72,7 @@ from zoneinfo import ZoneInfo
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
+import study_hold  # noqa: E402  (repo root, on the path from the line above)
 
 NY = ZoneInfo("America/New_York")
 MIN_N = 5
@@ -526,9 +527,11 @@ def build(plans: list[dict], bars: dict, since: date, env: str, head: str, now: 
           extra: dict | None = None) -> str:
     """extra: {"lots", "buys", "revise_rows"} (from _fetch_extra) adds the chain,
     episode and REVISE sections; None leaves them out."""
+    plans, n_held = study_hold.scorable(plans, lambda p: p["created_at"])
     recs = [analyse_plan(p, bars.get(p["ticker"], [])) for p in plans]
     last_bar = max((b["date"] for bs in bars.values() for b in bs), default=None)
-    return readout(recs, since, env, head, now, last_bar, extra)
+    text = readout(recs, since, env, head, now, last_bar, extra)
+    return text + f"\n{study_hold.note(n_held)}\n" if n_held else text
 
 
 def _fetch(since: date, env: str):

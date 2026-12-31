@@ -172,7 +172,7 @@ Celery's `timezone` is `America/New_York` with `enable_utc=True` (`tasks.py:40-4
 | `refresh-price-history` | `refresh_price_history` | Mon-Fri 16:45 | ingestion | Watchlist daily bars cache |
 | `refresh-fundamentals` | `refresh_fundamentals` | Mon-Fri 17:00 | ingestion | Fundamentals table |
 | `refresh-trade-ladder` | `refresh_trade_ladder` | Mon-Fri 17:15 | ingestion | Nightly price-level ladder (`agents/trade_ladder.py`) |
-| `weekly-readouts` | `weekly_readouts` | Fri 17:37 | ops | Forward readouts (gate, conviction, shadow kinds, vol shadow, fill lag, compiled plan levels; 8 weeks) into `logs/readouts/weekly-YYYY-MM-DD.md`, newest 12 kept; read-only, sends nothing (`weekly_readouts.py`) |
+| `weekly-readouts` | `weekly_readouts` | Fri 17:37 | ops | Forward readouts (gate, conviction, shadow kinds, vol shadow, fill lag, compiled plan levels; 8 weeks) into `logs/readouts/weekly-YYYY-MM-DD.md`, newest 12 kept; read-only, sends nothing (`weekly_readouts.py`) Decisions made on or after `OUTCOME_HOLD_FROM` are not scored (`study_hold.py`). |
 | `prune-seen-items` | `prune_seen_items` | Fri 17:50 | ops | Prune dedupe table |
 | `weekly-self-review` | `weekly_self_review` | Fri 18:00 | llm_p1 | LLM-written weekly performance review |
 | `prune-vector-store` | `prune_vector_store` | Sun 03:00 (runs via Monday catch-up) | ops | Prune ChromaDB |

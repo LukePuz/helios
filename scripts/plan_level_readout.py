@@ -48,6 +48,7 @@ from zoneinfo import ZoneInfo
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
+import study_hold  # noqa: E402  (repo root, on the path from the line above)
 
 NY = ZoneInfo("America/New_York")
 PRICE_LEVELS = (("structural_stop", "down"), ("t1", "up"), ("t2", "up"), ("add_trigger", "up"))
@@ -315,6 +316,7 @@ def _fetch(since: date, env: str):
 
 
 def build(plans, outcomes, bars, since: date, env: str, head: str, now: datetime) -> str:
+    plans, n_held = study_hold.scorable(plans, lambda p: p["created_at"])
     compiled = [p for p in plans if p.get("levels_source")]
     recs = analyse(compiled, bars, outcomes, now)
     summary = in_force_summary(in_force(compiled, bars, outcomes, now), outcomes)
@@ -322,7 +324,8 @@ def build(plans, outcomes, bars, since: date, env: str, head: str, now: datetime
     closes = {t: [(b["date"], b["close"]) for b in bs] for t, bs in bars.items()}
     fwd = fr.readout(fr.collect(forward_rows(recs, summary), closes,
                                 label_fn=lambda kind, dec: kind), since, env, head)
-    return readout(recs, summary, fwd, since, env, head, len(plans) - len(compiled))
+    text = readout(recs, summary, fwd, since, env, head, len(plans) - len(compiled))
+    return text + f"\n{study_hold.note(n_held)}\n" if n_held else text
 
 
 def main() -> None:

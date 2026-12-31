@@ -4755,6 +4755,9 @@ def _entry_gate_reclaim_record(ticker: str, result: dict, gate: dict, trend: dic
         from datetime import datetime, timedelta, timezone
         from zoneinfo import ZoneInfo
         now = now or datetime.now(timezone.utc)
+        import study_hold
+        if study_hold.held_back(now):
+            return False    # results of study decisions wait (study_hold.py)
         gates = [g for g in ("stopout", "trend", "add_loser")
                  if isinstance(gate.get(g), dict) and gate[g].get("blocked") is True]
         if not gates:
@@ -5285,6 +5288,9 @@ def _unrouted_verdict_forward_record(result: dict, now=None) -> bool:
         from datetime import datetime, timezone
         from zoneinfo import ZoneInfo
         now = now or datetime.now(timezone.utc)
+        import study_hold
+        if study_hold.held_back(now):
+            return False    # results of study decisions wait (study_hold.py)
         now_et = now.astimezone(ZoneInfo("America/New_York"))
         et_date = now_et.date().isoformat()
         prov = result.get("provenance") if isinstance(result.get("provenance"), dict) else {}

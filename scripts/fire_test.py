@@ -67,6 +67,8 @@ def main():
 
     # ── 1. SCREENER ──────────────────────────────────────────────────────────
     _divider("STAGE 1 / 4 -- Screener (7B filter)")
+    import config
+    config.SCREEN_TEXT_RECORD_ENABLED = False   # a test event isn't saved with the real screens
     from agents.screener import screen
     screening = screen(TEST_EVENT)
     print(f"  relevant  : {screening['relevant']}")

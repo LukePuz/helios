@@ -330,9 +330,11 @@ _WALL_CLOCK = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?\+00:00$")
 
 def _clockless(v):
     """v with wall-clock ISO times (e.g. arrival.sizing_at, written at the
-    moment of the run) replaced by a marker, so two runs compare."""
+    moment of the run) and minutes_since_open (read from the clock, a new
+    value every 6 s) replaced by a marker, so two runs compare."""
     if isinstance(v, dict):
-        return {k: _clockless(x) for k, x in v.items()}
+        return {k: "<wall clock>" if k == "minutes_since_open" else _clockless(x)
+                for k, x in v.items()}
     if isinstance(v, (list, tuple)):
         return type(v)(_clockless(x) for x in v)
     if isinstance(v, str) and _WALL_CLOCK.match(v):
